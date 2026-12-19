@@ -34,7 +34,7 @@ pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
 /// Each: the code, its name and what it means.
-pub const ERRORS: [(u64, &str, &str); 18] = [
+pub const ERRORS: [(u64, &str, &str); 19] = [
     (100, "UnknownInstruction", "The first byte of the instruction data names no instruction"),
     (101, "InstructionDataLength", "The instruction data's length isn't what the arguments need"),
     (2000, "NotEnoughAccounts", "Fewer accounts than the instruction declares"),
@@ -53,6 +53,7 @@ pub const ERRORS: [(u64, &str, &str); 18] = [
     (2013, "Frozen", "A token account is frozen"),
     (2014, "DiscriminatorAlreadySet", "An account to initialize already has a discriminator"),
     (2015, "AccountInUse", "An account to create already has data or an owner other than the system program"),
+    (2016, "CloseIntoItself", "An account to close is also the one to receive its lamports"),
 ];
 
 /// The system program, all zeros.
@@ -170,6 +171,9 @@ pub struct AccField {
     /// account `p`, with `N` bytes (by default `8 + T::SIZE`).
     pub payer: Option<String>,
     pub space: Option<String>,
+    /// `#[close(to = d)]`: after the instruction succeeds, its lamports go
+    /// to account `d`, its data is zeroed and it goes to the system program.
+    pub close: Option<String>,
     /// `#[seeds(..)]`: the account is this program's address for them, with
     /// the canonical bump, which the struct holds as `name_bump`.
     pub seeds: Option<Vec<Seed>>,
@@ -664,6 +668,46 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
     } else {
         String::new()
     };
+    // After the instruction succeeds: the accounts it closes.
+    s.push_str(&format!("{vis}fn {name}__finish() -> u64 {{\n"));
+    for (k, f) in fields.iter().enumerate() {
+        let Some(to) = &f.close else { continue };
+        let j = index(to, "`#[close(to = ..)]`")?;
+        if j == k || !fields[j].writable || f.data.is_none() || !f.writable || f.init {
+            return Err(Error::at(f.pos, format!("`{}`: `#[close(to = ..)]` is for a `#[writable]` `Account<T>` that isn't `#[init]`, its lamports going to another `#[writable]` account", f.name)));
+        }
+        let who = format!("account `{}` ({k})", f.name);
+        s.push_str(&format!(
+            "    let c{k} = sol::load_u64({WALK_TABLE:#x} + {});
+    let d{k} = sol::load_u64({WALK_TABLE:#x} + {});
+    if c{k} == d{k} || !({}) {{
+        sol::log(\"{who}: can't close into itself\");
+        return 2016;
+    }}
+    sol::store_u64(d{k} + 72, sol::load_u64(d{k} + 72) + sol::load_u64(c{k} + 72));
+    sol::store_u64(c{k} + 72, 0);
+    let n{k} = sol::load_u64(c{k} + 80);
+    let mut z{k}: u64 = 0;
+    while z{k} + 8 <= n{k} {{
+        sol::store_u64(c{k} + 88 + z{k}, 0);
+        z{k} = z{k} + 8;
+    }}
+    while z{k} < n{k} {{
+        sol::store_u8(c{k} + 88 + z{k}, 0);
+        z{k} = z{k} + 1;
+    }}
+    sol::store_u64(c{k} + 80, 0);
+    sol::store_u64(c{k} + 40, 0);
+    sol::store_u64(c{k} + 48, 0);
+    sol::store_u64(c{k} + 56, 0);
+    sol::store_u64(c{k} + 64, 0);
+",
+            16 + 8 * k,
+            16 + 8 * j,
+            same_key(&format!("c{k} + 8"), &format!("d{k} + 8")),
+        ));
+    }
+    s.push_str("    0\n}\n\n");
     s.push_str(&format!(
         "{vis}fn {name}__load(input: u64) -> &mut {name} {{
 {guard}    __rattle_walk(input);
@@ -777,12 +821,16 @@ fn entrypoint(input: u64) -> u64 {
             return a;
         }}
         r = {}({}::at(a){call_args});
+        if r == 0 {{
+            r = {}__finish();
+        }}
     }}
 ",
             ins.tag,
             ins.name,
             ins.accounts,
             ins.name,
+            ins.accounts,
             ins.accounts,
         ));
     }
@@ -1027,6 +1075,9 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             }
             if f.init {
                 parts.push("\"init\": true".into());
+            }
+            if let Some(d) = &f.close {
+                parts.push(format!("\"close\": {}", json_str(d)));
             }
             if let Some(p) = &f.payer {
                 parts.push(format!("\"payer\": {}", json_str(p)));

@@ -5,6 +5,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Accounts
+- `#[close(to = d)]`: once the instruction returns 0, the account's
+  lamports go to `d`, its data is zeroed and emptied and it is assigned
+  to the system program, so it can't be used again or revived as a `T`
+  within the transaction. `d` must be another `#[writable]` account. The
+  IDL gives `close`.
 - `#[init(payer = p, space = N)]`: loading creates the account too, in the
   same instruction, through the system program: rent-exempt, owned by this
   program, `N` bytes (by default `8 + T::SIZE`), paid by `p`, signed for

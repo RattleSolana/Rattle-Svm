@@ -1026,6 +1026,7 @@ whose data is a `T`), with attributes for what to check:
 | `#[address("base58")]` | it is that address |
 | `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator; never 0, nor another type's |
 | `#[init]` | for a `#[writable]` `Account<T>` being created, which is also `#[signer]` (a new keypair account) or `#[seeds(..)]` (a PDA): all its data is still 0, and once every check passes, loading writes the discriminator (else 2014 `DiscriminatorAlreadySet`) |
+| `#[close(to = d)]` | once the instruction succeeds, its lamports go to `d`, its data is zeroed and it is the system program's |
 | `#[init(payer = p, space = N)]` | as `#[init]`, and loading creates the account first, paid by `p` (else 2015 `AccountInUse`) |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes, another account's name (its key), or `args.name`, an argument of the instruction (its bytes in the instruction data, little-endian: what `to_le_bytes()` gives), up to 15 seeds (the bump makes 16, the runtime's limit) |
 | `#[token(mint = m, authority = u)]` | it is an initialized, unfrozen SPL token account of mint `m` (under the same token program as `m`), owned by `u`; both are optional and name other accounts. Owned by the Token or Token-2022 program, and 165 bytes, or a Token-2022 account with extensions (its account type byte saying token account; never 355 bytes, a multisig's size). Add `allow_frozen` to accept a frozen account too |
@@ -1125,9 +1126,42 @@ tops the balance up to the rent minimum (if short), allocates and
 assigns instead. Then it writes the discriminator. The struct must list
 the system program, as above. The calls build their arguments in the
 first 384 bytes of the heap and zero them again before the instruction
-runs; `S::load` refuses a struct that creates accounts. There is no generated close: a program that closes an account
-(moving its lamports out) should also zero its data, or within the same
-transaction the account keeps its type and can be used again. No account may
+runs; `S::load` refuses a struct that creates accounts. `#[close(to = d)]` on a `#[writable]` `Account<T>` closes it once the
+instruction returns 0: all its lamports go to `d` (another `#[writable]`
+account), its data is zeroed and emptied, discriminator and all, and it
+goes to the system program. So it can't be used again, even within the
+same transaction: an account that someone sends lamports again after it
+was closed (revives) is an empty account of the system program, which no
+`Account<T>` accepts (2004), and only an `#[init(payer = ..)]` makes it a
+`T` again, as new. An instruction that fails closes nothing. A program
+that closes an account by hand, moving its lamports out, must do the
+same: zero its data and assign it away, or within the transaction it
+keeps its type.
+
+```rust
+use sol::*;
+
+#[repr(C)]
+struct Vault {
+    amount: u64,
+}
+
+#[accounts]
+struct Shut {
+    #[signer]
+    #[writable]
+    owner: Account,
+    #[writable]
+    #[seeds("vault", owner)]
+    #[close(to = owner)]
+    vault: Account<Vault>,
+}
+
+#[instruction(0)]
+fn shut(a: &mut Shut) -> u64 {
+    0
+}
+``` No account may
 be passed twice among the declared ones; more accounts may follow them.
 The struct the program receives holds, for each account, a reference:
 `name` is the `T` for an `Account<T>` (so `a.counter.count` is its data) or

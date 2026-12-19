@@ -634,6 +634,7 @@ impl Parser {
                 init: false,
                 payer: None,
                 space: None,
+                close: None,
                 seeds: None,
                 token: None,
                 mint: false,
@@ -700,6 +701,10 @@ impl Parser {
                         }
                         f.seeds = Some(seeds);
                     }
+                    "close" => match args.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                        Some(("to", v)) if !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_') => f.close = Some(v.to_string()),
+                        _ => return Err(Error::at(apos, "`#[close(..)]` takes `to = account`, which receives the lamports")),
+                    },
                     "mint" if args.is_empty() => f.mint = true,
                     "mint" if args == "no_extensions" => {
                         f.mint = true;
@@ -720,7 +725,7 @@ impl Parser {
                     }
                     other => {
                         return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))
-                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint"])));
+                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint", "close"])));
                     }
                 }
             }

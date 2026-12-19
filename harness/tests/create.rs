@@ -45,6 +45,40 @@ struct Fresh {
     system: Account,
 }
 
+#[accounts]
+struct Shut {
+    #[signer]
+    #[writable]
+    payer: Account,
+    #[writable]
+    #[seeds("vault", payer)]
+    #[close(to = payer)]
+    vault: Account<Vault>,
+}
+
+#[accounts]
+struct Use {
+    #[signer]
+    payer: Account,
+    #[writable]
+    #[seeds("vault", payer)]
+    vault: Account<Vault>,
+}
+
+#[instruction(2)]
+fn shut(a: &mut Shut, fail: bool) -> u64 {
+    if fail {
+        return 6000;
+    }
+    0
+}
+
+#[instruction(3)]
+fn add(a: &mut Use, n: u64) -> u64 {
+    a.vault.amount += n;
+    0
+}
+
 #[instruction(0)]
 fn open(a: &mut Open, amount: u64) -> u64 {
     a.vault.amount = amount;
@@ -203,4 +237,83 @@ fn the_idl_says_who_pays_and_how_much() {
     assert!(json.contains(r#""name": "vault", "signer": false, "writable": true, "owner": "program", "data": "Vault", "init": true, "payer": "payer""#), "{json}");
     assert!(json.contains(r#""init": true, "payer": "payer", "space": 200"#), "{json}");
     assert!(json.contains(r#""code": 2015, "name": "AccountInUse""#), "{json}");
+}
+
+fn shut_ix(t: &T, vault: Address, fail: bool) -> Instruction {
+    Instruction { program_id: t.id, accounts: vec![AccountMeta::new(t.payer.pubkey(), true), AccountMeta::new(vault, false)], data: vec![2, fail as u8] }
+}
+
+fn add_ix(t: &T, vault: Address, n: u64) -> Instruction {
+    Instruction { program_id: t.id, accounts: vec![AccountMeta::new_readonly(t.payer.pubkey(), true), AccountMeta::new(vault, false)], data: [vec![3u8], n.to_le_bytes().to_vec()].concat() }
+}
+
+fn send_all(t: &mut T, ixs: &[Instruction]) -> Result<(), String> {
+    t.svm.expire_blockhash();
+    let tx = Transaction::new(&[&t.payer], Message::new(ixs, Some(&t.payer.pubkey())), t.svm.latest_blockhash());
+    t.svm.send_transaction(tx).map(|_| ()).map_err(|e| format!("{:?} {:#?}", e.err, e.meta.logs))
+}
+
+#[test]
+fn close_moves_the_lamports_and_wipes_the_account() {
+    let mut t = setup();
+    let vault = vault_of(&t, &t.payer.pubkey());
+    open(&mut t, vault, 77).unwrap();
+    let rent = t.svm.get_account(&vault).unwrap().lamports;
+    let before = t.svm.get_account(&t.payer.pubkey()).unwrap().lamports;
+    // An instruction that fails closes nothing.
+    let ix = shut_ix(&t, vault, true);
+    assert!(send_all(&mut t, &[ix]).unwrap_err().contains("Custom(6000)"));
+    check_created(&t, &vault, 48, 77);
+    let ix = shut_ix(&t, vault, false);
+    send_all(&mut t, &[ix]).unwrap();
+    assert!(t.svm.get_account(&vault).is_none_or(|a| a.lamports == 0 && a.data.is_empty() && a.owner == system()));
+    let after = t.svm.get_account(&t.payer.pubkey()).unwrap().lamports;
+    assert_eq!(after, before + rent - 5000 * 2);
+    // Closed, it isn't a `Vault`, and `#[init(payer)]` can make a new one.
+    let ix = add_ix(&t, vault, 1);
+    assert!(send_all(&mut t, &[ix]).is_err());
+    open(&mut t, vault, 3).unwrap();
+    check_created(&t, &vault, 48, 3);
+}
+
+#[test]
+fn a_closed_account_stays_closed_within_the_transaction() {
+    let mut t = setup();
+    let vault = vault_of(&t, &t.payer.pubkey());
+    open(&mut t, vault, 77).unwrap();
+    // Closed, then used: its owner is the system program now.
+    let (shut, add) = (shut_ix(&t, vault, false), add_ix(&t, vault, 1));
+    let e = send_all(&mut t, &[shut.clone(), add.clone()]).unwrap_err();
+    assert!(e.contains("Custom(2004)"), "{e}");
+    // Closed, given lamports again (revived), then used: still refused,
+    // its data gone and its owner the system program.
+    let refund = Instruction {
+        program_id: system(),
+        accounts: vec![AccountMeta::new(t.payer.pubkey(), true), AccountMeta::new(vault, false)],
+        data: [2u32.to_le_bytes().to_vec(), 10_000_000u64.to_le_bytes().to_vec()].concat(),
+    };
+    let e = send_all(&mut t, &[shut, refund, add]).unwrap_err();
+    assert!(e.contains("Custom(2004)"), "{e}");
+    check_created(&t, &vault, 48, 77);
+}
+
+#[test]
+fn close_is_checked_when_compiled() {
+    let src = |close: &str, dest: &str| {
+        format!(
+            "use sol::*;\n#[repr(C)]\nstruct V {{ x: u64 }}\n#[accounts]\nstruct S {{\n    #[signer]\n    {dest}\n    p: Account,\n    #[writable]\n    {close}\n    v: Account<V>,\n}}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n"
+        )
+    };
+    rattle_svm::compile(&src("#[close(to = p)]", "#[writable]")).unwrap_or_else(|e| panic!("{e}"));
+    for (close, dest, want) in [
+        ("#[close(to = v)]", "#[writable]", "isn't `#[init]`, its lamports going to another"),
+        ("#[close(to = p)]", "", "isn't `#[init]`, its lamports going to another"),
+        ("#[close(to = q)]", "#[writable]", "names `q`, which isn't one of its accounts"),
+        ("#[close(p)]", "#[writable]", "`#[close(..)]` takes `to = account`"),
+    ] {
+        let e = rattle_svm::compile(&src(close, dest)).err().unwrap_or_else(|| panic!("{close} compiled")).to_string();
+        assert!(e.contains(want), "{close}: {e}");
+    }
+    let json = rattle_svm::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
+    assert!(json.contains(r#""close": "payer""#), "{json}");
 }
