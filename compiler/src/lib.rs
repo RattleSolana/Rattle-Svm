@@ -73,6 +73,10 @@ pub fn compile_files(
     let program = program?;
     let mut out = codegen::compile(&program).map_err(name_file)?;
     if options.optimize {
+        // With small functions inlined, when that compiles too.
+        if let Ok(inlined) = codegen::compile_inlined(&program) {
+            out = inlined;
+        }
         optimize::optimize(&mut out);
     }
     Ok(out)

@@ -123,6 +123,19 @@ struct Signature {
 }
 
 pub fn compile(program: &Program) -> Result<Output, Error> {
+    compile_inlining(program, HashMap::new())
+}
+
+/// Compiles with small functions inlined at their calls (see
+/// `inline_candidates`). Meant for a program that already compiles with
+/// `compile`, which reports its errors; this may still fail, for instance
+/// when a caller's frame can't hold an inlined body, and the caller of
+/// this then keeps the plain build.
+pub fn compile_inlined(program: &Program) -> Result<Output, Error> {
+    compile_inlining(program, inline_candidates(program))
+}
+
+fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result<Output, Error> {
     let mut g = Gen {
         text: Vec::new(),
         fixups: Vec::new(),
@@ -141,6 +154,7 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
         ret: Type::Unit,
         helpers: Vec::new(),
         structs: HashMap::new(),
+        inline,
     };
 
     // Constants may use each other in any order, as long as none needs itself.
@@ -244,6 +258,111 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
     Ok(Output { text: g.text, rodata: g.rodata, functions, entry })
 }
 
+/// The functions worth compiling into their callers: small or called once,
+/// not the entry point, without `return` (a body runs to its end), taking
+/// at most five words of arguments, and not calling themselves through any
+/// chain of calls.
+fn inline_candidates(program: &Program) -> HashMap<String, FnDef> {
+    let fns: HashMap<&str, &FnDef> = program.items.iter().filter_map(|i| match i {
+        Item::Fn(f) => Some((f.name.as_str(), f)),
+        _ => None,
+    }).collect();
+    let calls_in = |f: &FnDef| {
+        let mut v = Vec::new();
+        visit_block(&f.body, &mut |e| {
+            if let ExprKind::Call(path, _) = &e.kind {
+                if path.len() == 1 && fns.contains_key(path[0].as_str()) {
+                    v.push(path[0].clone());
+                }
+            }
+        });
+        v
+    };
+    let graph: HashMap<&str, Vec<String>> = fns.iter().map(|(n, f)| (*n, calls_in(f))).collect();
+    let mut sites: HashMap<&str, usize> = HashMap::new();
+    for callees in graph.values() {
+        for c in callees {
+            *sites.entry(c.as_str()).or_insert(0) += 1;
+        }
+    }
+    let recursive = |name: &str| {
+        let mut seen = std::collections::HashSet::new();
+        let mut work: Vec<&str> = graph[name].iter().map(String::as_str).collect();
+        while let Some(n) = work.pop() {
+            if n == name {
+                return true;
+            }
+            if seen.insert(n) {
+                work.extend(graph[n].iter().map(String::as_str));
+            }
+        }
+        false
+    };
+    let mut out = HashMap::new();
+    for (name, f) in &fns {
+        let entry = f.attrs.iter().any(|a| a == "entrypoint") || (*name == "entrypoint" && !fns.values().any(|g| g.attrs.iter().any(|a| a == "entrypoint")));
+        let words: usize = f.params.iter().map(|p| p.ty.words()).sum();
+        let mut size = 0;
+        let mut returns = false;
+        visit_block(&f.body, &mut |e| {
+            size += 1;
+            returns |= matches!(e.kind, ExprKind::Return(_));
+        });
+        let small = size <= 60 || sites.get(name).copied().unwrap_or(0) == 1;
+        if !entry && !returns && words <= 5 && small && !recursive(name) {
+            out.insert(name.to_string(), (*f).clone());
+        }
+    }
+    out
+}
+
+/// Calls `f` on every expression in `b`, outermost first.
+fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { init, .. } => visit_expr(init, f),
+            Stmt::Expr(e) => visit_expr(e, f),
+        }
+    }
+    if let Some(e) = &b.tail {
+        visit_expr(e, f);
+    }
+}
+
+fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match &e.kind {
+        ExprKind::Int(..) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Path(_) | ExprKind::Break | ExprKind::Continue => {}
+        ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Field(a, _) => visit_expr(a, f),
+        ExprKind::Binary(_, a, b) | ExprKind::Assign(a, _, b) | ExprKind::Index(a, b) => {
+            visit_expr(a, f);
+            visit_expr(b, f);
+        }
+        ExprKind::Call(_, args) => args.iter().for_each(|a| visit_expr(a, f)),
+        ExprKind::MethodCall(r, _, args) => {
+            visit_expr(r, f);
+            args.iter().for_each(|a| visit_expr(a, f));
+        }
+        ExprKind::If(c, then, other) => {
+            visit_expr(c, f);
+            visit_block(then, f);
+            if let Some(o) = other {
+                visit_expr(o, f);
+            }
+        }
+        ExprKind::While(c, body) => {
+            visit_expr(c, f);
+            visit_block(body, f);
+        }
+        ExprKind::Loop(body) | ExprKind::Block(body) => visit_block(body, f),
+        ExprKind::Return(v) => {
+            if let Some(v) = v {
+                visit_expr(v, f);
+            }
+        }
+    }
+}
+
 fn check_entry(f: &FnDef) -> Result<(), Error> {
     let ok_params = f.params.is_empty() || (f.params.len() == 1 && f.params[0].ty == Type::U64);
     if !ok_params || f.ret != Type::U64 {
@@ -278,6 +397,8 @@ struct Gen {
     helpers: Vec<(Helper, usize)>,
     /// Each struct's layout, by name.
     structs: HashMap<String, Layout>,
+    /// Functions whose calls compile to their bodies, by name.
+    inline: HashMap<String, FnDef>,
 }
 
 /// Small functions that u128 multiplication and division call, emitted
@@ -1055,8 +1176,40 @@ impl Gen {
         }
         let wants: Vec<Option<Type>> = params.iter().map(|t| Some(*t)).collect();
         self.args(args, &wants, pos)?;
+        if let Some(f) = self.inline.get(name).cloned() {
+            return self.inline_body(&f);
+        }
         self.call_fn(name);
         Ok(ret)
+    }
+
+    /// The body of `f` in place of a call to it, its arguments already in
+    /// r1..r5: as `function` does, it stores them in slots (of this frame)
+    /// and runs the body in a scope of its own, which sees only its
+    /// parameters, leaving the result in r0 (and r1) as a return would.
+    fn inline_body(&mut self, f: &FnDef) -> Result<Type, Error> {
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let loops = std::mem::take(&mut self.loops);
+        let ret = std::mem::replace(&mut self.ret, f.ret);
+        let next_slot = self.next_slot;
+        let result = (|| {
+            let mut word = 0;
+            for p in &f.params {
+                let slot = self.alloc(p.ty.words(), p.pos)?;
+                for w in 0..p.ty.words() {
+                    self.store(slot + w, R1 + word as Reg);
+                    word += 1;
+                }
+                self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false });
+            }
+            self.block(&f.body, Some(f.ret))
+        })();
+        self.scopes = scopes;
+        self.loops = loops;
+        self.ret = ret;
+        self.next_slot = next_slot;
+        result?;
+        Ok(f.ret)
     }
 
     fn call_builtin(&mut self, b: Builtin, args: &[Expr], pos: Pos) -> Result<Type, Error> {
