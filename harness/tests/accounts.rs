@@ -846,3 +846,16 @@ fn error_codes_are_unique_across_modules() {
     let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("6000 twice").to_string();
     assert!(e.contains("error code 6000 is both `Broke` and `Denied`"), "{e}");
 }
+
+/// One `#[accounts]` struct used by two instructions: an `args.x` in its
+/// seeds has one type in both, so that the IDL and clients derive one
+/// address from it.
+#[test]
+fn a_seed_argument_has_one_type() {
+    let src = |t: &str| {
+        format!("use sol::*;\n#[accounts]\nstruct S {{ #[signer] user: Account, #[seeds(\"v\", args.x)] v: Account }}\n#[instruction(0)]\nfn f(a: &S, x: u64) -> u64 {{ 0 }}\n#[instruction(1)]\nfn g(a: &S, x: {t}) -> u64 {{ 0 }}\n")
+    };
+    rattle_svm::compile(&src("u64")).unwrap_or_else(|e| panic!("{e}"));
+    let e = rattle_svm::compile(&src("u32")).err().expect("`x` a u64 and a u32").to_string();
+    assert!(e.contains("is a `u32` here and a `u64` in another instruction"), "{e}");
+}

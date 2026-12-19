@@ -86,6 +86,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   meanings, and the IDL gave both the same message. A code used twice
   anywhere in the program is now a compile error, so each code (and its
   IDL message) belongs to one variant.
+- An `#[accounts]` struct used by two instructions could take an `args.x`
+  seed of a different type in each (a `u64` here, a `u32` there), giving
+  one account two seed layouts. Such an argument now has one type across
+  the instructions that use the struct (a compile error otherwise).
 
 ### Compiler
 - Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with
