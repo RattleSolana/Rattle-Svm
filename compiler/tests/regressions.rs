@@ -783,3 +783,22 @@ fn entrypoint() -> u64 {
     assert_eq!(o.result, Ok(0), "{:?}", o.logs);
     assert_eq!(o.logs, ["0x9, 0xc, 0x8, 0x3, 0x4"]);
 }
+
+/// Audit of e53de27, LOW: the builtins only the compiler's own Rattle uses
+/// (`sol::__addr`, `sol::__assert`) can't be called from a program, in an
+/// inline module either, and bad arguments to them are errors, not a crash.
+#[test]
+fn internal_builtins_are_refused_everywhere() {
+    for src in [
+        "mod m { pub fn g() -> u64 { sol::__addr(1) } }\nfn entrypoint() -> u64 { m::g() }",
+        "mod m { pub fn g() { sol::__assert(true); } }\nfn entrypoint() -> u64 { m::g(); 0 }",
+        "mod m { pub fn g() { sol::__assert(true, 7); } }\nfn entrypoint() -> u64 { m::g(); 0 }",
+        "mod m { mod n { pub fn g() -> u64 { sol::__addr() } } }\nfn entrypoint() -> u64 { 0 }",
+        "fn entrypoint() -> u64 { sol::__assert(1 == 1); 0 }",
+    ] {
+        let r = std::panic::catch_unwind(|| rattlec::compile(src).map(|_| ()));
+        let Ok(r) = r else { panic!("the compiler panicked on\n{src}") };
+        let e = r.expect_err(src).render();
+        assert!(e.contains("`sol` has no `__"), "{src}\n---\n{e}");
+    }
+}

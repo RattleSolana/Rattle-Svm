@@ -79,8 +79,15 @@ fn internal_calls(items: &[Item], made_at: &[Pos]) -> Option<Error> {
         }
     };
     for item in items {
-        if let Item::Fn(f) = item {
-            crate::codegen::visit_block(&f.body, &mut each);
+        match item {
+            Item::Fn(f) => crate::codegen::visit_block(&f.body, &mut each),
+            // An inline module's items are the program's own too.
+            Item::Mod(m) => {
+                if let Some(e) = m.items.as_deref().and_then(|inner| internal_calls(inner, made_at)) {
+                    return Some(found.unwrap_or(e));
+                }
+            }
+            _ => {}
         }
     }
     found

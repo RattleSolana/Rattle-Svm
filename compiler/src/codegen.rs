@@ -1718,14 +1718,18 @@ impl Gen {
         // For a list's methods (`list_expr`): stops the program with the
         // message unless the condition holds, and a list's address.
         if path.len() == 2 && path[0] == "sol" && name == "__assert" {
-            let ExprKind::Str(msg) = &args[1].kind else { unreachable!("a message") };
+            let msg = match args {
+                [_, Expr { kind: ExprKind::Str(m), .. }] => m,
+                _ => return Err(Error::at(pos, "`sol` has no `__assert`")),
+            };
             self.expr(&args[0], Some(Type::Bool))?;
             let msg = String::from_utf8_lossy(msg).into_owned();
             self.check(sbpf::JNE_K, R0, 0, 0, pos, &msg);
             return Ok(Type::Unit);
         }
         if path.len() == 2 && path[0] == "sol" && name == "__addr" {
-            self.expr(&args[0], None)?;
+            let [list] = args else { return Err(Error::at(pos, "`sol` has no `__addr`")) };
+            self.expr(list, None)?;
             return Ok(Type::U64);
         }
         // The bytes of a `&[u8]` as a `&str`, unchecked: for generated code

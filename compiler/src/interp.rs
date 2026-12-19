@@ -975,7 +975,10 @@ impl<'a> Machine<'a> {
     fn call(&mut self, path: &[String], args: &[Expr], pos: crate::error::Pos) -> R {
         let name = path.last().unwrap();
         if path.len() == 2 && path[0] == "sol" && name == "__assert" {
-            let ExprKind::Str(msg) = &args[1].kind else { return unsupported("an `__assert` without a message") };
+            let msg = match args {
+                [_, Expr { kind: ExprKind::Str(m), .. }] => m,
+                _ => return unsupported("an `__assert` without a message"),
+            };
             let msg = String::from_utf8_lossy(msg).into_owned();
             if self.expr(&args[0], Some(Type::Bool))?.int() == 0 {
                 return Err(self.panic(pos, &msg));
@@ -983,7 +986,8 @@ impl<'a> Machine<'a> {
             return Ok(V::Unit);
         }
         if path.len() == 2 && path[0] == "sol" && name == "__addr" {
-            let at = self.expr(&args[0], None)?.word();
+            let [list] = args else { return unsupported("an `__addr` of other than one list") };
+            let at = self.expr(list, None)?.word();
             return Ok(V::Int(at as u128, Type::U64));
         }
         if path.len() == 1 && name == "Some" && !self.fns.contains_key("Some") {

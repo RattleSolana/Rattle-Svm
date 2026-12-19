@@ -14,6 +14,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of e53de27, LOW: `sol::__addr` and `sol::__assert`, which only
+  the compiler's own Rattle may use, could be called from an inline
+  module, and wrong arguments to them crashed the compiler. Every
+  program call of them is now refused (`` `sol` has no `__addr` ``), and
+  bad arguments are errors; tested.
 - Audit of e53de27, LOW: a `#[repr(C, packed)]` struct, as account
   data or held in place, wasn't marked packed in the IDLs, so a client
   would have laid it out with padding (16 bytes for a packed 9). Both now
