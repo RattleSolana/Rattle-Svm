@@ -1,0 +1,552 @@
+#![dialect(Rust)]
+//! A bonding-curve token launch: price follows a constant product over
+//! virtual reserves, x · y = k, with a 1% fee.
+//!
+//! Accounts this program owns (each created by its user with the system
+//! program, then initialized here):
+//!
+//!   Curve, 128 bytes      Position, 80 bytes
+//!    0 magic               0 magic
+//!    8 virtual SOL         8 token balance
+//!   16 virtual tokens     16 curve key (32)
+//!   24 real SOL           48 owner key (32)
+//!   32 real tokens
+//!   40 fees
+//!   48 (reserved)
+//!   56 base lamports (rent)
+//!   64 creator key (32)
+//!   96 name (32)
+//!
+//! SOL accounting, checked on every trade:
+//!   curve lamports = base lamports + real SOL + fees (+ a buyer's deposit)
+//!
+//! Instructions (data starts with a u64 tag):
+//!   0 create(name: [u8; 32])           [curve w s, creator s]
+//!   1 open_position()                  [position w s, curve, owner s]
+//!   2 buy(min_tokens_out: u64)         [curve w, position w, buyer w s]
+//!       Pays what the transaction deposited into the curve just before.
+//!   3 sell(tokens_in, min_sol_out)     [curve w, position w, seller w s]
+//!   4 claim_fees()                     [curve w, creator w s]
+//!
+//! Tokens are balances in positions; this version mints no SPL token.
+
+use sol::{log, log_u64, load_u8, load_u64, store_u64};
+
+const UNKNOWN_INSTRUCTION: u64 = 1;
+const WRONG_ACCOUNT_COUNT: u64 = 2;
+const DUPLICATE_ACCOUNT: u64 = 3;
+const NOT_OWNED: u64 = 4;
+const NOT_SIGNER: u64 = 5;
+const NOT_WRITABLE: u64 = 6;
+const BAD_DATA: u64 = 7;
+const ALREADY_INITIALIZED: u64 = 8;
+const WRONG_ACCOUNT_TYPE: u64 = 9;
+const WRONG_CURVE: u64 = 10;
+const WRONG_OWNER: u64 = 11;
+const ZERO_AMOUNT: u64 = 12;
+const SLIPPAGE: u64 = 13;
+const SOLD_OUT: u64 = 14;
+const INSUFFICIENT_BALANCE: u64 = 15;
+const ACCOUNTING: u64 = 16;
+const TOO_SMALL: u64 = 17;
+
+/// Tags that tell the two account types apart, so one can't pose as the other.
+const CURVE_MAGIC: u64 = 0x4556_5255_4345_5452; // "RTECURVE"
+const POSITION_MAGIC: u64 = 0x4e4f_4954_4953_4f50; // "POSITION"
+
+/// The launch's starting point: 30 SOL and 1.073 billion tokens (6 decimals)
+/// of virtual reserves, of which 793.1 million tokens are for sale.
+const INITIAL_VIRTUAL_SOL: u64 = 30_000_000_000;
+const INITIAL_VIRTUAL_TOKENS: u64 = 1_073_000_000_000_000;
+const INITIAL_REAL_TOKENS: u64 = 793_100_000_000_000;
+const FEE_PERCENT: u64 = 1;
+
+// Curve fields.
+const MAGIC: u64 = 0;
+const VIRTUAL_SOL: u64 = 8;
+const VIRTUAL_TOKENS: u64 = 16;
+const REAL_SOL: u64 = 24;
+const REAL_TOKENS: u64 = 32;
+const FEES: u64 = 40;
+const BASE_LAMPORTS: u64 = 56;
+const CREATOR: u64 = 64;
+const NAME: u64 = 96;
+const CURVE_SIZE: u64 = 128;
+
+// Position fields.
+const BALANCE: u64 = 8;
+const POSITION_CURVE: u64 = 16;
+const POSITION_OWNER: u64 = 48;
+const POSITION_SIZE: u64 = 80;
+
+// An account in Solana's input region, from the address of its header.
+const IS_SIGNER: u64 = 1;
+const IS_WRITABLE: u64 = 2;
+const KEY: u64 = 8;
+const OWNER: u64 = 40;
+const LAMPORTS: u64 = 72;
+const DATA_LEN: u64 = 80;
+const DATA: u64 = 88;
+const GROWTH_ROOM: u64 = 10240;
+const NOT_DUPLICATE: u8 = 0xff;
+
+const LOW_32: u64 = 0xffff_ffff;
+
+// ------------------------------------------------------------------ maths
+
+/// The high 64 bits of the 128-bit product a · b.
+#[total]
+#[never_panics]
+fn mul_hi(a: u64, b: u64) -> u64
+    ensures { result ≡ (a * b) / 2 ^ 64 }
+{
+    let a0 = a & LOW_32;
+    let a1 = a >> 32;
+    let b0 = b & LOW_32;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32) + (p01 & LOW_32) + (p10 & LOW_32);
+    p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+}
+
+/// ⌊a · b / c⌋, computed in 128 bits. Aborts if c is 0 or the result
+/// doesn't fit 64 bits.
+#[total]
+fn mul_div(a: u64, b: u64, c: u64) -> u64
+    requires { c > 0 ∧ a * b / c < 2 ^ 64 }
+    ensures { result ≡ (a * b) / c }
+{
+    let hi = mul_hi(a, b);
+    let mut lo = a.wrapping_mul(b);
+    if c == 0 || hi >= c {
+        log("mul_div: result does not fit 64 bits");
+        sol::abort();
+    }
+    let mut rem = hi;
+    let mut q: u64 = 0;
+    let mut i: u64 = 0;
+    while i < 64 {
+        let carry = rem >> 63;
+        rem = (rem << 1) | (lo >> 63);
+        lo = lo << 1;
+        q = q << 1;
+        if carry == 1 || rem >= c {
+            rem = rem.wrapping_sub(c);
+            q = q | 1;
+        }
+        i += 1;
+    }
+    q
+}
+
+/// The fee on an amount: 1%, rounded up, so rounding never favours a trader.
+#[total]
+fn fee_on(amount: u64) -> u64
+    ensures { result ≡ ⌈amount · FEE_PERCENT / 100⌉ }
+{
+    amount / 100 * FEE_PERCENT + (amount % 100 * FEE_PERCENT + 99) / 100
+}
+
+// --------------------------------------------------------------- accounts
+
+/// The header of the account after the one at `at`.
+#[total]
+fn next_account(at: u64) -> u64 {
+    let end = at + DATA + load_u64(at + DATA_LEN) + GROWTH_ROOM;
+    ((end + 7) & !7) + 8
+}
+
+/// The header of account `index`; the caller has checked there are no
+/// duplicates, so every account has a full header.
+#[total]
+fn account(input: u64, index: u64) -> u64 {
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < index {
+        at = next_account(at);
+        i += 1;
+    }
+    at
+}
+
+/// Whether there are exactly `count` accounts and none is a duplicate.
+fn accounts_ok(input: u64, count: u64) -> u64 {
+    if load_u64(input) != count {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < count {
+        if load_u8(at) != NOT_DUPLICATE {
+            return DUPLICATE_ACCOUNT;
+        }
+        at = next_account(at);
+        i += 1;
+    }
+    0
+}
+
+/// Whether the 32 bytes at `a` and at `b` are equal.
+#[total]
+fn key_eq(a: u64, b: u64) -> bool {
+    load_u64(a) == load_u64(b)
+        && load_u64(a + 8) == load_u64(b + 8)
+        && load_u64(a + 16) == load_u64(b + 16)
+        && load_u64(a + 24) == load_u64(b + 24)
+}
+
+fn copy32(to: u64, from: u64) {
+    store_u64(to, load_u64(from));
+    store_u64(to + 8, load_u64(from + 8));
+    store_u64(to + 16, load_u64(from + 16));
+    store_u64(to + 24, load_u64(from + 24));
+}
+
+fn signer(at: u64) -> bool {
+    load_u8(at + IS_SIGNER) != 0
+}
+
+fn writable(at: u64) -> bool {
+    load_u8(at + IS_WRITABLE) != 0
+}
+
+/// Checks that `at` is an account this program owns, of type `magic`, with
+/// at least `size` bytes; returns 0 or an error.
+fn program_account(at: u64, program_id: u64, magic: u64, size: u64) -> u64 {
+    if !key_eq(at + OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(at + DATA_LEN) < size {
+        return TOO_SMALL;
+    }
+    if load_u64(at + DATA + MAGIC) != magic {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    0
+}
+
+/// Moves lamports out of an account this program owns.
+fn pay(from: u64, to: u64, lamports: u64) {
+    store_u64(from + LAMPORTS, load_u64(from + LAMPORTS) - lamports);
+    store_u64(to + LAMPORTS, load_u64(to + LAMPORTS) + lamports);
+}
+
+/// The SOL the curve holds beyond its rent, reserves and fees: a buyer's
+/// deposit. Aborts if the curve holds less than it owes.
+fn deposit(curve: u64) -> u64 {
+    let d = curve + DATA;
+    load_u64(curve + LAMPORTS) - load_u64(d + BASE_LAMPORTS) - load_u64(d + REAL_SOL) - load_u64(d + FEES)
+}
+
+/// Checks a curve and a position that belongs to it and to `user`.
+fn curve_and_position(curve: u64, position: u64, user: u64, program_id: u64) -> u64 {
+    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
+    if e != 0 {
+        return e;
+    }
+    let e = program_account(position, program_id, POSITION_MAGIC, POSITION_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !writable(curve) || !writable(position) || !writable(user) {
+        return NOT_WRITABLE;
+    }
+    if !signer(user) {
+        return NOT_SIGNER;
+    }
+    if !key_eq(position + DATA + POSITION_CURVE, curve + KEY) {
+        return WRONG_CURVE;
+    }
+    if !key_eq(position + DATA + POSITION_OWNER, user + KEY) {
+        return WRONG_OWNER;
+    }
+    0
+}
+
+// ----------------------------------------------------------- instructions
+
+fn create(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = accounts_ok(input, 2);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 40 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let creator = account(input, 1);
+    if !key_eq(curve + OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(curve + DATA_LEN) < CURVE_SIZE {
+        return TOO_SMALL;
+    }
+    if !writable(curve) {
+        return NOT_WRITABLE;
+    }
+    // The curve must sign too, so nobody can initialize someone else's.
+    if !signer(curve) || !signer(creator) {
+        return NOT_SIGNER;
+    }
+    let d = curve + DATA;
+    if load_u64(d + MAGIC) != 0 {
+        return ALREADY_INITIALIZED;
+    }
+    store_u64(d + VIRTUAL_SOL, INITIAL_VIRTUAL_SOL);
+    store_u64(d + VIRTUAL_TOKENS, INITIAL_VIRTUAL_TOKENS);
+    store_u64(d + REAL_SOL, 0);
+    store_u64(d + REAL_TOKENS, INITIAL_REAL_TOKENS);
+    store_u64(d + FEES, 0);
+    store_u64(d + BASE_LAMPORTS, load_u64(curve + LAMPORTS));
+    copy32(d + CREATOR, creator + KEY);
+    copy32(d + NAME, data + 8);
+    store_u64(d + MAGIC, CURVE_MAGIC);
+    log("curve created");
+    0
+}
+
+fn open_position(input: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = accounts_ok(input, 3);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let position = account(input, 0);
+    let curve = account(input, 1);
+    let owner = account(input, 2);
+    if !key_eq(position + OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(position + DATA_LEN) < POSITION_SIZE {
+        return TOO_SMALL;
+    }
+    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !writable(position) {
+        return NOT_WRITABLE;
+    }
+    if !signer(position) || !signer(owner) {
+        return NOT_SIGNER;
+    }
+    let p = position + DATA;
+    if load_u64(p + MAGIC) != 0 {
+        return ALREADY_INITIALIZED;
+    }
+    store_u64(p + BALANCE, 0);
+    copy32(p + POSITION_CURVE, curve + KEY);
+    copy32(p + POSITION_OWNER, owner + KEY);
+    store_u64(p + MAGIC, POSITION_MAGIC);
+    log("position opened");
+    0
+}
+
+fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = accounts_ok(input, 3);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 16 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let position = account(input, 1);
+    let buyer = account(input, 2);
+    let e = curve_and_position(curve, position, buyer, program_id);
+    if e != 0 {
+        return e;
+    }
+    let min_tokens_out = load_u64(data + 8);
+    let d = curve + DATA;
+    let real_tokens = load_u64(d + REAL_TOKENS);
+    if real_tokens == 0 {
+        return SOLD_OUT;
+    }
+    let sol_in = deposit(curve);
+    if sol_in == 0 {
+        return ZERO_AMOUNT;
+    }
+    let virtual_sol = load_u64(d + VIRTUAL_SOL);
+    let virtual_tokens = load_u64(d + VIRTUAL_TOKENS);
+
+    let mut fee = fee_on(sol_in);
+    let mut net = sol_in - fee;
+    let mut tokens_out = mul_div(virtual_tokens, net, virtual_sol + net);
+    let mut refund: u64 = 0;
+    if tokens_out >= real_tokens {
+        // The last tokens: charge only what they cost and refund the rest.
+        tokens_out = real_tokens;
+        net = mul_div(virtual_sol, tokens_out, virtual_tokens - tokens_out) + 1;
+        fee = fee_on(net);
+        if net + fee > sol_in {
+            return SLIPPAGE;
+        }
+        refund = sol_in - net - fee;
+    }
+    if tokens_out == 0 {
+        return ZERO_AMOUNT;
+    }
+    if tokens_out < min_tokens_out {
+        log("slippage: would receive");
+        log_u64(tokens_out, min_tokens_out, 0, 0, 0);
+        return SLIPPAGE;
+    }
+    store_u64(d + VIRTUAL_SOL, virtual_sol + net);
+    store_u64(d + VIRTUAL_TOKENS, virtual_tokens - tokens_out);
+    store_u64(d + REAL_SOL, load_u64(d + REAL_SOL) + net);
+    store_u64(d + REAL_TOKENS, real_tokens - tokens_out);
+    store_u64(d + FEES, load_u64(d + FEES) + fee);
+    let p = position + DATA;
+    store_u64(p + BALANCE, load_u64(p + BALANCE) + tokens_out);
+    if refund > 0 {
+        pay(curve, buyer, refund);
+    }
+    if deposit(curve) != 0 {
+        return ACCOUNTING;
+    }
+    log("buy: sol in, tokens out, fee, refund");
+    log_u64(net, tokens_out, fee, refund, 0);
+    0
+}
+
+fn sell(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = accounts_ok(input, 3);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 24 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let position = account(input, 1);
+    let seller = account(input, 2);
+    let e = curve_and_position(curve, position, seller, program_id);
+    if e != 0 {
+        return e;
+    }
+    // Nothing may be sitting in the curve before a sell.
+    if deposit(curve) != 0 {
+        return ACCOUNTING;
+    }
+    let tokens_in = load_u64(data + 8);
+    let min_sol_out = load_u64(data + 16);
+    if tokens_in == 0 {
+        return ZERO_AMOUNT;
+    }
+    let p = position + DATA;
+    let balance = load_u64(p + BALANCE);
+    if tokens_in > balance {
+        return INSUFFICIENT_BALANCE;
+    }
+    let d = curve + DATA;
+    let virtual_sol = load_u64(d + VIRTUAL_SOL);
+    let virtual_tokens = load_u64(d + VIRTUAL_TOKENS);
+    let real_sol = load_u64(d + REAL_SOL);
+    let gross = mul_div(virtual_sol, tokens_in, virtual_tokens + tokens_in);
+    if gross > real_sol {
+        return ACCOUNTING;
+    }
+    let fee = fee_on(gross);
+    let out = gross - fee;
+    if out == 0 {
+        return ZERO_AMOUNT;
+    }
+    if out < min_sol_out {
+        log("slippage: would receive");
+        log_u64(out, min_sol_out, 0, 0, 0);
+        return SLIPPAGE;
+    }
+    store_u64(d + VIRTUAL_SOL, virtual_sol - gross);
+    store_u64(d + VIRTUAL_TOKENS, virtual_tokens + tokens_in);
+    store_u64(d + REAL_SOL, real_sol - gross);
+    store_u64(d + REAL_TOKENS, load_u64(d + REAL_TOKENS) + tokens_in);
+    store_u64(d + FEES, load_u64(d + FEES) + fee);
+    store_u64(p + BALANCE, balance - tokens_in);
+    pay(curve, seller, out);
+    if deposit(curve) != 0 {
+        return ACCOUNTING;
+    }
+    log("sell: tokens in, sol out, fee");
+    log_u64(tokens_in, out, fee, 0, 0);
+    0
+}
+
+fn claim_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = accounts_ok(input, 2);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let creator = account(input, 1);
+    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !writable(curve) || !writable(creator) {
+        return NOT_WRITABLE;
+    }
+    if !signer(creator) {
+        return NOT_SIGNER;
+    }
+    let d = curve + DATA;
+    if !key_eq(d + CREATOR, creator + KEY) {
+        return WRONG_OWNER;
+    }
+    if deposit(curve) != 0 {
+        return ACCOUNTING;
+    }
+    let fees = load_u64(d + FEES);
+    if fees == 0 {
+        return ZERO_AMOUNT;
+    }
+    store_u64(d + FEES, 0);
+    pay(curve, creator, fees);
+    log("fees claimed");
+    log_u64(fees, 0, 0, 0, 0);
+    0
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let n = load_u64(input);
+    if n == 0 || n > 3 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let e = accounts_ok(input, n);
+    if e != 0 {
+        return e;
+    }
+    let len_at = account(input, n);
+    let data_len = load_u64(len_at);
+    if data_len < 8 {
+        return BAD_DATA;
+    }
+    let data = len_at + 8;
+    let program_id = data + data_len;
+    let tag = load_u64(data);
+    if tag == 0 {
+        return create(input, data, data_len, program_id);
+    }
+    if tag == 1 {
+        return open_position(input, data_len, program_id);
+    }
+    if tag == 2 {
+        return buy(input, data, data_len, program_id);
+    }
+    if tag == 3 {
+        return sell(input, data, data_len, program_id);
+    }
+    if tag == 4 {
+        return claim_fees(input, data_len, program_id);
+    }
+    UNKNOWN_INSTRUCTION
+}
