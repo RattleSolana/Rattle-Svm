@@ -4,6 +4,8 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Security
 - A custom error for `#[has_one(f, E::X)]` or `#[constraint(c, E::X)]`
   must be a variant of an `#[error]` enum. Before, a plain enum's first
