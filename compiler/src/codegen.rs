@@ -705,7 +705,7 @@ impl Gen {
                 "len" | "as_ptr" => Some(Type::U64),
                 _ => self.type_of(recv),
             },
-            ExprKind::Index(..) => Some(Type::U8),
+            ExprKind::Index(base, _) => Some(self.array_field(base).map_or(Type::U8, |a| a.0)),
             ExprKind::Cast(_, t) => Some(*t),
             ExprKind::If(_, then, _) => match &then.tail {
                 Some(t) => self.type_of(t),
@@ -772,6 +772,23 @@ impl Gen {
             ExprKind::Call(path, args) => self.call(path, args, pos),
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
             ExprKind::Field(base, name) => self.read_field(base, name, pos),
+            ExprKind::Index(base, idx) if self.array_field(base).is_some() => {
+                let (t, slot) = self.element_address(base, idx, pos)?;
+                match t {
+                    Type::U128 => {
+                        self.emit(sbpf::LDXDW, R1, R0, 8, 0);
+                        self.emit(sbpf::LDXDW, R0, R0, 0, 0);
+                    }
+                    Type::Bool => {
+                        self.emit(sbpf::LDXB, R0, R0, 0, 0);
+                        self.emit(sbpf::JEQ_K, R0, 0, 1, 0);
+                        self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
+                    }
+                    t => self.emit(load_opc(t.bits()), R0, R0, 0, 0),
+                }
+                self.next_slot = slot;
+                Ok(t)
+            }
             ExprKind::Index(base, idx) => {
                 let bt = self.expr(base, None)?;
                 if bt != Type::Bytes && bt != Type::Str {
@@ -1068,6 +1085,9 @@ impl Gen {
         if let ExprKind::Field(base, name) = &place.kind {
             return self.write_field(place, base, name, op, value, pos);
         }
+        if let ExprKind::Index(array, idx) = &place.kind {
+            return self.write_element(place, array, idx, op, value, pos);
+        }
         let ExprKind::Path(path) = &place.kind else {
             return Err(Error::at(pos, "can only assign to a variable or a struct's field"));
         };
@@ -1311,6 +1331,11 @@ impl Gen {
                 }
                 Ok(Type::U64)
             }
+            "len" if args.is_empty() && self.array_field(recv).is_some() => {
+                let (_, n) = self.array_field(recv).unwrap();
+                self.load_imm(R0, n);
+                Ok(Type::U64)
+            }
             "len" if args.is_empty() => {
                 let t = self.expr(recv, None)?;
                 if !matches!(t, Type::Str | Type::Bytes) {
@@ -1428,8 +1453,92 @@ impl Gen {
                 self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32);
                 self.load_imm(R1, n);
             }
+            FieldTy::Array(t, n) => {
+                return Err(Error::at(pos, format!("`{name}` is an array of {n} `{}`s: use its elements, `{name}[i]`, or `{name}.len()`", t.name())));
+            }
         }
         Ok(ft.value_type())
+    }
+
+    /// For `s.f` where `f` is an array field (`[u8; N]` or `[T; N]`), its
+    /// element type and length.
+    fn array_field(&self, e: &Expr) -> Option<(Type, u64)> {
+        let ExprKind::Field(base, name) = &e.kind else { return None };
+        let (_, ft) = self.field_of(self.type_of(base)?, name, e.pos).ok()?;
+        match ft {
+            FieldTy::Array(..) => ft.element(),
+            // `[u8; N]` fields are also `&[u8]` values; by element only
+            // where that matters, in writes.
+            _ => None,
+        }
+    }
+
+    /// Leaves in r0 the address of `array[idx]`, for an array field, after
+    /// checking the index; returns the element type and the first free slot
+    /// before it ran.
+    fn element_address(&mut self, array: &Expr, idx: &Expr, pos: Pos) -> Result<(Type, usize), Error> {
+        let ExprKind::Field(base, name) = &array.kind else { unreachable!("an array field") };
+        let bt = self.expr(base, None)?;
+        let (off, ft) = self.field_of(bt, name, pos)?;
+        let (t, n) = ft.element().ok_or_else(|| Error::at(pos, format!("`{name}` isn't an array")))?;
+        let slot = self.alloc(1, pos)?;
+        self.store(slot, R0);
+        let it = self.expr(idx, Some(Type::U64))?;
+        if it != Type::U64 {
+            return Err(Error::at(idx.pos, "an index must be a `usize`"));
+        }
+        self.load_imm(R2, n);
+        self.check(sbpf::JGT_X, R2, R0, 0, pos, "index out of bounds");
+        let size = FieldTy::Scalar(t).size();
+        if size > 1 {
+            self.emit(sbpf::LSH64_K, R0, 0, 0, size.trailing_zeros() as i32);
+        }
+        self.load(R1, slot);
+        self.emit(sbpf::ADD64_X, R0, R1, 0, 0);
+        if off != 0 {
+            self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32);
+        }
+        Ok((t, slot))
+    }
+
+    /// `s.f[i] = value`, or `s.f[i] op= value`, for an array field.
+    fn write_element(&mut self, place: &Expr, array: &Expr, idx: &Expr, op: Option<BinOp>, value: &Expr, pos: Pos) -> Result<Type, Error> {
+        let ExprKind::Field(base, name) = &array.kind else {
+            return Err(Error::at(pos, "can only assign to an element of a struct's array field"));
+        };
+        let bt = self.type_of(base).ok_or_else(|| Error::at(pos, "can't tell what this field belongs to"))?;
+        let (_, ft) = self.field_of(bt, name, pos)?;
+        let Some((vt, _)) = ft.element() else {
+            return Err(Error::at(pos, format!("`{name}` isn't an array")));
+        };
+        if let Type::Struct(s, false) = bt {
+            return Err(Error::at(pos, format!("writing a field needs a `&mut {s}`, not a `&{s}`")));
+        }
+        let t = match op {
+            None => self.expr(value, Some(vt))?,
+            Some(op) => {
+                let combined = Expr { kind: ExprKind::Binary(op, Box::new(place.clone()), Box::new(value.clone())), pos };
+                self.expr(&combined, Some(vt))?
+            }
+        };
+        if !vt.accepts(t) {
+            return Err(Error::at(pos, format!("`{name}` holds `{}`s but is given a `{}`", vt.name(), t.name())));
+        }
+        let slot = self.alloc(2, pos)?;
+        self.store_value(slot, vt);
+        self.element_address(array, idx, pos)?;
+        self.load(R3, slot);
+        match vt {
+            Type::U128 => {
+                self.load(R4, slot + 1);
+                self.emit(sbpf::STXDW, R0, R3, 0, 0);
+                self.emit(sbpf::STXDW, R0, R4, 8, 0);
+            }
+            Type::Bool => self.emit(sbpf::STXB, R0, R3, 0, 0),
+            t => self.emit(store_opc(t.bits()), R0, R3, 0, 0),
+        }
+        self.next_slot = slot;
+        Ok(Type::Unit)
     }
 
     /// `base.name = value`, or `base.name op= value`.

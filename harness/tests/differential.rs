@@ -84,11 +84,11 @@ enum Ty {
     Ref(usize),
 }
 
-/// A generated struct's field: an integer or `bool`, or `[u8; N]`.
+/// A generated struct's field: an integer or `bool`, or an array of one.
 #[derive(Clone, Copy)]
 enum Fld {
     Scalar(Ty),
-    Array(u64),
+    Array(Ty, u64),
 }
 
 const INTS: [Ty; 5] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128];
@@ -323,11 +323,11 @@ impl Gen {
         for (k, f) in self.structs[i].clone().iter().enumerate() {
             match *f {
                 Fld::Scalar(t) if t == ty => options.push(format!("f{k}")),
-                Fld::Array(n) if ty == Ty::U8 => {
-                    let idx = if self.rng.chance(85) { self.rng.below(n) } else { n + self.rng.below(2) };
+                Fld::Array(t, n) if t == ty => {
+                    let idx = self.index(n);
                     options.push(format!("f{k}[{idx}]"));
                 }
-                Fld::Array(_) if ty == Ty::U64 => options.push(format!("f{k}.len()")),
+                Fld::Array(_, _) if ty == Ty::U64 => options.push(format!("f{k}.len()")),
                 _ => {}
             }
         }
@@ -339,30 +339,42 @@ impl Gen {
         Some(format!("{base}.{field}"))
     }
 
-    /// A write to a struct field, as a statement, if there is a struct.
+    /// An index into an array of `n`: mostly in range, sometimes just past
+    /// it, sometimes computed.
+    fn index(&mut self, n: u64) -> String {
+        match self.rng.below(20) {
+            0 => format!("{}", n + self.rng.below(2)),
+            1 | 2 => {
+                let e = self.int_expr(Ty::U64, 1, true);
+                format!("(({e}) % {n})")
+            }
+            _ => format!("{}", self.rng.below(n)),
+        }
+    }
+
+    /// A write to a struct field, or to an element of one, as a statement,
+    /// if there is a struct.
     fn field_write(&mut self) -> Option<String> {
         if self.structs.is_empty() {
             return None;
         }
         let i = self.rng.below(self.structs.len() as u64) as usize;
-        let scalars: Vec<(usize, Ty)> = self.structs[i]
-            .iter()
-            .enumerate()
-            .filter_map(|(k, f)| if let Fld::Scalar(t) = f { Some((k, *t)) } else { None })
-            .collect();
-        if scalars.is_empty() {
-            return None;
-        }
-        let (k, t) = *self.rng.pick(&scalars);
+        let fields = self.structs[i].clone();
+        let k = self.rng.below(fields.len() as u64) as usize;
+        let (place, t) = match fields[k] {
+            Fld::Scalar(t) => (format!("f{k}"), t),
+            Fld::Array(t, n) => (format!("f{k}[{}]", self.index(n)), t),
+        };
         let base = self.struct_ref(i);
         let depth = self.max_depth;
+        let k = place;
         if t != Ty::Bool && !matches!(t, Ty::Ref(_)) && self.rng.chance(40) {
             let op = *self.rng.pick(&["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]);
             let value = self.expr(t, depth, true);
-            Some(format!("{base}.f{k} {op} {value};"))
+            Some(format!("{base}.{k} {op} {value};"))
         } else {
             let value = self.expr(t, depth, true);
-            Some(format!("{base}.f{k} = {value};"))
+            Some(format!("{base}.{k} = {value};"))
         }
     }
 
@@ -1030,13 +1042,14 @@ fn generate(seed: u64) -> String {
                 // A reference to an earlier struct.
                 Fld::Scalar(Ty::Ref(g.rng.below(i) as usize))
             } else if g.rng.chance(20) {
-                Fld::Array(1 + g.rng.below(12))
+                let t = if g.rng.chance(50) { Ty::U8 } else { *g.rng.pick(&[Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]) };
+                Fld::Array(t, 1 + g.rng.below(12))
             } else {
                 Fld::Scalar(*g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]))
             };
             let ty = match f {
                 Fld::Scalar(t) => t.name().to_string(),
-                Fld::Array(n) => format!("[u8; {n}]"),
+                Fld::Array(t, n) => format!("[{}; {n}]", t.name()),
             };
             text.push_str(&format!("    f{k}: {ty},\n"));
             fields.push(f);
@@ -1235,6 +1248,11 @@ fn the_generator_covers_its_constructs() {
         "_ => ",
         ": K0 = K0::",
         "for k",
+        ": [u16; ",
+        ": [u128; ",
+        ": [bool; ",
+        "] = ",
+        ") % ",
         "for _ in",
         "..=255 {",
     ] {

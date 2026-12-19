@@ -474,3 +474,64 @@ fn entrypoint() -> u64 {
         assert_eq!(logs, ["0x2d, 0x6, 0xff, 0x19, 0x1", "0x0, 0xb, 0x21, 0x0, 0x0"], "optimize: {optimize}");
     }
 }
+
+/// `[T; N]` struct fields of every integer type, `bool` and an enum: element
+/// reads and writes, compound assignment, `len()`, layout, and the bounds
+/// check.
+#[test]
+fn array_fields() {
+    let src = r#"use sol::log_u64;
+
+enum Level { Low, High }
+
+#[repr(C)]
+struct Book {
+    count: u8,
+    prices: [u64; 4],
+    small: [u16; 3],
+    flags: [bool; 2],
+    big: [u128; 2],
+    tag: [u8; 4],
+    levels: [Level; 2],
+}
+
+fn total(b: &Book) -> u64 {
+    let mut sum = 0;
+    for i in 0..b.prices.len() {
+        sum += b.prices[i];
+    }
+    sum
+}
+
+fn entrypoint() -> u64 {
+    let b = Book::at(0x3_0000_0000);
+    for i in 0..4 {
+        b.prices[i] = (i as u64 + 1) * 100;
+    }
+    b.prices[2] += 5;
+    b.small[1] = 65535;
+    b.small[0] = 7;
+    b.small[0] *= 3;
+    b.flags[1] = true;
+    b.big[1] = 1 << 100;
+    b.big[0] = b.big[1] >> 99;
+    b.tag[3] = 0xab;
+    b.tag[0] += 1;
+    b.levels[1] = Level::High;
+    log_u64(total(b), b.small[0] as u64, b.small[1] as u64, b.flags[0] as u64, b.flags[1] as u64);
+    log_u64(b.big[0] as u64, (b.big[1] >> 64) as u64, b.tag[3] as u64, b.tag[0] as u64, b.levels[1]);
+    log_u64(Book::SIZE, b.small.len(), b.tag.len(), 0, 0);
+    // Out of bounds aborts.
+    let i = b.count as u64 + 4;
+    b.prices[i]
+}
+"#;
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattle_svm::elf::write(&out), &[]);
+        assert!(!r.ok);
+        let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
+        assert_eq!(logs[..3], ["0x3ed, 0x15, 0xffff, 0x0, 0x1", "0x2, 0x1000000000, 0xab, 0x1, 0x1", "0x68, 0x3, 0x4, 0x0, 0x0"], "optimize: {optimize}");
+        assert!(logs[3].contains("index out of bounds"), "{logs:?}");
+    }
+}

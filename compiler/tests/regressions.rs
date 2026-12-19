@@ -499,3 +499,88 @@ fn entrypoint() -> u64 {
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
+
+/// `[T; N]` struct fields: the interpreter's values, and errors.
+#[test]
+fn array_fields() {
+    let src = r#"use sol::log_u64;
+
+enum Level { Low, High }
+
+#[repr(C)]
+struct Book {
+    count: u8,
+    prices: [u64; 4],
+    small: [u16; 3],
+    flags: [bool; 2],
+    big: [u128; 2],
+    tag: [u8; 4],
+    levels: [Level; 2],
+}
+
+fn total(b: &Book) -> u64 {
+    let mut sum = 0;
+    for i in 0..b.prices.len() {
+        sum += b.prices[i];
+    }
+    sum
+}
+
+fn entrypoint() -> u64 {
+    let b = Book::at(0x3_0000_0000);
+    for i in 0..4 {
+        b.prices[i] = (i as u64 + 1) * 100;
+    }
+    b.prices[2] += 5;
+    b.small[1] = 65535;
+    b.small[0] = 7;
+    b.small[0] *= 3;
+    b.flags[1] = true;
+    b.big[1] = 1 << 100;
+    b.big[0] = b.big[1] >> 99;
+    b.tag[3] = 0xab;
+    b.tag[0] += 1;
+    b.levels[1] = Level::High;
+    log_u64(total(b), b.small[0] as u64, b.small[1] as u64, b.flags[0] as u64, b.flags[1] as u64);
+    log_u64(b.big[0] as u64, (b.big[1] >> 64) as u64, b.tag[3] as u64, b.tag[0] as u64, b.levels[1]);
+    log_u64(Book::SIZE, b.small.len(), b.tag.len(), 0, 0);
+    // Out of bounds aborts.
+    let i = b.count as u64 + 4;
+    b.prices[i]
+}
+"#;
+    let o = compile_and_interpret(src);
+    assert!(o.result.is_err());
+    assert_eq!(o.logs[..3], ["0x3ed, 0x15, 0xffff, 0x0, 0x1", "0x2, 0x1000000000, 0xab, 0x1, 0x1", "0x68, 0x3, 0x4, 0x0, 0x0"].map(String::from));
+    assert!(o.logs[3].contains("index out of bounds"), "{:?}", o.logs);
+    let s = "#[repr(C)]\nstruct S { a: [u64; 4] }\n";
+    let cases = [
+        ("fn entrypoint() -> u64 { let s = S::at(0x300000000); let x = s.a; 0 }", "`a` is an array of 4 `u64`s"),
+        ("fn entrypoint() -> u64 { let s = S::at(0x300000000); s.a[0] = true; 0 }", "holds `u64`s but is given a `bool`"),
+        ("fn f(s: &S) -> u64 { s.a[0] = 1; 0 }\nfn entrypoint() -> u64 { 0 }", "needs a `&mut S`"),
+        ("fn entrypoint() -> u64 { let s = S::at(0x300000000); let i: u32 = 1; s.a[i] }", "an index must be a `usize`"),
+        ("fn entrypoint() -> u64 { let mut x = 1; x[0] = 2; 0 }", "element of a struct's array field"),
+    ];
+    for (src, want) in cases {
+        let src = format!("{s}{src}");
+        let e = rattle_svm::compile(&src).unwrap_err().render();
+        assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+    for (src, want) in [
+        ("#[repr(C)]\nstruct S { a: [S; 4] }\nfn entrypoint() -> u64 { 0 }", "an array holds integers or `bool`s"),
+        ("#[repr(C)]\nstruct S { a: [u64; 1281] }\nfn entrypoint() -> u64 { 0 }", "1 to 10,240 bytes"),
+    ] {
+        let e = rattle_svm::compile(src).unwrap_err().render();
+        assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+}
+
+/// The IDL writes array fields as docs/IDL.md says.
+#[test]
+fn the_idl_writes_arrays() {
+    let src = "#[repr(C)]\nstruct Book { prices: [u64; 4], tag: [u8; 3] }\n#[accounts]\nstruct A { #[writable] book: Account<Book> }\n#[instruction(0)]\nfn f(a: &A) -> u64 { a.book.prices[0] = 1; 0 }\n";
+    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    assert!(json.contains(r#"{ "name": "prices", "type": { "array": ["u64", 4] }, "offset": 0 }"#), "{json}");
+    assert!(json.contains(r#"{ "name": "tag", "type": { "bytes": 3 }, "offset": 32 }"#), "{json}");
+    assert!(json.contains(r#""size": 40"#), "{json}");
+}

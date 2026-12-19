@@ -399,6 +399,7 @@ fn json_type(t: crate::ast::FieldTy) -> String {
     use crate::ast::FieldTy;
     match t {
         FieldTy::Bytes(n) => format!("{{ \"bytes\": {n} }}"),
+        FieldTy::Array(t, n) => format!("{{ \"array\": [{}, {n}] }}", json_str(t.name())),
         FieldTy::Scalar(Type::Struct(s, _)) => format!("{{ \"ref\": {} }}", json_str(s.rsplit("::").next().unwrap_or(s))),
         FieldTy::Scalar(t) => json_str(t.name()),
     }

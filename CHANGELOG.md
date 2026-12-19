@@ -5,6 +5,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- Array fields of any integer type, `bool` or enum: `[u64; 8]` and the
+  like, read and written by element (`r.prices[i] += v`), bounds-checked,
+  with `len()`; `[u8; N]` fields can now be written by element too. The IDL
+  writes them as `{ "array": ["u64", 8] }`. The differential tests generate
+  arrays of every element type.
 - `for i in a..b` and `for i in a..=b`, over integers of any type; an
   inclusive range can end at the type's largest value. A bare-number bound
   takes the other bound's type. The differential tests generate them.

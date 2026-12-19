@@ -631,13 +631,15 @@ impl Parser {
                 _ => return Err(Error::at(pos, "an array field's length must be a number")),
             };
             self.expect_punct("]")?;
-            if inner != "u8" {
-                return Err(Error::at(pos, format!("`[{inner}; N]` fields are not supported yet; use `[u8; N]`")));
-            }
-            if n == 0 || n > 10240 {
+            let elem = if self.is_enum(&inner) { Some(Type::U64) } else { Type::from_name(&inner).filter(|t| t.is_int() || *t == Type::Bool) };
+            let Some(elem) = elem else {
+                return Err(Error::at(pos, format!("`[{inner}; N]` fields are not supported yet: an array holds integers or `bool`s")));
+            };
+            let ft = if elem == Type::U8 { FieldTy::Bytes(n as u64) } else { FieldTy::Array(elem, n as u64) };
+            if n == 0 || ft.size() > 10240 {
                 return Err(Error::at(pos, "an array field holds 1 to 10,240 bytes"));
             }
-            return Ok(FieldTy::Bytes(n as u64));
+            return Ok(ft);
         }
         let mut name = self.ident()?;
         while self.eat_punct("::") {

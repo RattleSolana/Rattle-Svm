@@ -334,7 +334,7 @@ fn entrypoint() -> u64 {
 }
 ```
 
-- Fields are integers, `bool`, `[u8; N]`, or a reference to another
+- Fields are integers, `bool`, arrays of either (`[u64; 8]`), or a reference to another
   struct, `&S` or `&mut S` (8 bytes: its address). Reading a reference
   field gives a reference you can read fields through, so
   `pair.left.balance` works; writing through a `&S` field is an error, as
@@ -368,9 +368,34 @@ fn entrypoint() -> u64 {
 - `r.field` reads a field and `r.field = value` (or `+=` and the like)
   writes one, through a `&mut S`. A `&mut S` can be passed where a `&S` is
   expected; writing through a `&S` is an error.
-- A `[u8; N]` field reads as a `&[u8]` of length N over the struct's bytes,
-  not a copy: index it, take its `len()` or its `as_ptr()`. Write its bytes
-  with `memcpy` or `store_u8`.
+- An array field is used by element: `r.prices[i]` reads one and
+  `r.prices[i] = v` (or `+=` and the like) writes one, after checking that
+  `i` is below the length, and `r.prices.len()` is its length. A `[u8; N]`
+  field also reads whole, as a `&[u8]` of length N over the struct's bytes
+  (not a copy), with `as_ptr()`, for `memcpy` and the like. An array's
+  elements can be an enum, stored as `u64`s.
+
+```rust
+use sol::log_u64;
+
+#[repr(C)]
+struct Book {
+    count: u8,
+    prices: [u64; 4],
+    open: [bool; 4],
+}
+
+fn entrypoint() -> u64 {
+    let b = Book::at(0x3_0000_0000);
+    for i in 0..b.prices.len() {
+        b.prices[i] = 100 * (i as u64 + 1);
+        b.open[i] = i % 2 == 0;
+    }
+    b.prices[3] += 1;
+    log_u64(b.prices[3], b.open[2] as u64, Book::SIZE, 0, 0);
+    0
+}
+```
 - A `bool` field reads as `true` for any non-zero byte and is written as 0
   or 1.
 - A reference casts to its address: `r as u64`.
@@ -378,7 +403,8 @@ fn entrypoint() -> u64 {
 **Layout** is that of `#[repr(C)]` on sBPF: fields in order, each at the
 next offset that is a multiple of its alignment, and the size rounded up to
 the largest alignment. A field's alignment is its size, at most 8 (so a
-`u128` aligns to 8, as on sBPF); a `[u8; N]` or `bool` aligns to 1.
+`u128` aligns to 8, as on sBPF); a `bool` aligns to 1, and an array as its
+element.
 `#[repr(C, packed)]` leaves no padding. Without a `repr` attribute
 rattle-svm uses the `#[repr(C)]` layout; write it, since Rust would
 otherwise be free to reorder the fields. Solana's own account header has

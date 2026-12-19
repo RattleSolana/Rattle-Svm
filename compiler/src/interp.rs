@@ -350,7 +350,13 @@ impl<'a> Machine<'a> {
                 "len" | "as_ptr" => Some(Type::U64),
                 _ => self.type_in(recv, locals),
             },
-            ExprKind::Index(..) => Some(Type::U8),
+            ExprKind::Index(base, _) => match &base.kind {
+                ExprKind::Field(b, name) => match self.type_in(b, locals).and_then(|t| self.field(t, name)) {
+                    Some((_, FieldTy::Array(t, _))) => Some(t),
+                    _ => Some(Type::U8),
+                },
+                _ => Some(Type::U8),
+            },
             ExprKind::Cast(_, t) => Some(*t),
             ExprKind::If(_, then, _) => self.block_type(then, locals),
             ExprKind::Block(b) => self.block_type(b, locals),
@@ -407,6 +413,7 @@ impl<'a> Machine<'a> {
                 let at = b.word().wrapping_add(off);
                 match ft {
                     FieldTy::Bytes(n) => Ok(V::Mem(at, n)),
+                    FieldTy::Array(..) => unsupported("an array field used whole"),
                     FieldTy::Scalar(Type::Bool) => Ok(V::Bool(self.read(at, 1)?[0] != 0)),
                     FieldTy::Scalar(t) => {
                         let bytes = self.read(at, t.bits() as u64 / 8)?;
@@ -432,6 +439,24 @@ impl<'a> Machine<'a> {
                 self.write(at, &bytes)?;
                 Ok(V::Unit)
             }
+            ExprKind::Assign(place, op, value) if matches!(place.kind, ExprKind::Index(..)) => {
+                let ExprKind::Index(array, idx) = &place.kind else { unreachable!() };
+                let ExprKind::Field(base, name) = &array.kind else { return unsupported("assignment to a non-field element") };
+                let bt = self.type_of(base).unwrap_or(Type::Unit);
+                let Some((vt, _)) = self.field(bt, name).and_then(|f| f.1.element()) else { return unsupported("an unknown array") };
+                let new = match op {
+                    None => self.expr(value, Some(vt))?,
+                    Some(op) => {
+                        let combined = Expr { kind: ExprKind::Binary(*op, place.clone(), value.clone()), pos };
+                        self.expr(&combined, Some(vt))?
+                    }
+                };
+                let (at, _) = self.element_address(array, idx, pos)?;
+                let size = if vt == Type::Bool { 1 } else { vt.bits() as usize / 8 };
+                let bytes: Vec<u8> = (0..size).map(|i| (new.int() >> (8 * i)) as u8).collect();
+                self.write(at, &bytes)?;
+                Ok(V::Unit)
+            }
             ExprKind::Assign(place, op, value) => {
                 let ExprKind::Path(path) = &place.kind else { return unsupported("assignment to a non-variable") };
                 let Some((old, _)) = self.lookup(&path[0]).cloned() else { return unsupported("unknown variable") };
@@ -452,6 +477,10 @@ impl<'a> Machine<'a> {
             }
             ExprKind::Call(path, args) => self.call(path, args, pos),
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected),
+            ExprKind::Index(base, idx) if self.array_field(base).is_some() => {
+                let (at, t) = self.element_address(base, idx, pos)?;
+                self.load_value(at, t)
+            }
             ExprKind::Index(base, idx) => {
                 let b = self.expr(base, None)?;
                 let i = self.expr(idx, Some(Type::U64))?.word();
@@ -598,6 +627,7 @@ impl<'a> Machine<'a> {
 
     fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>) -> R {
         match name {
+            "len" if self.array_field(recv).is_some() => Ok(V::Int(self.array_field(recv).unwrap().1 as u128, Type::U64)),
             "len" => match self.expr(recv, None)? {
                 V::Bytes(b, _) => Ok(V::Int(b.len() as u128, Type::U64)),
                 V::Mem(_, len) => Ok(V::Int(len as u128, Type::U64)),
@@ -723,6 +753,39 @@ impl<'a> Machine<'a> {
     }
 
     /// A field's offset and type, for a reference of type `t`.
+    /// For `s.f` where `f` is a `[T; N]` field of a type other than `u8`,
+    /// the element type and length.
+    fn array_field(&self, e: &Expr) -> Option<(Type, u64)> {
+        let ExprKind::Field(base, name) = &e.kind else { return None };
+        match self.field(self.type_of(base)?, name)?.1 {
+            FieldTy::Array(t, n) => Some((t, n)),
+            _ => None,
+        }
+    }
+
+    /// The address of `array[idx]` for an array field (`[u8; N]` too),
+    /// after checking the index, and the element type.
+    fn element_address(&mut self, array: &Expr, idx: &Expr, pos: crate::error::Pos) -> Result<(u64, Type), Flow> {
+        let ExprKind::Field(base, name) = &array.kind else { return unsupported("an element of a non-field") };
+        let b = self.expr(base, None)?;
+        let Some((off, ft)) = self.field(b.ty(), name) else { return unsupported("an unknown field") };
+        let Some((t, n)) = ft.element() else { return unsupported("indexing a non-array field") };
+        let i = self.expr(idx, Some(Type::U64))?.word();
+        if i >= n {
+            return Err(self.panic(pos, "index out of bounds"));
+        }
+        Ok((b.word().wrapping_add(off).wrapping_add(i * FieldTy::Scalar(t).size()), t))
+    }
+
+    /// The value of type `t` in memory at `at`.
+    fn load_value(&mut self, at: u64, t: Type) -> R {
+        if t == Type::Bool {
+            return Ok(V::Bool(self.read(at, 1)?[0] != 0));
+        }
+        let bytes = self.read(at, t.bits() as u64 / 8)?;
+        Ok(V::Int(bytes.iter().rev().fold(0u128, |acc, b| acc << 8 | *b as u128), t))
+    }
+
     fn field(&self, t: Type, name: &str) -> Option<(u64, FieldTy)> {
         let Type::Struct(s, _) = t else { return None };
         self.structs.get(s)?.fields.iter().find(|f| f.0 == name).map(|f| (f.1, f.2))

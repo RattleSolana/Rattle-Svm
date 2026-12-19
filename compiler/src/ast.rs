@@ -164,6 +164,9 @@ pub enum FieldTy {
     Scalar(Type),
     /// `[u8; N]`; reading the field gives a `&[u8]` of length N over it.
     Bytes(u64),
+    /// `[T; N]` of another integer type or `bool`, used by element:
+    /// `s.f[i]`, `s.f[i] = v` and `s.f.len()`.
+    Array(Type, u64),
 }
 
 impl FieldTy {
@@ -172,6 +175,16 @@ impl FieldTy {
             FieldTy::Scalar(Type::Bool) => 1,
             FieldTy::Scalar(t) => t.bits() as u64 / 8,
             FieldTy::Bytes(n) => n,
+            FieldTy::Array(t, n) => FieldTy::Scalar(t).size() * n,
+        }
+    }
+
+    /// The type of one element, for `[u8; N]` and `[T; N]`, and their length.
+    pub fn element(self) -> Option<(Type, u64)> {
+        match self {
+            FieldTy::Bytes(n) => Some((Type::U8, n)),
+            FieldTy::Array(t, n) => Some((t, n)),
+            FieldTy::Scalar(_) => None,
         }
     }
 
@@ -179,6 +192,7 @@ impl FieldTy {
     pub fn align(self) -> u64 {
         match self {
             FieldTy::Bytes(_) => 1,
+            FieldTy::Array(t, _) => FieldTy::Scalar(t).align(),
             t => t.size().min(8),
         }
     }
@@ -188,6 +202,7 @@ impl FieldTy {
         match self {
             FieldTy::Scalar(t) => t,
             FieldTy::Bytes(_) => Type::Bytes,
+            FieldTy::Array(..) => Type::Unit,
         }
     }
 }
