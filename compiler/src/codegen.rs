@@ -37,6 +37,8 @@ enum Builtin {
     Abort,
     LoadU8,
     LoadU64,
+    StoreU8,
+    StoreU64,
 }
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -46,6 +48,8 @@ fn builtin(name: &str) -> Option<Builtin> {
         "abort" => Builtin::Abort,
         "load_u8" => Builtin::LoadU8,
         "load_u64" => Builtin::LoadU64,
+        "store_u8" => Builtin::StoreU8,
+        "store_u64" => Builtin::StoreU64,
         _ => return None,
     })
 }
@@ -126,7 +130,7 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
                     }
                     let last = path.last().cloned().unwrap_or_default();
                     if last == "*" {
-                        for name in ["log", "log_u64", "abort", "load_u8", "load_u64"] {
+                        for name in ["log", "log_u64", "abort", "load_u8", "load_u64", "store_u8", "store_u64"] {
                             g.imports.insert(name.to_string(), name.to_string());
                         }
                     } else if builtin(&last).is_some() {
@@ -860,6 +864,17 @@ impl Gen {
                 let (opc, ty) = if matches!(b, Builtin::LoadU8) { (sbpf::LDXB, Type::U8) } else { (sbpf::LDXDW, Type::U64) };
                 self.emit(opc, R0, R0, 0, 0);
                 return Ok(ty);
+            }
+            Builtin::StoreU8 | Builtin::StoreU64 => {
+                // Writes memory; the VM refuses writes to read-only regions.
+                let value_ty = if matches!(b, Builtin::StoreU8) { Type::U8 } else { Type::U64 };
+                if args.len() != 2 {
+                    return Err(Error::at(pos, "this builtin takes 2 arguments"));
+                }
+                self.args(args, &[Some(Type::U64), Some(value_ty)], pos)?;
+                let opc = if matches!(b, Builtin::StoreU8) { sbpf::STXB } else { sbpf::STXDW };
+                self.emit(opc, R1, R2, 0, 0);
+                return Ok(Type::Unit);
             }
         };
         if args.len() != wants.len() {

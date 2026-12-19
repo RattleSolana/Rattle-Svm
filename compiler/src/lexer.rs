@@ -123,7 +123,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
             } else if rest.chars().nth(2) == Some('\'') {
                 (chars[i + 1] as u128, 3)
             } else {
-                return Err(Error::at(pos, "unsupported character literal"));
+                // Not a literal: a prime, as in AnTT's `x'`. Contracts are
+                // skipped, and code that uses it fails in the parser.
+                advance(&mut i, &mut line, &mut col, 1);
+                out.push(Token { tok: Tok::Other('\''), pos });
+                continue;
             };
             advance(&mut i, &mut line, &mut col, len);
             out.push(Token { tok: Tok::Int(value, None), pos });

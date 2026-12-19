@@ -101,3 +101,94 @@ fn only_the_code_unlocks_over_many_random_codes() {
         assert_eq!(ok, code == CODE, "code {code:#x}");
     }
 }
+
+mod counter {
+    use super::*;
+    use litesvm::types::TransactionResult;
+    use solana_account::Account;
+    use solana_instruction::AccountMeta;
+
+    struct Setup {
+        svm: LiteSVM,
+        id: Address,
+        payer: Keypair,
+        counter: Address,
+    }
+
+    fn setup(owner_is_program: bool, data: Vec<u8>) -> Setup {
+        let mut svm = LiteSVM::new().with_mainnet_features();
+        let id = Address::new_unique();
+        svm.add_program(id, &example("counter")).unwrap();
+        let payer = Keypair::new();
+        svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+        let counter = Address::new_unique();
+        let owner = if owner_is_program { id } else { Address::new_unique() };
+        let account = Account { lamports: 1_000_000_000, data, owner, executable: false, rent_epoch: 0 };
+        svm.set_account(counter, account).unwrap();
+        Setup { svm, id, payer, counter }
+    }
+
+    fn call(s: &mut Setup, writable: bool) -> TransactionResult {
+        let meta = if writable { AccountMeta::new(s.counter, false) } else { AccountMeta::new_readonly(s.counter, false) };
+        let ix = Instruction { program_id: s.id, accounts: vec![meta], data: vec![] };
+        s.svm.expire_blockhash();
+        let tx = Transaction::new(&[&s.payer], Message::new(&[ix], Some(&s.payer.pubkey())), s.svm.latest_blockhash());
+        s.svm.send_transaction(tx)
+    }
+
+    fn count(s: &Setup) -> u64 {
+        let data = s.svm.get_account(&s.counter).unwrap().data;
+        u64::from_le_bytes(data[..8].try_into().unwrap())
+    }
+
+    #[test]
+    fn counts_up() {
+        let mut s = setup(true, vec![0; 8]);
+        for n in 1..=5 {
+            let meta = call(&mut s, true).unwrap_or_else(|e| panic!("{:?} {:#?}", e.err, e.meta.logs));
+            assert_eq!(count(&s), n);
+            assert!(meta.logs.iter().any(|l| l.contains(&format!("{n:#x}"))), "{:#?}", meta.logs);
+        }
+    }
+
+    #[test]
+    fn keeps_the_rest_of_the_data() {
+        let mut data = vec![7u8; 40];
+        data[..8].copy_from_slice(&41u64.to_le_bytes());
+        let mut s = setup(true, data);
+        call(&mut s, true).unwrap();
+        let after = s.svm.get_account(&s.counter).unwrap().data;
+        assert_eq!(u64::from_le_bytes(after[..8].try_into().unwrap()), 42);
+        assert!(after[8..].iter().all(|b| *b == 7));
+    }
+
+    #[test]
+    fn refuses_an_account_it_does_not_own() {
+        let mut s = setup(false, vec![0; 8]);
+        let err = call(&mut s, true).unwrap_err();
+        assert!(format!("{:?}", err.err).contains("Custom(3)"), "{:?}", err.err);
+        assert_eq!(count(&s), 0);
+    }
+
+    #[test]
+    fn refuses_a_read_only_account() {
+        let mut s = setup(true, vec![0; 8]);
+        let err = call(&mut s, false).unwrap_err();
+        assert!(format!("{:?}", err.err).contains("Custom(2)"), "{:?}", err.err);
+    }
+
+    #[test]
+    fn refuses_data_too_small() {
+        let mut s = setup(true, vec![0; 7]);
+        let err = call(&mut s, true).unwrap_err();
+        assert!(format!("{:?}", err.err).contains("Custom(4)"), "{:?}", err.err);
+    }
+
+    #[test]
+    fn aborts_on_overflow_and_writes_nothing() {
+        let mut s = setup(true, u64::MAX.to_le_bytes().to_vec());
+        let err = call(&mut s, true).unwrap_err();
+        assert!(err.meta.logs.iter().any(|l| l.contains("attempt to add with overflow")), "{:#?}", err.meta.logs);
+        assert_eq!(count(&s), u64::MAX);
+    }
+}

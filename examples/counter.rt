@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+//! A counter: each call adds 1 to a `u64` stored in an account.
+//!
+//! Accounts: [0] the counter, writable, owned by this program, at least 8
+//! bytes of data. Instruction data: none. The program checks all of this
+//! before it writes anything; adding past `u64::MAX` aborts.
+
+use sol::{log, log_u64, load_u8, load_u64, store_u64};
+
+const NOT_ONE_ACCOUNT: u64 = 1;
+const NOT_WRITABLE: u64 = 2;
+const NOT_OWNED: u64 = 3;
+const TOO_SMALL: u64 = 4;
+
+/// Solana's input region, for one account that isn't a duplicate:
+/// the account count, then the account's header, key, owner, lamports,
+/// data length, data, 10 KiB of room to grow, padding to 8, and its rent
+/// epoch; then the instruction data's length, the data, and the program id.
+const ACCOUNT: u64 = 8;
+const IS_WRITABLE: u64 = ACCOUNT + 2;
+const OWNER: u64 = ACCOUNT + 40;
+const DATA_LEN: u64 = ACCOUNT + 80;
+const DATA: u64 = ACCOUNT + 88;
+const GROWTH_ROOM: u64 = 10240;
+
+/// Whether the 32 bytes at `a` and at `b` are equal.
+#[total]
+fn key_eq(a: u64, b: u64) -> bool
+    ensures { result ≡ (bytes32 a ≡ bytes32 b) }
+{
+    load_u64(a) == load_u64(b)
+        && load_u64(a + 8) == load_u64(b + 8)
+        && load_u64(a + 16) == load_u64(b + 16)
+        && load_u64(a + 24) == load_u64(b + 24)
+}
+
+/// The address of the program id, which follows the instruction data.
+#[total]
+fn program_id_at(input: u64) -> u64 {
+    let data_len = load_u64(input + DATA_LEN);
+    let end = input + DATA + data_len + GROWTH_ROOM;
+    let rent_epoch = (end + 7) & !7;
+    let ix_len_at = rent_epoch + 8;
+    ix_len_at + 8 + load_u64(ix_len_at)
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64
+    ensures counted { result ≡ 0 → counter' ≡ counter + 1 }
+{
+    if load_u64(input) != 1 {
+        return NOT_ONE_ACCOUNT;
+    }
+    if load_u8(input + IS_WRITABLE) == 0 {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(input + OWNER, program_id_at(input)) {
+        return NOT_OWNED;
+    }
+    if load_u64(input + DATA_LEN) < 8 {
+        return TOO_SMALL;
+    }
+    let count = load_u64(input + DATA) + 1;
+    store_u64(input + DATA, count);
+    log("count is now");
+    log_u64(count, 0, 0, 0, 0);
+    0
+}
