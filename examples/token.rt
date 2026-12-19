@@ -73,14 +73,21 @@ const ACC_DATA_LEN: u64 = 80;
 const ACC_DATA: u64 = 88;
 const ACC_GROWTH_ROOM: u64 = 10240;
 
+// The 4 bytes after a header's flags: `accounts_ok` keeps each account's
+// data length there as the program starts, as Solana's Rust entrypoint
+// does. A CPI that resizes an account changes its `data_len` but moves
+// nothing in the input, so walking the accounts uses this length instead.
+const ACC_ORIGINAL_LEN: u64 = 4;
+
 /// The header of the account after the one at `at`.
 fn next_account(at: u64) -> u64 {
-    let end = at + ACC_DATA + load_u64(at + ACC_DATA_LEN) + ACC_GROWTH_ROOM;
+    let end = at + ACC_DATA + load_u32(at + ACC_ORIGINAL_LEN) as u64 + ACC_GROWTH_ROOM;
     ((end + 7) & !7) + 8
 }
 
-/// The header of account `index`. Callers must first check there are no
-/// duplicate accounts, which have a short header.
+/// The header of account `index`. Callers must first call `accounts_ok`,
+/// which checks there are no duplicate accounts (they have a short header)
+/// and records the lengths this walk uses.
 fn account(input: u64, index: u64) -> u64 {
     let mut at = input + 8;
     let mut i: u64 = 0;
@@ -102,6 +109,7 @@ fn accounts_ok(input: u64, count: u64) -> bool {
         if load_u8(at) != 0xff {
             return false;
         }
+        store_u32(at + ACC_ORIGINAL_LEN, load_u64(at + ACC_DATA_LEN) as u32);
         at = next_account(at);
         i += 1;
     }
