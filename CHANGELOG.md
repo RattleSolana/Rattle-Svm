@@ -90,6 +90,15 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   seed of a different type in each (a `u64` here, a `u32` there), giving
   one account two seed layouts. Such an argument now has one type across
   the instructions that use the struct (a compile error otherwise).
+- The check that no two `Account<T>` types share a discriminator compared
+  types as written, so `Account<State>` in `mod a` and in `mod b` (two
+  different structs) with the same `#[discriminator(5)]` compiled, and
+  either could pose as the other. Types are now compared by the struct
+  their names resolve to (which also accepts one type written two ways,
+  `State` and `a::State`). The IDL's `accounts` likewise lists each
+  resolved type with the discriminator its accounts are checked for: it
+  had ignored `#[discriminator(N)]`, hashed a qualified name as written,
+  and could describe another module's struct of the same name.
 
 ### Compiler
 - Local fixed arrays: `let a = [0u64; 4];`, `let b = [x, y, z];`, `let c:

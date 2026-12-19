@@ -665,6 +665,18 @@ fn json_type(t: crate::ast::FieldTy) -> String {
     }
 }
 
+/// The struct an `Account<T>` field's `T` resolves to, by its path from the
+/// root: the type of the field in the struct generated for `st`.
+pub fn data_type(program: &crate::ast::Program, st: &AccStruct, f: &AccField) -> Option<String> {
+    program.items.iter().find_map(|i| match i {
+        crate::ast::Item::Struct(s) if s.name == st.name => s.fields.iter().find(|x| x.name == f.name).and_then(|x| match x.ty {
+            crate::ast::FieldTy::Scalar(Type::Struct(full, _)) => Some(full.to_string()),
+            _ => None,
+        }),
+        _ => None,
+    })
+}
+
 /// An instruction's `#[accounts]` struct: the one its first parameter's
 /// type resolves to, by its path from the root.
 pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> Option<&'a AccStruct> {
@@ -696,10 +708,12 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
         program.items.iter().filter(|i| matches!(i, crate::ast::Item::Struct(s) if s.name.rsplit("::").next() == Some(short))).count()
     };
     let mut discs: Vec<(u64, String)> = Vec::new();
-    for f in iface.structs.iter().flat_map(|s| &s.fields) {
+    for (st, f) in iface.structs.iter().flat_map(|s| s.fields.iter().map(move |f| (s, f))) {
         let Some(d) = &f.data else { continue };
         let short = d.rsplit("::").next().unwrap_or(d);
         let shared = named(short) > 1;
+        // The type by the struct its name resolves to.
+        let ty = data_type(program, st, f).unwrap_or_else(|| d.clone());
         if shared && f.discriminator.is_none() {
             return Err(Error::at(
                 f.pos,
@@ -708,7 +722,6 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
             .help("give each such account its own `#[discriminator(N)]`, or rename one of the structs"));
         }
         let value = f.discriminator.unwrap_or_else(|| discriminator(short));
-        let ty = if shared { d.clone() } else { short.to_string() };
         match discs.iter().find(|x| x.0 == value) {
             Some((_, other)) if *other != ty => {
                 return Err(Error::at(f.pos, format!("`{other}` and `{ty}` would share the discriminator {value:#x}, so one could pose as the other")));
@@ -765,7 +778,9 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         })
     };
     let mut out = format!("{{\n  \"idl\": \"rattle/0.1\",\n  \"name\": {},\n  \"instructions\": [", json_str(name));
-    let mut data_types: Vec<String> = Vec::new();
+    // Each account type, resolved, with the discriminator its accounts are
+    // checked for.
+    let mut data_types: Vec<(String, u64)> = Vec::new();
     for (k, ins) in iface.instructions.iter().enumerate() {
         let fields = instruction_struct(program, ins).map(|s| s.fields.clone()).unwrap_or_default();
         out.push_str(if k == 0 { "\n" } else { ",\n" });
@@ -787,8 +802,11 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             if let Some(d) = &f.data {
                 let short = d.rsplit("::").next().unwrap_or(d).to_string();
                 parts.push(format!("\"data\": {}", json_str(&short)));
-                if !data_types.contains(d) {
-                    data_types.push(d.clone());
+                let st = instruction_struct(program, ins);
+                let full = st.and_then(|st| data_type(program, st, f)).unwrap_or_else(|| d.clone());
+                let value = f.discriminator.unwrap_or_else(|| discriminator(&short));
+                if !data_types.contains(&(full.clone(), value)) {
+                    data_types.push((full, value));
                 }
             }
             if let Some(d) = f.discriminator {
@@ -841,11 +859,15 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
     }
     out.push_str(if iface.instructions.is_empty() { "],\n" } else { "\n  ],\n" });
     out.push_str("  \"accounts\": [");
-    for (k, d) in data_types.iter().enumerate() {
+    for (k, (d, value)) in data_types.iter().enumerate() {
         out.push_str(if k == 0 { "\n" } else { ",\n" });
         let short = d.rsplit("::").next().unwrap_or(d);
-        let disc = discriminator(d).to_le_bytes().map(|b| b.to_string()).join(", ");
-        let Some(s) = find(d) else {
+        let disc = value.to_le_bytes().map(|b| b.to_string()).join(", ");
+        let exact = program.items.iter().find_map(|i| match i {
+            Item::Struct(s) if s.name == *d => Some(s),
+            _ => None,
+        });
+        let Some(s) = exact.or_else(|| find(d)) else {
             out.push_str(&format!("    {{ \"name\": {}, \"discriminator\": [{disc}] }}", json_str(short)));
             continue;
         };

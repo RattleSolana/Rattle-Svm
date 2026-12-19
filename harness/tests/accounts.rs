@@ -859,3 +859,28 @@ fn a_seed_argument_has_one_type() {
     let e = rattle_svm::compile(&src("u32")).err().expect("`x` a u64 and a u32").to_string();
     assert!(e.contains("is a `u32` here and a `u64` in another instruction"), "{e}");
 }
+
+/// Account types are told apart by the struct their name resolves to, not
+/// by how it is written: `State` in `mod a` and `State` in `mod b` are two
+/// types, and one discriminator for both would let either pose as the
+/// other.
+#[test]
+fn account_types_are_compared_by_what_they_resolve_to() {
+    let module = |m: &str, d: &str| {
+        format!("mod {m} {{\n    #[repr(C)]\n    pub struct State {{ pub v: u64 }}\n    #[accounts]\n    pub struct Ctx {{ #[signer] user: Account, {d} s: Account<State> }}\n}}\n")
+    };
+    let src = |da: &str, db: &str| {
+        format!("use sol::*;\n{}{}#[instruction(0)]\nfn f(x: &a::Ctx) -> u64 {{ 0 }}\n#[instruction(1)]\nfn g(x: &b::Ctx) -> u64 {{ 0 }}\n", module("a", da), module("b", db))
+    };
+    let e = rattle_svm::compile(&src("#[discriminator(5)]", "#[discriminator(5)]")).err().expect("one discriminator for two types").to_string();
+    assert!(e.contains("`a::State` and `b::State` would share the discriminator"), "{e}");
+    rattle_svm::compile(&src("#[discriminator(5)]", "#[discriminator(6)]")).unwrap_or_else(|e| panic!("{e}"));
+    // One type written two ways is one type.
+    let same = "use sol::*;\nmod a {\n    #[repr(C)]\n    pub struct State { pub v: u64 }\n}\nuse a::State;\n#[accounts]\nstruct S { #[signer] user: Account, s: Account<State>, t: Account<a::State> }\n#[instruction(0)]\nfn f(x: &S) -> u64 { 0 }\n";
+    rattle_svm::compile(same).unwrap_or_else(|e| panic!("{e}"));
+    // The IDL gives each type the discriminator its accounts are checked for.
+    let json = rattle_svm::idl_files("p.rt", &src("#[discriminator(5)]", "#[discriminator(6)]"), &mut |_| None, "p").unwrap();
+    let five = 5u64.to_le_bytes().map(|b| b.to_string()).join(", ");
+    let six = 6u64.to_le_bytes().map(|b| b.to_string()).join(", ");
+    assert!(json.contains(&format!("\"discriminator\": [{five}]")) && json.contains(&format!("\"discriminator\": [{six}]")), "{json}");
+}
