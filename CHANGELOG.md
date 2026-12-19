@@ -14,6 +14,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of e53de27, MEDIUM: the IDLs named a struct held in place (in a
+  `List`, an array or a field) by the last part of its path, so
+  `List<m::Inner, 2>` and a root `Inner` both became `Inner`, and
+  Anchor's IDL used one's layout for both (dropping the padding before
+  the 8-aligned slots): clients would have misread the account. They
+  are now named by their path (`m::Inner`, `m_Inner` in Anchor's
+  format); tested with two structs of one name.
 - Audit L1: a padded struct argument is copied to the heap at
   `0x3_0000_7000`, which LANGUAGE.md still called the program's: a store
   there changed the argument after its checks. The memory map now lists

@@ -147,7 +147,9 @@ gives: one as `{ "defined": "Order" }`, an array of them as
 starting at offset 4, or 8 when `T` aligns to 8, of which the first
 length are in use; the list's size rounds up to its alignment (4, or
 `T`'s when more). For example `List<u64, 3>` is 32 bytes: the length,
-4 bytes of padding, three `u64`s.
+4 bytes of padding, three `u64`s. A held struct is named by its path from the
+root (`"m::Inner"`; in Anchor's format `m_Inner`), so two structs of one
+name in different modules stay two types.
 
 An argument can also be (the arguments only):
 

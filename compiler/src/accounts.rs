@@ -1425,7 +1425,9 @@ fn json_type(t: crate::ast::FieldTy) -> String {
 /// IDL writes it: `"u64"`, `"pubkey"`, `{ "defined": "S" }`.
 fn element_json(t: Type) -> String {
     match t {
-        Type::Struct(s, _) => format!("{{ \"defined\": {} }}", json_str(s.rsplit("::").next().unwrap_or(s))),
+        // By its path: two structs of one name in different modules are
+        // different types with different layouts.
+        Type::Struct(s, _) => format!("{{ \"defined\": {} }}", json_str(s)),
         Type::Bytes => "\"pubkey\"".to_string(),
         t => json_str(t.name()),
     }
@@ -1991,7 +1993,7 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         }).collect();
         out.push_str(&format!(
             "    {{ \"name\": {}, \"size\": {}, \"align\": {}, \"fields\": [{}] }}",
-            json_str(s.name.rsplit("::").next().unwrap_or(&s.name)),
+            json_str(&s.name),
             layout.size,
             layout.align,
             fields.join(", ")

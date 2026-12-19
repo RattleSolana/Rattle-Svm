@@ -174,3 +174,43 @@ fn f(a: &Use) -> u64 { a.book.orders.push_zeroed().price = 1; 0 }
         assert_eq!(sum, size, "{name}");
     }
 }
+
+/// Audit of e53de27, MEDIUM: a struct from a module held in place is named
+/// by its path, so two structs called `Inner` stay two types in both IDLs,
+/// each with its own layout (and a list of the 8-aligned one keeps its
+/// padding before the slots).
+#[test]
+fn held_structs_of_the_same_name_stay_apart() {
+    let src = r#"
+mod m {
+    #[repr(C)]
+    pub struct Inner { pub a: u64 }
+}
+#[repr(C, packed)]
+struct Inner { b: u8 }
+#[repr(C)]
+struct Book { xs: List<m::Inner, 2>, y: Inner }
+#[accounts]
+struct Use { #[writable] book: Account<Book> }
+#[instruction(0)]
+fn f(a: &Use) -> u64 { a.book.xs.push_zeroed().a = 1; a.book.y.b = 2; 0 }
+"#;
+    let own = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    for want in [
+        r#"{ "name": "xs", "type": { "list": [{ "defined": "m::Inner" }, 2] }, "offset": 0 }"#,
+        r#"{ "name": "y", "type": { "defined": "Inner" }, "offset": 24 }"#,
+        r#"{ "name": "m::Inner", "size": 8, "align": 8"#,
+        r#"{ "name": "Inner", "size": 1, "align": 1"#,
+    ] {
+        assert!(own.contains(want), "no {want} in\n{own}");
+    }
+    let v = idl(src);
+    let types = v.get("types").arr();
+    let book = types.iter().find(|t| t.get("name").str() == Some("Book")).expect("Book");
+    let fields: Vec<String> = book.get("type").get("fields").arr().iter().map(|f| format!("{} {}", f.get("name").str().unwrap(), f.get("type").text())).collect();
+    assert_eq!(fields[..3], [r#"xs_len "u32""#, r#"_padding0 {"array":["u8",4]}"#, r#"xs {"array":[{"defined":{"name":"m_Inner"}},2]}"#], "{fields:?}");
+    assert_eq!(fields[3], r#"y {"defined":{"name":"Inner"}}"#, "{fields:?}");
+    for name in ["m_Inner", "Inner"] {
+        assert!(types.iter().any(|t| t.get("name").str() == Some(name)), "no {name}");
+    }
+}
