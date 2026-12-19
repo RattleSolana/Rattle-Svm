@@ -42,6 +42,11 @@ pub struct Outcome {
     pub logs: Vec<String>,
     /// The entry point's return value, or why it stopped.
     pub result: Result<u64, Stop>,
+    /// A floor on the compute units the compiled program spends on the
+    /// same run: one per step, and what the runtime charges for each
+    /// syscall at least. A run the VM stops for compute must have a large
+    /// one.
+    pub work: u64,
 }
 
 pub struct Config {
@@ -76,6 +81,7 @@ pub fn run(program: &Program, config: Config) -> Outcome {
         slot: config.slot,
         rent: config.rent,
         steps: 0,
+        syscalls: 0,
         step_limit: config.step_limit,
         want_option: None,
     };
@@ -226,6 +232,8 @@ struct Machine<'a> {
     slot: u64,
     rent: (u64, f64),
     steps: u64,
+    /// What the runtime charges for the syscalls run, at least.
+    syscalls: u64,
     step_limit: u64,
     /// The type the context expects of the call being run, for `Some(..)`.
     want_option: Option<Type>,
@@ -233,7 +241,7 @@ struct Machine<'a> {
 
 impl<'a> Machine<'a> {
     fn finish(self, result: Result<u64, Stop>) -> Outcome {
-        Outcome { logs: self.logs, result }
+        Outcome { logs: self.logs, result, work: self.steps + self.syscalls }
     }
 
     fn step(&mut self) -> Result<(), Flow> {
@@ -962,6 +970,15 @@ impl<'a> Machine<'a> {
     }
 
     fn builtin(&mut self, name: &str, args: &[Expr]) -> R {
+        self.syscalls += match name {
+            "log" | "log_u64" | "log_pubkey" | "log_data" | "slot" | "rent_lamports_per_byte_year" | "rent_exemption_threshold_bits" => 100,
+            "rent_minimum" => 200,
+            "sha256" => 85,
+            "memcpy" | "memcmp" => 10,
+            "create_program_address" | "try_find_program_address" => 1500,
+            "invoke_signed" => 1000,
+            _ => 0,
+        };
         let width = |n: &str| -> u32 { n.trim_start_matches("load_u").trim_start_matches("store_u").parse().unwrap_or(64) };
         match name {
             "log" => {

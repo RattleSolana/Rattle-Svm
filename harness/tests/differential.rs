@@ -1631,6 +1631,11 @@ enum Ending {
     Abort,
 }
 
+/// The least work (`interp::Outcome::work`) the interpreter must do on a
+/// run the VM stops for compute: its 200,000 units, over a generous
+/// 16 units per step.
+const OUT_OF_COMPUTE_WORK: u64 = 200_000 / 16;
+
 fn check(src: &str) -> Verdict {
     let program = match rattlec::compile(src) {
         Ok(p) => p,
@@ -1644,6 +1649,18 @@ fn check(src: &str) -> Verdict {
     let want = interp::run(&ast, interp::Config { input, rent: (2575, 1.0), ..interp::Config::default() });
     let got = run_vm(&program);
     if got.logs.iter().any(|l| l.contains("exceeded CUs")) || got.err.contains("ComputationalBudgetExceeded") {
+        if std::env::var("RATTLE_DIFF_SHOW_WORK").is_ok() {
+            eprintln!("out of compute: interpreter work {}, {} logs, vm {} logs", want.work, want.logs.len(), got.logs.len());
+        }
+        // The VM ran out where the interpreter has no limit: what it did up
+        // to then must still agree, and the interpreter must have done
+        // enough to plausibly need the units.
+        if !want.logs.starts_with(&got.logs) {
+            return Verdict::Differ(format!("out of compute, after logs the interpreter didn't make:\n  interpreter {:#?}\n  vm {:#?}", want.logs, got.logs));
+        }
+        if want.work < OUT_OF_COMPUTE_WORK && !matches!(want.result, Err(Stop::StepLimit)) {
+            return Verdict::Differ(format!("out of compute, though the interpreter did only {} units of work: {:?}", want.work, want.result));
+        }
         return Verdict::OutOfCompute;
     }
     let outcome_ok = match &want.result {
@@ -1848,4 +1865,7 @@ fn one_file() {
 #[test]
 fn out_of_compute_past_the_log_limit() {
     assert!(matches!(check(&generate(10145532)), Verdict::OutOfCompute));
+    // A tight loop runs out too, with little to log.
+    let spin = "use sol::*;\nfn entrypoint() -> u64 {\n    let mut i: u64 = 0;\n    let mut s: u64 = 0;\n    while i < 10000000 {\n        s = s ^ i;\n        i += 1;\n    }\n    s & 1\n}\n";
+    assert!(matches!(check(spin), Verdict::OutOfCompute));
 }

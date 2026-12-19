@@ -33,6 +33,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   the first 16 that can be seeds; both now use the dispatcher's list.
 - Audit I2: a struct that is both an `#[event]` and an argument was listed
   twice in the Anchor IDL's `types`; it is listed once.
+- Audit I1 (tests): a VM run that ran out of compute skipped every
+  comparison. Now its logs must start the interpreter's, and the
+  interpreter must have done enough work to need the units
+  (`interp::Outcome::work`: steps plus what the runtime charges for each
+  syscall, at least 1/16 of the budget) or hit its own step limit.
 
 ### Language
 - Instruction arguments beyond integers and `bool`, in Borsh's layout:
