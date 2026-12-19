@@ -8,6 +8,7 @@ use std::process::ExitCode;
 fn usage() -> ExitCode {
     eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
     eprintln!("       rattle-svm annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
+    eprintln!("       rattle-svm fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
     ExitCode::from(2)
 }
 
@@ -27,6 +28,9 @@ fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("annotate") {
         return annotate(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("fmt") {
+        return fmt(&args[1..]);
     }
     if args.first().map(String::as_str) != Some("build") || args.len() < 2 {
         return usage();
@@ -138,4 +142,39 @@ fn annotate(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `rattle-svm fmt [--check] <file.rt>..`: formats each file in place, or
+/// with `--check` lists the files that aren't formatted and fails.
+fn fmt(args: &[String]) -> ExitCode {
+    let check = args.iter().any(|a| a == "--check");
+    let files: Vec<&String> = args.iter().filter(|a| *a != "--check").collect();
+    if files.is_empty() {
+        return usage();
+    }
+    let mut unformatted = false;
+    for path in files {
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("rattle-svm: can't read {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(out) = rattle_svm::fmt::format(&src) else {
+            eprintln!("rattle-svm: {path}: an unterminated string or comment; not formatted");
+            return ExitCode::FAILURE;
+        };
+        if out == src {
+            continue;
+        }
+        if check {
+            println!("{path}");
+            unformatted = true;
+        } else if let Err(e) = std::fs::write(path, out) {
+            eprintln!("rattle-svm: can't write {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if unformatted { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }

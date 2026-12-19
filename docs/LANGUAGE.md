@@ -20,6 +20,7 @@ the compiler.
 - [Accounts and instructions](#accounts-and-instructions)
 - [Cross-program calls](#cross-program-calls)
 - [What the prover reads and rattle-svm sets aside](#what-the-prover-reads-and-rattle-svm-sets-aside)
+- [Tools](#tools)
 - [Limits](#limits)
 - [What isn't supported yet](#what-isnt-supported-yet)
 
@@ -1356,6 +1357,28 @@ fn entrypoint() -> u64 {
 rattle-svm doesn't check these clauses: they say what the prover would
 check, and a program compiled by rattle-svm alone has only its tests behind
 it.
+
+## Tools
+
+### Formatting
+
+`rattle-svm fmt file.rt ..` rewrites each file in one layout: four spaces
+of indentation for each bracket still open (and four more for a line that
+continues an expression, or a contract clause), one space around binary
+operators and after commas and colons, none inside brackets, `Name<T>`
+and `sol::{a, b}` tight, at most one blank line in a row. It keeps every
+token, comment and line break where it was, so it never changes what a
+program means or the bytes it compiles to, and formatting twice gives
+what formatting once does. `rattle-svm fmt --check file.rt ..` changes
+nothing: it lists the files that aren't formatted and fails if any
+aren't, for CI.
+
+```text
+fn  f(a:u64,b : u64)->u64{        fn f(a: u64, b: u64) -> u64 {
+let x=a+ -b*(a-1);          =>        let x = a + -b * (a - 1);
+x                                     x
+}                                 }
+```
 
 ## Limits
 

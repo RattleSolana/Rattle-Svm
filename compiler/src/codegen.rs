@@ -2122,9 +2122,24 @@ impl Gen {
     }
 }
 
+thread_local! {
+    static MASK_POSITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While on, panic messages say `?:?` for where, so that programs that
+/// differ only in layout (as `fmt` changes it) compile to the same bytes.
+/// For tests.
+#[doc(hidden)]
+pub fn mask_positions(on: bool) {
+    MASK_POSITIONS.with(|m| m.set(on));
+}
+
 /// Where a panic is, as its message says: `line:col` in the root file,
 /// `name:line:col` in another.
 pub fn place(files: &[String], pos: Pos) -> String {
+    if MASK_POSITIONS.with(|m| m.get()) {
+        return "?:?".to_string();
+    }
     match files.get(pos.file as usize) {
         Some(name) if pos.file != 0 => format!("{name}:{}:{}", pos.line, pos.col),
         _ => format!("{}:{}", pos.line, pos.col),

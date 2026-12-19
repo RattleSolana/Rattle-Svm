@@ -4,6 +4,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Tools
+- `rattle-svm fmt [--check] file.rt ..`: a formatter that keeps tokens,
+  comments and line breaks, and sets indentation and spacing. Every
+  example and the programs in the tests are formatted; formatting is
+  idempotent and keeps the compiled bytes (tested, also from badly laid
+  out copies).
+
 ## [0.3.0] - 2026-12-19
 
 ### Security

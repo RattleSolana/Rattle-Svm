@@ -9,6 +9,7 @@ pub mod accounts;
 pub mod annotate;
 pub mod sha256;
 pub mod elf;
+pub mod fmt;
 pub mod interp;
 pub mod error;
 pub mod lexer;
