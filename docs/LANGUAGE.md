@@ -937,6 +937,7 @@ of the runtime's syscalls.
 | `rent_lamports_per_byte_year() -> u64` | the rent sysvar's lamports per byte-year | `sol_get_rent_sysvar` |
 | `rent_exemption_threshold_bits() -> u64` | the rent sysvar's exemption threshold, an `f64`, as its bits | `sol_get_rent_sysvar` |
 | `memcpy(to, from, len: u64)` | copies `len` bytes | `sol_memcpy_` |
+| `log_data(slices, count)` | logs `count` byte slices (`{ address, length }` each) as `Program data:` in Base64 | `sol_log_data` |
 | `memcmp(a, b, len, out: u64)` | compares `len` bytes; writes 0 as an `i32` at `out` when equal | `sol_memcmp_` |
 | `invoke_signed(ix, infos, n_infos, seeds, n_seeds: u64) -> u64` | calls another program | `sol_invoke_signed_c` |
 | `create_program_address(seeds, n, program, out: u64) -> u64` | derives a program address | `sol_create_program_address` |
@@ -1251,7 +1252,43 @@ an `Account`). `account(input, i)` walks the input; for an account
 passed twice it gives the header of the first, and `next_account`
 aborts rather than read a repeated account's short entry as a header.
 
-The accounts API uses the last 2 KiB of the heap (from `0x3_0000_7800`);
+### Events
+
+An `#[event] struct` declares something a program tells its clients:
+`emit!(E { field: value, .. })` logs it with `sol_log_data`, as Anchor
+does, so explorers and clients find it as `Program data:` in the logs: the
+8 bytes of its discriminator (the first 8 bytes of
+SHA-256("event:E")), then the fields in order, packed, little-endian. A
+field is an integer, a `bool` or bytes (`[u8; N]` or `Pubkey`), whose
+value in `emit!` is the address of the bytes; all of them, in the order
+the struct declares them (a field named like a variable can be just its
+name). The IDL lists the events. `emit!` builds the event in the 1 KiB
+below the accounts API's memory, at most 1,008 bytes of it.
+
+```rust
+use sol::*;
+
+#[event]
+struct Deposited {
+    user: Pubkey,
+    amount: u64,
+}
+
+#[accounts]
+struct Deposit {
+    #[signer]
+    user: Account,
+}
+
+#[instruction(0)]
+fn deposit(a: &Deposit, amount: u64) -> u64 {
+    emit!(Deposited { user: a.user.key.as_ptr(), amount });
+    0
+}
+```
+
+The accounts API uses the last 2 KiB of the heap (from `0x3_0000_7800`),
+and `emit!` the KiB before it;
 the rest is the program's.
 
 ## Cross-program calls

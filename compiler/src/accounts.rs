@@ -28,6 +28,56 @@ const HEAP_END: u64 = 0x3_0000_8000;
 /// data's length, then each account's header address (0 for a duplicate),
 /// for the first `MAX_ACCOUNTS`.
 pub const WALK_TABLE: u64 = HEAP_END - 528;
+/// Where `emit!` builds an event: 1 KiB below the struct, the slice that
+/// `sol_log_data` takes at its end.
+pub const EVENT_AT: u64 = STRUCT_AT - 1024;
+pub const EVENT_MAX: u64 = 1024 - 16;
+
+/// An event's discriminator: the first 8 bytes of sha256("event:Name"),
+/// as Anchor's.
+pub fn event_discriminator(name: &str) -> u64 {
+    let short = name.rsplit("::").next().unwrap_or(name);
+    let hash = crate::sha256::digest(format!("event:{short}").as_bytes());
+    u64::from_le_bytes(hash[..8].try_into().unwrap())
+}
+
+/// The function an `#[event] struct` gets, behind `emit!(E { .. })`: it
+/// takes the fields in order (a `[u8; N]` by its address), writes the
+/// discriminator and each field packed (as Borsh does) and logs them with
+/// `sol_log_data`.
+pub fn event_fn(name: &str, public: bool, fields: &[crate::ast::FieldDef], pos: Pos) -> Result<String, Error> {
+    use crate::ast::FieldTy;
+    let vis = if public { "pub " } else { "" };
+    let mut params = Vec::new();
+    let mut body = format!("    sol::store_u64({EVENT_AT:#x}, {:#x});\n", event_discriminator(name));
+    let mut at = 8u64;
+    for (i, f) in fields.iter().enumerate() {
+        let (ty, size, write) = match f.ty {
+            FieldTy::Bytes(n) => ("u64".to_string(), n, format!("sol::memcpy({:#x}, v{i}, {n})", EVENT_AT + at)),
+            FieldTy::Scalar(t) if t.is_int() || t == Type::Bool => {
+                let bits = if t == Type::Bool { 8 } else { t.bits() };
+                (t.name().to_string(), bits as u64 / 8, format!("sol::store_u{bits}({:#x}, v{i} as u{bits})", EVENT_AT + at))
+            }
+            _ => return Err(Error::at(f.pos, format!("`{name}`: an event's field is an integer, a `bool` or bytes (`[u8; N]`, `Pubkey`)"))),
+        };
+        params.push(format!("v{i}: {ty}"));
+        body.push_str(&format!("    {write};\n"));
+        at += size;
+    }
+    if at > EVENT_MAX {
+        return Err(Error::at(pos, format!("`{name}` is {at} bytes as an event; at most {EVENT_MAX}")));
+    }
+    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    Ok(format!(
+        "{vis}fn {name}__emit__{}({}) {{\n{body}    sol::store_u64({:#x}, {EVENT_AT:#x});\n    sol::store_u64({:#x}, {at});\n    sol::log_data({:#x}, 1);\n}}\n",
+        names.join("__"),
+        params.join(", "),
+        EVENT_AT + EVENT_MAX,
+        EVENT_AT + EVENT_MAX + 8,
+        EVENT_AT + EVENT_MAX,
+    ))
+}
+
 /// Where `S__try_load` builds the struct.
 pub const STRUCT_AT: u64 = HEAP_END - 2048;
 pub const MAX_ACCOUNTS: usize = 64;
@@ -1096,6 +1146,34 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
             return Err(Error::at(pos, what).help("an `#[instruction]` gets its accounts as its first parameter"));
         }
     }
+    // `emit!(E { .. })` names `E`'s fields, in order.
+    let defined: Vec<&str> = program.items.iter().filter_map(|i| match i {
+        crate::ast::Item::Fn(f) if f.name.contains("__emit__") => Some(f.name.as_str()),
+        _ => None,
+    }).collect();
+    let mut bad: Option<(String, Pos)> = None;
+    for item in &program.items {
+        let crate::ast::Item::Fn(f) = item else { continue };
+        crate::codegen::visit_block(&f.body, &mut |e| {
+            let crate::ast::ExprKind::Call(path, _) = &e.kind else { return };
+            let Some((ev, given)) = path.last().and_then(|n| n.split_once("__emit__")) else { return };
+            if bad.is_some() || defined.contains(&path.last().unwrap().as_str()) {
+                return;
+            }
+            let short = ev.rsplit("::").next().unwrap_or(ev);
+            let want = defined.iter().find_map(|d| d.strip_prefix(&format!("{ev}__emit__")));
+            bad = Some((
+                match want {
+                    Some(w) => format!("`emit!({short} {{ .. }})` gives `{}`; `{short}` has `{}`, in that order", given.replace("__", ", "), w.replace("__", ", ")),
+                    None => format!("`{short}` isn't an `#[event]` struct"),
+                },
+                e.pos,
+            ));
+        });
+    }
+    if let Some((msg, pos)) = bad {
+        return Err(Error::at(pos, msg));
+    }
     // A `space` known when compiled, and in range.
     for st in &iface.structs {
         for (k, f) in st.fields.iter().enumerate() {
@@ -1345,6 +1423,22 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         out.push_str("\n      ]\n    }");
     }
     out.push_str(if data_types.is_empty() { "],\n" } else { "\n  ],\n" });
+    out.push_str("  \"events\": [");
+    let events: Vec<&crate::ast::StructDef> = program.items.iter().filter_map(|i| match i {
+        Item::Struct(s) if program.items.iter().any(|g| matches!(g, Item::Fn(f) if f.name.strip_prefix(&s.name).is_some_and(|r| r.starts_with("__emit__")))) => Some(s),
+        _ => None,
+    }).collect();
+    for (k, s) in events.iter().enumerate() {
+        out.push_str(if k == 0 { "\n" } else { ",\n" });
+        let short = s.name.rsplit("::").next().unwrap_or(&s.name);
+        let disc = event_discriminator(short).to_le_bytes().map(|b| b.to_string()).join(", ");
+        let fields: Vec<String> = s.fields.iter().map(|f| {
+            let ty = if f.pubkey { json_str("pubkey") } else { json_type(f.ty) };
+            format!("{{ \"name\": {}, \"type\": {ty} }}", json_str(&f.name))
+        }).collect();
+        out.push_str(&format!("    {{ \"name\": {}, \"discriminator\": [{disc}], \"fields\": [{}] }}", json_str(short), fields.join(", ")));
+    }
+    out.push_str(if events.is_empty() { "],\n" } else { "\n  ],\n" });
     out.push_str("  \"errors\": [");
     let mut errors: Vec<(String, u64, Option<String>)> =
         iface.errors.iter().map(|(n, c)| (n.clone(), *c, iface.error_msgs.iter().find(|m| m.0 == *c).map(|m| m.1.clone()))).collect();

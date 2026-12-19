@@ -54,11 +54,11 @@ enum Builtin {
 }
 
 /// Every builtin's name, for `use sol::*`.
-pub const BUILTIN_NAMES: [&str; 24] = [
+pub const BUILTIN_NAMES: [&str; 25] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp", "rent_lamports_per_byte_year",
-    "rent_exemption_threshold_bits", "rent_minimum", "sha256",
+    "rent_exemption_threshold_bits", "rent_minimum", "sha256", "log_data",
 ];
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -94,6 +94,8 @@ fn builtin(name: &str) -> Option<Builtin> {
         "log_pubkey" => sys("sol_log_pubkey", 1, false),
         // (a, b, length, result out: i32) ; 0 in *out when equal
         "memcmp" => sys("sol_memcmp_", 4, false),
+        // (slices: { address, length }, count)
+        "log_data" => sys("sol_log_data", 2, false),
         _ => return None,
     })
 }

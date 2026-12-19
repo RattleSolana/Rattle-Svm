@@ -469,11 +469,18 @@ impl Resolver<'_> {
             return Ok(());
         }
         // `S::at` and `S::SIZE` for a struct `S`, wherever it is.
-        if path.len() >= 2 && matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load")) {
+        if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
             if let Ok(Some(Target::Item { full, kind: Kind::Struct, .. })) = self.lookup(&path[..path.len() - 1], pos) {
                 let last = path.last().cloned().unwrap_or_default();
-                // `S::load(input)` for an `#[accounts]` struct: its loader.
-                *path = if last == "load" { vec![format!("{full}__load")] } else { vec![full, last] };
+                // `S::load(input)` for an `#[accounts]` struct: its loader;
+                // `emit!(E { .. })`: the event's function.
+                *path = if last == "load" {
+                    vec![format!("{full}__load")]
+                } else if last.starts_with("__emit__") {
+                    vec![format!("{full}{last}")]
+                } else {
+                    vec![full, last]
+                };
                 return Ok(());
             }
         }

@@ -51,6 +51,7 @@ in `playground/rattle_svm.js`, which returns it parsed.
       ]
     }
   ],
+  "events": [],
   "errors": [
     { "code": 6000, "name": "Slippage", "msg": "The swap would pay out less than the minimum asked for." }
   ],
@@ -112,6 +113,18 @@ the 8 bytes of `discriminator` (the first 8 bytes of
 SHA-256("account:Name")), then the struct, of `size` bytes, each field at
 its byte `offset` from the struct's start, so at `8 + offset` in the data
 (`#[repr(C)]` alignment, or none when packed).
+
+### `events[]`
+
+The `#[event]` structs: each `emit!` logs, as `Program data: ` and Base64
+(`sol_log_data`), the 8 bytes of `discriminator` (the first 8 bytes of
+SHA-256("event:Name"), as Anchor's) and then `fields` in order, packed
+with no padding, little-endian (a `bool` 1 byte, a `pubkey` or `bytes` as
+they are). For example:
+
+```json
+{ "name": "Deposited", "discriminator": [..], "fields": [{ "name": "user", "type": "pubkey" }, { "name": "amount", "type": "u64" }] }
+```
 
 ### `errors[]`
 

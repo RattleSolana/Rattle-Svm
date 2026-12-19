@@ -5,6 +5,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Accounts
+- Events: `#[event] struct E { .. }` and `emit!(E { field: value, .. })`,
+  logged with `sol_log_data` as Anchor does: the event's discriminator
+  (SHA-256("event:E"), 8 bytes), then its fields packed. The IDL lists
+  `events`. `sol::log_data(slices, count)` is a builtin.
 - Audit of `#[init(payer)]` and `#[close]`: an `#[init(payer)]` account
   skipped its `#[address(..)]` check, so a keypair account of the
   signer's choosing could be created in place of the address the IDL

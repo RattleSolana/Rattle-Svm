@@ -452,6 +452,12 @@ impl Parser {
                 }
             }
             let packed = attrs.iter().any(|a| a == "repr_packed");
+            if attrs.iter().any(|a| a == "event") {
+                // Its `emit!` function, after it.
+                let src = accounts::event_fn(&name, public, &fields, pos)?;
+                let items = self.generated(&src, pos)?;
+                self.pending.extend(items);
+            }
             return Ok(Some(Item::Struct(StructDef { name, fields, packed, public, pos })));
         }
         if let Tok::Ident(w) = self.peek() {
@@ -1439,6 +1445,32 @@ impl Parser {
                     let mut path = vec![self.ident()?];
                     while self.eat_punct("::") {
                         path.push(self.ident()?);
+                    }
+                    if path == ["emit"] && self.is_punct("!") {
+                        // `emit!(E { a: x, b })`: a call of `E`'s emit
+                        // function, the fields in the order written.
+                        self.bump();
+                        self.expect_punct("(")?;
+                        let mut ev = vec![self.ident()?];
+                        while self.eat_punct("::") {
+                            ev.push(self.ident()?);
+                        }
+                        self.expect_punct("{")?;
+                        let (mut names, mut args) = (Vec::new(), Vec::new());
+                        while !self.eat_punct("}") {
+                            let fpos = self.pos();
+                            let name = self.ident()?;
+                            let value = if self.eat_punct(":") { self.expr()? } else { Expr { kind: ExprKind::Path(vec![name.clone()]), pos: fpos } };
+                            names.push(name);
+                            args.push(value);
+                            if !self.eat_punct(",") {
+                                self.expect_punct("}")?;
+                                break;
+                            }
+                        }
+                        self.expect_punct(")")?;
+                        ev.push(format!("__emit__{}", names.join("__")));
+                        return Ok(Expr { kind: ExprKind::Call(ev, args), pos });
                     }
                     if self.is_punct("!") {
                         let e = Error::at(pos, format!("macro `{}!` is not supported", path.join("::")));
