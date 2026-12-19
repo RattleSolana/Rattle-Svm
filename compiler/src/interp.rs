@@ -136,11 +136,11 @@ pub fn run(program: &Program, config: Config) -> Outcome {
     m.finish(result)
 }
 
-const BUILTINS: [&str; 23] = [
+const BUILTINS: [&str; 24] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp", "rent_lamports_per_byte_year",
-    "rent_exemption_threshold_bits", "rent_minimum",
+    "rent_exemption_threshold_bits", "rent_minimum", "sha256",
 ];
 
 /// A value. Integers carry their type, which decides their width.
@@ -750,6 +750,16 @@ impl<'a> Machine<'a> {
                 let (to, from, len) = self.three(args)?;
                 let bytes = self.read(from, len)?;
                 self.write(to, &bytes)?;
+                Ok(V::Unit)
+            }
+            "sha256" => {
+                let data = match self.expr(&args[0], Some(Type::Bytes))? {
+                    V::Bytes(b, _) => b,
+                    V::Mem(at, len) => self.read(at, len)?,
+                    _ => return unsupported("sha256 of a non-slice"),
+                };
+                let out = self.expr(&args[1], Some(Type::U64))?.word();
+                self.write(out, &crate::sha256::digest(&data))?;
                 Ok(V::Unit)
             }
             "memcmp" => {

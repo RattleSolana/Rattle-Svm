@@ -7,6 +7,7 @@ pub mod ast;
 pub mod codegen;
 pub mod accounts;
 pub mod annotate;
+pub mod sha256;
 pub mod elf;
 pub mod interp;
 pub mod error;

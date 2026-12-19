@@ -582,3 +582,46 @@ fn rent_minimum_matches_the_runtime() {
         }
     }
 }
+
+/// `sol::sha256` hashes a `&str` or `&[u8]` with the runtime's
+/// `sol_sha256`; the digests match an independent implementation.
+#[test]
+fn sha256_matches() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Buf { data: [u8; 100] }
+fn entrypoint() -> u64 {
+    sha256("abc", 0x3_0000_1000);
+    let b = Buf::at(0x3_0000_0000);
+    for i in 0..100 {
+        b.data[i] = (i * 7) as u8;
+    }
+    sha256(b.data, 0x3_0000_1020);
+    sha256("", 0x3_0000_1040);
+    for k in 0..3 {
+        let at = 0x3_0000_1000 + k * 32;
+        log_u64(load_u64(at), load_u64(at + 8), load_u64(at + 16), load_u64(at + 24), k);
+    }
+    0
+}"#;
+    let data: Vec<u8> = (0..100u32).map(|i| (i * 7) as u8).collect();
+    let want: Vec<String> = [b"abc".to_vec(), data, vec![]]
+        .iter()
+        .enumerate()
+        .map(|(k, d)| {
+            let h = rattle_svm::sha256::digest(d);
+            let w = |i: usize| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().unwrap());
+            format!("{:#x}, {:#x}, {:#x}, {:#x}, {k:#x}", w(0), w(1), w(2), w(3))
+        })
+        .collect();
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattle_svm::elf::write(&out), &[]);
+        assert!(r.ok, "{}", r.err);
+        let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
+        assert_eq!(logs, want, "optimize: {optimize}");
+    }
+    let program = rattle_svm::parse_program(src).unwrap();
+    let o = rattle_svm::interp::run(&program, rattle_svm::interp::Config::default());
+    assert_eq!(o.logs, want);
+}

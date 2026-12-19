@@ -676,6 +676,18 @@ impl Gen {
     fn stmt(&mut self) {
         self.fuel -= 1;
         let depth = self.max_depth;
+        if self.rng.chance(3) {
+            // A digest into the heap, which later loads read.
+            let strings: Vec<Var> = self.visible().into_iter().filter(|v| matches!(v.ty, Ty::Str | Ty::Bytes)).collect();
+            let data = match strings.first() {
+                Some(s) if self.rng.chance(50) => s.name.clone(),
+                _ => format!("\"{}\"", "ab".repeat(self.rng.below(40) as usize)),
+            };
+            let off = self.rng.below(5) * 8;
+            let f = self.builtin("sha256");
+            self.line(&format!("{f}({data}, {HEAP:#x} + {off});"));
+            return;
+        }
         match self.rng.below(20) {
             0..=4 => {
                 let ty = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::U128, Ty::Bool]);
@@ -1054,7 +1066,7 @@ fn generate(seed: u64) -> String {
         } else {
             g.out.push_str("use sol::{log, log_u64, load_u8, load_u16, load_u32, load_u64, load_u128};\n");
             g.out.push_str("use sol::{store_u8, store_u16, store_u32, store_u64, store_u128};\n");
-            g.out.push_str("use sol::{rent_lamports_per_byte_year, rent_exemption_threshold_bits, rent_minimum};\n\n");
+            g.out.push_str("use sol::{rent_lamports_per_byte_year, rent_exemption_threshold_bits, rent_minimum, sha256};\n\n");
         }
     }
     // Structs over the heap, which the program also reads and writes raw.
@@ -1278,6 +1290,7 @@ fn the_generator_covers_its_constructs() {
         ": [u128; ",
         ": [bool; ",
         "rent_minimum(",
+        "sha256(",
         "    if n",
         "] = ",
         ") % ",

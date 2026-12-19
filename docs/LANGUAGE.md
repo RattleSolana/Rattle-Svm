@@ -777,6 +777,7 @@ of the runtime's syscalls.
 | `load_u8/u16/u32/u64/u128(addr: u64) -> uN` | reads memory, little-endian | `ldxb/h/w/dw` (two for `u128`) |
 | `store_u8/u16/u32/u64/u128(addr: u64, value: uN)` | writes memory, little-endian | `stxb/h/w/dw` (two for `u128`) |
 | `slot() -> u64` | the current slot, from the clock sysvar | `sol_get_clock_sysvar` |
+| `sha256(data: &[u8], out: u64)` | writes the SHA-256 digest of `data` (a `&[u8]` or `&str`) to the 32 bytes at `out` | `sol_sha256` |
 | `rent_minimum(len: u64) -> u64` | the lamports an account of `len` data bytes needs to be rent-exempt, as the runtime's `minimum_balance`, from the rent sysvar | `sol_get_rent_sysvar` |
 | `rent_lamports_per_byte_year() -> u64` | the rent sysvar's lamports per byte-year | `sol_get_rent_sysvar` |
 | `rent_exemption_threshold_bits() -> u64` | the rent sysvar's exemption threshold, an `f64`, as its bits | `sol_get_rent_sysvar` |

@@ -46,17 +46,19 @@ enum Builtin {
     Rent(i16),
     /// `rent_minimum(len)`, which expands to Rattle (`rent_minimum_expr`).
     RentMinimum,
+    /// `sha256(data, out)`: the digest of a `&[u8]` or `&str`, 32 bytes at `out`.
+    Sha256,
     /// A syscall taking `args` u64 arguments; `returns` says whether its
     /// result (a status code, 0 for success) is the call's value.
     Syscall { name: &'static str, args: usize, returns: bool },
 }
 
 /// Every builtin's name, for `use sol::*`.
-pub const BUILTIN_NAMES: [&str; 23] = [
+pub const BUILTIN_NAMES: [&str; 24] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp", "rent_lamports_per_byte_year",
-    "rent_exemption_threshold_bits", "rent_minimum",
+    "rent_exemption_threshold_bits", "rent_minimum", "sha256",
 ];
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -79,6 +81,7 @@ fn builtin(name: &str) -> Option<Builtin> {
         "rent_lamports_per_byte_year" => Builtin::Rent(0),
         "rent_exemption_threshold_bits" => Builtin::Rent(8),
         "rent_minimum" => Builtin::RentMinimum,
+        "sha256" => Builtin::Sha256,
         // (instruction, account infos, count, signer seeds, count) -> status
         "invoke_signed" => sys("sol_invoke_signed_c", 5, true),
         // (seeds, count, program id, address out) -> status
@@ -1304,6 +1307,30 @@ impl Gen {
                 self.load(R0, base + 2 - (off as usize / 8));
                 self.next_slot = base;
                 return Ok(Type::U64);
+            }
+            Builtin::Sha256 => {
+                if args.len() != 2 {
+                    return Err(Error::at(pos, "`sha256` takes the bytes and the address of 32 bytes for the digest"));
+                }
+                // sol_sha256 takes an array of (address, length) slices.
+                let base = self.alloc(2, pos)?;
+                let t = self.expr(&args[0], Some(Type::Bytes))?;
+                if !matches!(t, Type::Bytes | Type::Str) {
+                    return Err(Error::at(args[0].pos, format!("`sha256` hashes a `&[u8]` or `&str`, not a `{}`", t.name())));
+                }
+                self.store(base + 1, R0);
+                self.store(base, R1);
+                let t = self.expr(&args[1], Some(Type::U64))?;
+                if t != Type::U64 {
+                    return Err(Error::at(args[1].pos, "the digest's address must be a `u64`"));
+                }
+                self.emit(sbpf::MOV64_X, R3, R0, 0, 0);
+                self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
+                self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(base + 1) as i32);
+                self.emit(sbpf::MOV64_K, R2, 0, 0, 1);
+                self.syscall("sol_sha256");
+                self.next_slot = base;
+                return Ok(Type::Unit);
             }
             Builtin::RentMinimum => {
                 if args.len() != 1 {

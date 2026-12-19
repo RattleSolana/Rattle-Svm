@@ -5,6 +5,9 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- `sol::sha256(data, out)`: the SHA-256 digest of a `&[u8]` or `&str`, through
+  `sol_sha256`; the interpreter has its own implementation, and the VM
+  tests and differential tests check that they agree.
 - A function can end in a `loop` that only `return` leaves, or in
   `abort()`, or an `if`/`else` whose branches both end so: such an end
   needs no value after it, as Rust's `!`.
