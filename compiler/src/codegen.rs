@@ -35,25 +35,61 @@ enum Builtin {
     Log,
     LogU64,
     Abort,
-    LoadU8,
-    LoadU64,
-    StoreU8,
-    StoreU64,
+    /// Reads 1, 2, 4 or 8 bytes of memory.
+    Load(u32),
+    /// Writes 1, 2, 4 or 8 bytes of memory.
+    Store(u32),
     Slot,
+    /// A syscall taking `args` u64 arguments; `returns` says whether its
+    /// result (a status code, 0 for success) is the call's value.
+    Syscall { name: &'static str, args: usize, returns: bool },
 }
 
+/// Every builtin's name, for `use sol::*`.
+const BUILTIN_NAMES: [&str; 18] = [
+    "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "store_u8",
+    "store_u16", "store_u32", "store_u64", "slot", "invoke_signed", "create_program_address",
+    "try_find_program_address", "memcpy", "log_pubkey", "memcmp",
+];
+
 fn builtin(name: &str) -> Option<Builtin> {
+    let sys = |name, args, returns| Builtin::Syscall { name, args, returns };
     Some(match name {
         "log" => Builtin::Log,
         "log_u64" => Builtin::LogU64,
         "abort" => Builtin::Abort,
-        "load_u8" => Builtin::LoadU8,
-        "load_u64" => Builtin::LoadU64,
-        "store_u8" => Builtin::StoreU8,
-        "store_u64" => Builtin::StoreU64,
+        "load_u8" => Builtin::Load(8),
+        "load_u16" => Builtin::Load(16),
+        "load_u32" => Builtin::Load(32),
+        "load_u64" => Builtin::Load(64),
+        "store_u8" => Builtin::Store(8),
+        "store_u16" => Builtin::Store(16),
+        "store_u32" => Builtin::Store(32),
+        "store_u64" => Builtin::Store(64),
         "slot" => Builtin::Slot,
+        // (instruction, account infos, count, signer seeds, count) -> status
+        "invoke_signed" => sys("sol_invoke_signed_c", 5, true),
+        // (seeds, count, program id, address out) -> status
+        "create_program_address" => sys("sol_create_program_address", 4, true),
+        // (seeds, count, program id, address out, bump out) -> status
+        "try_find_program_address" => sys("sol_try_find_program_address", 5, true),
+        // (to, from, length)
+        "memcpy" => sys("sol_memcpy_", 3, false),
+        // (address of a 32-byte key)
+        "log_pubkey" => sys("sol_log_pubkey", 1, false),
+        // (a, b, length, result out: i32) ; 0 in *out when equal
+        "memcmp" => sys("sol_memcmp_", 4, false),
         _ => return None,
     })
+}
+
+fn width_type(bits: u32) -> Type {
+    match bits {
+        8 => Type::U8,
+        16 => Type::U16,
+        32 => Type::U32,
+        _ => Type::U64,
+    }
 }
 
 /// The module that holds rattle-svm's builtins, as `sol::log`.
@@ -132,7 +168,7 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
                     }
                     let last = path.last().cloned().unwrap_or_default();
                     if last == "*" {
-                        for name in ["log", "log_u64", "abort", "load_u8", "load_u64", "store_u8", "store_u64", "slot"] {
+                        for name in BUILTIN_NAMES {
                             g.imports.insert(name.to_string(), name.to_string());
                         }
                     } else if builtin(&last).is_some() {
@@ -437,13 +473,16 @@ impl Gen {
             ExprKind::Call(path, _) => {
                 let name = path.last()?;
                 match name.as_str() {
-                    "load_u8" if !self.fns.contains_key(name) => Some(Type::U8),
-                    "load_u64" | "slot" if !self.fns.contains_key(name) => Some(Type::U64),
-                    _ => self.fns.get(name).map(|s| s.ret).or(Some(Type::Unit)),
+                    _ if self.fns.contains_key(name) => self.fns.get(name).map(|s| s.ret),
+                    _ => match builtin(name) {
+                        Some(Builtin::Load(bits)) => Some(width_type(bits)),
+                        Some(Builtin::Slot) | Some(Builtin::Syscall { returns: true, .. }) => Some(Type::U64),
+                        _ => Some(Type::Unit),
+                    },
                 }
             }
             ExprKind::MethodCall(recv, name, _) => match name.as_str() {
-                "len" => Some(Type::U64),
+                "len" | "as_ptr" => Some(Type::U64),
                 _ => self.type_of(recv),
             },
             ExprKind::Index(..) => Some(Type::U8),
@@ -854,7 +893,7 @@ impl Gen {
             Builtin::Log => (vec![None], "sol_log_"),
             Builtin::LogU64 => (vec![Some(Type::U64); 5], "sol_log_64_"),
             Builtin::Abort => (vec![], "abort"),
-            Builtin::LoadU8 | Builtin::LoadU64 => {
+            Builtin::Load(bits) => {
                 // Reads memory, such as the input region; the VM checks the address.
                 if args.len() != 1 {
                     return Err(Error::at(pos, "this builtin takes 1 argument"));
@@ -863,9 +902,14 @@ impl Gen {
                 if t != Type::U64 {
                     return Err(Error::at(args[0].pos, "an address must be a `u64`"));
                 }
-                let (opc, ty) = if matches!(b, Builtin::LoadU8) { (sbpf::LDXB, Type::U8) } else { (sbpf::LDXDW, Type::U64) };
+                let opc = match bits {
+                    8 => sbpf::LDXB,
+                    16 => sbpf::LDXH,
+                    32 => sbpf::LDXW,
+                    _ => sbpf::LDXDW,
+                };
                 self.emit(opc, R0, R0, 0, 0);
-                return Ok(ty);
+                return Ok(width_type(bits));
             }
             Builtin::Slot => {
                 // The clock sysvar is 40 bytes; its first word is the slot.
@@ -882,14 +926,27 @@ impl Gen {
                 self.next_slot = base;
                 return Ok(Type::U64);
             }
-            Builtin::StoreU8 | Builtin::StoreU64 => {
+            Builtin::Syscall { name, args: count, returns } => {
+                if args.len() != count {
+                    return Err(Error::at(pos, format!("this builtin takes {count} arguments")));
+                }
+                self.args(args, &vec![Some(Type::U64); count], pos)?;
+                self.syscall(name);
+                return Ok(if returns { Type::U64 } else { Type::Unit });
+            }
+            Builtin::Store(bits) => {
                 // Writes memory; the VM refuses writes to read-only regions.
-                let value_ty = if matches!(b, Builtin::StoreU8) { Type::U8 } else { Type::U64 };
+                let value_ty = width_type(bits);
                 if args.len() != 2 {
                     return Err(Error::at(pos, "this builtin takes 2 arguments"));
                 }
                 self.args(args, &[Some(Type::U64), Some(value_ty)], pos)?;
-                let opc = if matches!(b, Builtin::StoreU8) { sbpf::STXB } else { sbpf::STXDW };
+                let opc = match bits {
+                    8 => sbpf::STXB,
+                    16 => sbpf::STXH,
+                    32 => sbpf::STXW,
+                    _ => sbpf::STXDW,
+                };
                 self.emit(opc, R1, R2, 0, 0);
                 return Ok(Type::Unit);
             }
@@ -907,6 +964,14 @@ impl Gen {
 
     fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>, pos: Pos) -> Result<Type, Error> {
         match name {
+            "as_ptr" if args.is_empty() => {
+                // The address of a string's or slice's first byte.
+                let t = self.expr(recv, None)?;
+                if !matches!(t, Type::Str | Type::Bytes) {
+                    return Err(Error::at(pos, format!("`{}` has no `as_ptr`", t.name())));
+                }
+                Ok(Type::U64)
+            }
             "len" if args.is_empty() => {
                 let t = self.expr(recv, None)?;
                 if !matches!(t, Type::Str | Type::Bytes) {

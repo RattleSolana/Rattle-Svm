@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+//! Cross-program invocation: calls the system program.
+//!
+//!   tag 0  transfer(lamports)          [from w s, to w, system program]
+//!          moves SOL by calling the system program, signed by `from`.
+//!   tag 1  create_vault(lamports, space) [payer w s, vault w, system program]
+//!          creates the account at the program address for seeds
+//!          ("vault", payer), owned by this program; this program signs
+//!          for that address.
+
+use sol::*;
+
+const BAD_ACCOUNTS: u64 = 1;
+const BAD_DATA: u64 = 2;
+const WRONG_ADDRESS: u64 = 3;
+const NOT_SIGNER: u64 = 4;
+
+// ---------------------------------------------------------------------------
+// Cross-program invocation helpers for rattle-svm programs.
+//
+// Copy this block into a program (rattle-svm compiles one file at a time).
+// It builds the C-ABI structs that `sol::invoke_signed` takes in the heap,
+// which the runtime gives every program at 0x3_0000_0000 (32 KiB):
+//
+//   HEAP +    0  SolInstruction   { program_id, metas, n_metas, data, data_len }
+//   HEAP +   64  SolAccountMeta[8] { key, is_writable: u8, is_signer: u8 }   16 bytes each
+//   HEAP +  256  SolAccountInfo[8] { key, lamports, data_len, data, owner,
+//                                    rent_epoch, is_signer, is_writable, executable }  56 bytes each
+//   HEAP +  768  instruction data, up to 256 bytes
+//   HEAP + 1024  SolSignerSeed[8]  { address, length }   16 bytes each
+//   HEAP + 1280  SolSignerSeeds[1] { seeds, n_seeds }
+//   HEAP + 1344  a derived address, 32 bytes
+//   HEAP + 1376  its bump seed, 1 byte
+//
+// Account infos must point at the account's own fields in the input region;
+// the runtime checks that.
+// ---------------------------------------------------------------------------
+
+const HEAP: u64 = 0x3_0000_0000;
+const CPI_IX: u64 = HEAP;
+const CPI_METAS: u64 = HEAP + 64;
+const CPI_INFOS: u64 = HEAP + 256;
+const CPI_DATA: u64 = HEAP + 768;
+const CPI_SEEDS: u64 = HEAP + 1024;
+const CPI_SIGNERS: u64 = HEAP + 1280;
+const CPI_ADDRESS: u64 = HEAP + 1344;
+const CPI_BUMP: u64 = HEAP + 1376;
+
+// An account in the input region, from the address of its header.
+const ACC_IS_SIGNER: u64 = 1;
+const ACC_IS_WRITABLE: u64 = 2;
+const ACC_EXECUTABLE: u64 = 3;
+const ACC_KEY: u64 = 8;
+const ACC_OWNER: u64 = 40;
+const ACC_LAMPORTS: u64 = 72;
+const ACC_DATA_LEN: u64 = 80;
+const ACC_DATA: u64 = 88;
+const ACC_GROWTH_ROOM: u64 = 10240;
+
+/// The header of the account after the one at `at`.
+fn next_account(at: u64) -> u64 {
+    let end = at + ACC_DATA + load_u64(at + ACC_DATA_LEN) + ACC_GROWTH_ROOM;
+    ((end + 7) & !7) + 8
+}
+
+/// The header of account `index`. Callers must first check there are no
+/// duplicate accounts, which have a short header.
+fn account(input: u64, index: u64) -> u64 {
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < index {
+        at = next_account(at);
+        i += 1;
+    }
+    at
+}
+
+/// Whether there are exactly `count` accounts and none is a duplicate.
+fn accounts_ok(input: u64, count: u64) -> bool {
+    if load_u64(input) != count {
+        return false;
+    }
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < count {
+        if load_u8(at) != 0xff {
+            return false;
+        }
+        at = next_account(at);
+        i += 1;
+    }
+    true
+}
+
+/// The address of the program id, which follows the instruction data.
+fn program_id_at(input: u64) -> u64 {
+    let len_at = account(input, load_u64(input));
+    len_at + 8 + load_u64(len_at)
+}
+
+/// The instruction data's address; its length is the u64 just before it.
+fn ix_data_at(input: u64) -> u64 {
+    account(input, load_u64(input)) + 8
+}
+
+/// Whether the 32 bytes at `a` and at `b` are equal.
+fn key_eq(a: u64, b: u64) -> bool {
+    load_u64(a) == load_u64(b)
+        && load_u64(a + 8) == load_u64(b + 8)
+        && load_u64(a + 16) == load_u64(b + 16)
+        && load_u64(a + 24) == load_u64(b + 24)
+}
+
+/// Fills account info `slot` from the account whose header is at `acc`.
+fn cpi_info(slot: u64, acc: u64) {
+    let at = CPI_INFOS + slot * 56;
+    store_u64(at, acc + ACC_KEY);
+    store_u64(at + 8, acc + ACC_LAMPORTS);
+    store_u64(at + 16, load_u64(acc + ACC_DATA_LEN));
+    store_u64(at + 24, acc + ACC_DATA);
+    store_u64(at + 32, acc + ACC_OWNER);
+    store_u64(at + 40, load_u64(next_account(acc) - 8));
+    store_u8(at + 48, load_u8(acc + ACC_IS_SIGNER));
+    store_u8(at + 49, load_u8(acc + ACC_IS_WRITABLE));
+    store_u8(at + 50, load_u8(acc + ACC_EXECUTABLE));
+}
+
+/// Fills account meta `slot`: the key at `key`, and its flags.
+fn cpi_meta(slot: u64, key: u64, writable: bool, signer: bool) {
+    let at = CPI_METAS + slot * 16;
+    store_u64(at, key);
+    store_u8(at + 8, writable as u8);
+    store_u8(at + 9, signer as u8);
+}
+
+/// Fills seed `slot` with `len` bytes at `addr`.
+fn cpi_seed(slot: u64, addr: u64, len: u64) {
+    let at = CPI_SEEDS + slot * 16;
+    store_u64(at, addr);
+    store_u64(at + 8, len);
+}
+
+/// Calls the program whose id is at `program`, with `n_metas` metas, the
+/// instruction data at CPI_DATA (`data_len` bytes) and `n_infos` infos. With
+/// `n_seeds` > 0, this program signs for the address of seeds 0..n_seeds.
+fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {
+    store_u64(CPI_IX, program);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, n_metas);
+    store_u64(CPI_IX + 24, CPI_DATA);
+    store_u64(CPI_IX + 32, data_len);
+    if n_seeds == 0 {
+        return invoke_signed(CPI_IX, CPI_INFOS, n_infos, 0, 0);
+    }
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, n_seeds);
+    invoke_signed(CPI_IX, CPI_INFOS, n_infos, CPI_SIGNERS, 1)
+}
+
+/// Finds the address and bump for seeds 0..n_seeds under `program`, into
+/// CPI_ADDRESS and CPI_BUMP; then adds the bump as seed n_seeds.
+fn cpi_find_address(n_seeds: u64, program: u64) {
+    if try_find_program_address(CPI_SEEDS, n_seeds, program, CPI_ADDRESS, CPI_BUMP) != 0 {
+        log("no program address for these seeds");
+        sol::abort();
+    }
+    cpi_seed(n_seeds, CPI_BUMP, 1);
+}
+// --------------------------------------------------------- end of helpers
+
+fn transfer(input: u64, data: u64) -> u64 {
+    if !accounts_ok(input, 3) {
+        return BAD_ACCOUNTS;
+    }
+    let from = account(input, 0);
+    let to = account(input, 1);
+    let system = account(input, 2);
+    if load_u8(from + ACC_IS_SIGNER) == 0 {
+        return NOT_SIGNER;
+    }
+    // System program instruction 2: transfer { lamports }.
+    store_u32(CPI_DATA, 2);
+    store_u64(CPI_DATA + 4, load_u64(data + 8));
+    cpi_meta(0, from + ACC_KEY, true, true);
+    cpi_meta(1, to + ACC_KEY, true, false);
+    cpi_info(0, from);
+    cpi_info(1, to);
+    cpi_info(2, system);
+    let r = cpi_call(system + ACC_KEY, 2, 12, 3, 0);
+    log("transferred");
+    r
+}
+
+fn create_vault(input: u64, data: u64) -> u64 {
+    if !accounts_ok(input, 3) {
+        return BAD_ACCOUNTS;
+    }
+    let payer = account(input, 0);
+    let vault = account(input, 1);
+    let system = account(input, 2);
+    let program = program_id_at(input);
+    cpi_seed(0, "vault".as_ptr(), 5);
+    cpi_seed(1, payer + ACC_KEY, 32);
+    cpi_find_address(2, program);
+    if !key_eq(CPI_ADDRESS, vault + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    // System program instruction 0: create_account { lamports, space, owner }.
+    store_u32(CPI_DATA, 0);
+    store_u64(CPI_DATA + 4, load_u64(data + 8));
+    store_u64(CPI_DATA + 12, load_u64(data + 16));
+    memcpy(CPI_DATA + 20, program, 32);
+    cpi_meta(0, payer + ACC_KEY, true, true);
+    cpi_meta(1, vault + ACC_KEY, true, true);
+    cpi_info(0, payer);
+    cpi_info(1, vault);
+    cpi_info(2, system);
+    let r = cpi_call(system + ACC_KEY, 2, 52, 3, 3);
+    log("vault created");
+    r
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let n = load_u64(input);
+    if n == 0 || n > 8 || !accounts_ok(input, n) {
+        return BAD_ACCOUNTS;
+    }
+    let data = ix_data_at(input);
+    let len = load_u64(data - 8);
+    if len < 8 {
+        return BAD_DATA;
+    }
+    let tag = load_u64(data);
+    if tag == 0 && len == 16 {
+        return transfer(input, data);
+    }
+    if tag == 1 && len == 24 {
+        return create_vault(input, data);
+    }
+    BAD_DATA
+}
