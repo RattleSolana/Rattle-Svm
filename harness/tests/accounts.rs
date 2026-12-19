@@ -341,14 +341,9 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
         s.svm.set_account(v, account(vec![0; 8], s.id)).unwrap();
     }
     for m in [mint, other_mint] {
-        s.svm.set_account(m, account(vec![0; 82], token_program)).unwrap();
+        s.svm.set_account(m, account(mint_data(false), token_program)).unwrap();
     }
-    let token_data = |m: &Address, owner: &Address| {
-        let mut d = vec![0u8; 165];
-        d[0..32].copy_from_slice(m.as_ref());
-        d[32..64].copy_from_slice(owner.as_ref());
-        d
-    };
+    let token_data = |m: &Address, owner: &Address| token_data(m, owner, 1, false);
     let user = s.user.pubkey();
     let metas = |vault: Address, mint: Address| vec![AccountMeta::new(user, true), AccountMeta::new(vault, false), AccountMeta::new_readonly(mint, false), AccountMeta::new_readonly(from, false)];
     let mut d = vec![0u8];
@@ -374,10 +369,10 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
     s.svm.set_account(from, account(token_data(&mint, &user), s.id)).unwrap();
     assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2004);
     s.svm.set_account(from, account(token_data(&mint, &user)[..100].to_vec(), token_program)).unwrap();
-    assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2005);
+    assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2011);
     // A mint the token program doesn't own.
     s.svm.set_account(from, account(token_data(&mint, &user), token_program)).unwrap();
-    s.svm.set_account(mint, account(vec![0; 82], s.id)).unwrap();
+    s.svm.set_account(mint, account(mint_data(false), s.id)).unwrap();
     assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2004);
 
     // Mistakes in the declarations.
@@ -394,4 +389,73 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
         let e = format!("{e} {:?}", e.help);
         assert!(e.contains(want), "{bad}: {e}");
     }
+}
+
+/// Runs instruction 0 of `src` with these accounts (the user signing first)
+/// and returns the custom error code, or 0.
+fn run_with(src: &str, accounts: &[(Address, Account, bool)]) -> u64 {
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let mut metas = vec![AccountMeta::new(s.user.pubkey(), true)];
+    for (key, account, writable) in accounts {
+        s.svm.set_account(*key, account.clone()).unwrap();
+        metas.push(if *writable { AccountMeta::new(*key, false) } else { AccountMeta::new_readonly(*key, false) });
+    }
+    match send(&mut s, metas, vec![0]) {
+        Ok(_) => 0,
+        Err((e, logs)) => e.rsplit("Custom(").next().and_then(|t| t.trim_end_matches(')').trim_end_matches(')').parse().ok()).unwrap_or_else(|| panic!("{e} {logs:#?}")),
+    }
+}
+
+const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+fn owned(data: Vec<u8>, owner: &str) -> Account {
+    Account { lamports: 1_000_000_000, data, owner: owner.parse().unwrap(), executable: false, rent_epoch: 0 }
+}
+
+/// An initialized mint's data (82 bytes), or a Token-2022 one with extensions.
+fn mint_data(extended: bool) -> Vec<u8> {
+    let mut d = vec![0u8; if extended { 170 } else { 82 }];
+    d[44] = 6; // decimals
+    d[45] = 1; // is_initialized
+    if extended {
+        d[165] = 1; // AccountType::Mint
+    }
+    d
+}
+
+/// An initialized token account's data (165 bytes), or a Token-2022 one
+/// with extensions.
+fn token_data(mint: &Address, owner: &Address, state: u8, extended: bool) -> Vec<u8> {
+    let mut d = vec![0u8; if extended { 170 } else { 165 }];
+    d[0..32].copy_from_slice(mint.as_ref());
+    d[32..64].copy_from_slice(owner.as_ref());
+    d[108] = state;
+    if extended {
+        d[165] = 2; // AccountType::Account
+    }
+    d
+}
+
+#[test]
+fn a_mint_must_be_a_mint() {
+    let src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, #[mint] mint: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let key = Address::new_unique();
+    assert_eq!(run_with(src, &[(key, owned(mint_data(false), TOKEN), false)]), 0);
+    assert_eq!(run_with(src, &[(key, owned(mint_data(true), TOKEN_2022), false)]), 0);
+    // A token account, whose owner field forges supply, decimals and
+    // is_initialized.
+    let mut forged = token_data(&Address::new_unique(), &Address::new_unique(), 1, false);
+    forged[45] = 1;
+    assert_eq!(run_with(src, &[(key, owned(forged, TOKEN), false)]), 2011);
+    // A Token-2022 token account with extensions.
+    assert_eq!(run_with(src, &[(key, owned(token_data(&key, &key, 1, true), TOKEN_2022), false)]), 2011);
+    // An extended mint under the original program, which has no extensions.
+    assert_eq!(run_with(src, &[(key, owned(mint_data(true), TOKEN), false)]), 2011);
+    // An uninitialized mint.
+    let mut blank = mint_data(false);
+    blank[45] = 0;
+    assert_eq!(run_with(src, &[(key, owned(blank, TOKEN), false)]), 2012);
 }

@@ -124,5 +124,7 @@ program with `#[accounts]` shares:
 | 2008 | `WrongSeeds` | The account isn't the address of its `#[seeds]`. |
 | 2009 | `WrongMint` | A `#[token]` account is of another mint. |
 | 2010 | `WrongAuthority` | A `#[token]` account is owned by someone else. |
+| 2011 | `WrongAccountType` | A `#[mint]` isn't a mint, or a `#[token]` account isn't a token account. |
+| 2012 | `NotInitialized` | A `#[mint]` or `#[token]` account isn't initialized. |
 
 Each failed check also logs which account failed and why.

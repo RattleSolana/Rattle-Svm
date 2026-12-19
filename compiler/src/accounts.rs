@@ -33,7 +33,7 @@ pub const STRUCT_AT: u64 = HEAP_END - 2048;
 pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
-pub const ERRORS: [(u64, &str); 13] = [
+pub const ERRORS: [(u64, &str); 15] = [
     (100, "UnknownInstruction"),
     (101, "InstructionDataLength"),
     (2000, "NotEnoughAccounts"),
@@ -47,6 +47,8 @@ pub const ERRORS: [(u64, &str); 13] = [
     (2008, "WrongSeeds"),
     (2009, "WrongMint"),
     (2010, "WrongAuthority"),
+    (2011, "WrongAccountType"),
+    (2012, "NotInitialized"),
 ];
 
 /// The SPL Token programs, either of which may own a token account or mint.
@@ -310,6 +312,11 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             .collect::<Vec<_>>()
             .join(" && ")
     };
+    // Whether the key at `at` is the Token-2022 program.
+    let is_token_2022 = |at: &str| {
+        let w = base58(TOKEN_PROGRAMS[1], pos).expect("a valid address");
+        format!("({})", (0..4).map(|i| format!("sol::load_u64({at} + {}) == {:#x}", i * 8, w[i])).collect::<Vec<_>>().join(" && "))
+    };
     // Seeds and the derived address go just past the struct.
     let scratch = (STRUCT_AT + program_id + 8).div_ceil(8) * 8;
     let out_at = scratch + 16 * 16;
@@ -320,11 +327,20 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
     for (k, f) in fields.iter().enumerate() {
         let who = format!("account `{}` ({k})", f.name);
         if f.mint || f.token.is_some() {
-            let (min, what) = if f.mint { (82, "a mint") } else { (165, "a token account") };
+            // A mint is 82 bytes, a token account 165. Token-2022 pads one
+            // with extensions to 165 bytes and puts its kind after: 1 for
+            // a mint, 2 for a token account. Anything else, a mint passed as
+            // a token account or the other way, is refused: their fields
+            // overlap.
+            let (len, kind, what) = if f.mint { (82, 1, "a mint") } else { (165, 2, "a token account") };
             second.push_str(&format!(
-                "    if {} {{\n        sol::log(\"{who}: must be owned by a token program\");\n        return 2004;\n    }}\n    if sol::load_u64(a{k} + 80) < {min} {{\n        sol::log(\"{who}: too small for {what}\");\n        return 2005;\n    }}\n",
-                is_token_program(&format!("a{k} + 40"))
+                "    if {} {{\n        sol::log(\"{who}: must be owned by a token program\");\n        return 2004;\n    }}\n    let len{k} = sol::load_u64(a{k} + 80);\n    if len{k} != {len} && !({} && len{k} > 165 && sol::load_u8(a{k} + 88 + 165) == {kind}) {{\n        sol::log(\"{who}: not {what}\");\n        return 2011;\n    }}\n",
+                is_token_program(&format!("a{k} + 40")),
+                is_token_2022(&format!("a{k} + 40")),
             ));
+        }
+        if f.mint {
+            second.push_str(&format!("    if sol::load_u8(a{k} + 88 + 45) != 1 {{\n        sol::log(\"{who}: not initialized\");\n        return 2012;\n    }}\n"));
         }
         if let Some((mint, authority)) = &f.token {
             if let Some(m) = mint {

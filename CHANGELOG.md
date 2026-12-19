@@ -4,6 +4,14 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Security
+- `#[mint]` accepted any token-program account of at least 82 bytes, so a
+  165-byte token account passed, its owner field (chosen by whoever
+  created it) read as the supply, decimals and `is_initialized`. A mint
+  must now be 82 bytes, or a Token-2022 mint with extensions (longer than
+  165 bytes, its account type byte 1), and initialized: else 2011
+  `WrongAccountType` or 2012 `NotInitialized`.
+
 ### Compiler
 - Declared PDAs and token accounts in `#[accounts]` structs:
   `#[seeds("vault", user)]` checks an account is the program's address
