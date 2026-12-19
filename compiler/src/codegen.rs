@@ -1030,7 +1030,8 @@ fn const_eval(e: &Expr, consts: &HashMap<String, (u64, Type)>) -> Result<u128, E
     Ok(match &e.kind {
         ExprKind::Int(v, _) => *v,
         ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0]).map(|c| c.0 as u128).ok_or_else(|| err("unknown constant"))?,
-        ExprKind::Cast(x, _) => const_eval(x, consts)?,
+        // A cast keeps the low bits, as at run time: `0x1ff as u8` is 255.
+        ExprKind::Cast(x, to) if to.is_int() => const_eval(x, consts)? & to.max() as u128,
         ExprKind::Binary(op, l, r) => {
             let (a, b) = (const_eval(l, consts)?, const_eval(r, consts)?);
             let v = match op {

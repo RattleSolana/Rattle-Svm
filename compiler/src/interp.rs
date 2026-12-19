@@ -259,24 +259,49 @@ impl<'a> Machine<'a> {
     // ------------------------------------------------------------- typing
 
     /// The type of an expression that doesn't depend on its context, with
-    /// the same rules as the code generator.
+    /// the same rules as the code generator, plus the locals of the blocks
+    /// it contains, which a branch not taken hasn't declared.
     fn type_of(&self, e: &Expr) -> Option<Type> {
+        self.type_in(e, &mut Vec::new())
+    }
+
+    fn block_type(&self, b: &Block, locals: &mut Vec<(String, Type)>) -> Option<Type> {
+        let mark = locals.len();
+        for s in &b.stmts {
+            if let Stmt::Let { name, ty, init, .. } = s {
+                let t = ty.or_else(|| self.type_in(init, locals)).unwrap_or(Type::U64);
+                locals.push((name.clone(), t));
+            }
+        }
+        let t = match &b.tail {
+            Some(tail) => self.type_in(tail, locals),
+            None => Some(Type::Unit),
+        };
+        locals.truncate(mark);
+        t
+    }
+
+    fn type_in(&self, e: &Expr, locals: &mut Vec<(String, Type)>) -> Option<Type> {
         match &e.kind {
             ExprKind::Int(_, t) => *t,
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Str(_) => Some(Type::Str),
-            ExprKind::Path(p) if p.len() == 1 => {
-                self.lookup(&p[0]).map(|(v, _)| v.ty()).or_else(|| self.consts.get(&p[0]).map(|c| c.1))
-            }
+            ExprKind::Path(p) if p.len() == 1 => locals
+                .iter()
+                .rev()
+                .find(|(n, _)| *n == p[0])
+                .map(|(_, t)| *t)
+                .or_else(|| self.lookup(&p[0]).map(|(v, _)| v.ty()))
+                .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
             ExprKind::Path(_) => None,
-            ExprKind::Unary(_, x) => self.type_of(x),
+            ExprKind::Unary(_, x) => self.type_in(x, locals),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
                     Some(Type::Bool)
                 } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    self.type_of(l)
+                    self.type_in(l, locals)
                 } else {
-                    self.type_of(l).or_else(|| self.type_of(r))
+                    self.type_in(l, locals).or_else(|| self.type_in(r, locals))
                 }
             }
             ExprKind::Assign(..) => Some(Type::Unit),
@@ -295,18 +320,12 @@ impl<'a> Machine<'a> {
             }
             ExprKind::MethodCall(recv, name, _) => match name.as_str() {
                 "len" | "as_ptr" => Some(Type::U64),
-                _ => self.type_of(recv),
+                _ => self.type_in(recv, locals),
             },
             ExprKind::Index(..) => Some(Type::U8),
             ExprKind::Cast(_, t) => Some(*t),
-            ExprKind::If(_, then, _) => match &then.tail {
-                Some(t) => self.type_of(t),
-                None => Some(Type::Unit),
-            },
-            ExprKind::Block(b) => match &b.tail {
-                Some(t) => self.type_of(t),
-                None => Some(Type::Unit),
-            },
+            ExprKind::If(_, then, _) => self.block_type(then, locals),
+            ExprKind::Block(b) => self.block_type(b, locals),
             _ => Some(Type::Unit),
         }
     }
@@ -385,7 +404,7 @@ impl<'a> Machine<'a> {
                 } else {
                     match els {
                         Some(e) => {
-                            let then_ty = then.tail.as_ref().and_then(|t| self.type_of(t));
+                            let then_ty = self.block_type(then, &mut Vec::new());
                             self.expr(e, then_ty.filter(|t| *t != Type::Unit).or(expected))
                         }
                         None => Ok(V::Unit),
@@ -654,7 +673,8 @@ fn const_eval(e: &Expr, consts: &HashMap<String, (u64, Type)>) -> Option<u128> {
     Some(match &e.kind {
         ExprKind::Int(v, _) => *v,
         ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0])?.0 as u128,
-        ExprKind::Cast(x, _) => const_eval(x, consts)?,
+        // A cast keeps the low bits, as at run time.
+        ExprKind::Cast(x, to) => const_eval(x, consts)? & mask(*to) as u128,
         ExprKind::Binary(op, l, r) => {
             let (a, b) = (const_eval(l, consts)?, const_eval(r, consts)?);
             match op {

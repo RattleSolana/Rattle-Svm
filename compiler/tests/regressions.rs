@@ -24,3 +24,14 @@ fn else_takes_the_type_of_then() {
     let o = compile_and_interpret("fn entrypoint() -> u64 { let b: u64 = if true { 200u8 } else { 0 } as u64; b - 200 }");
     assert_eq!(o.result, Ok(0));
 }
+
+/// A cast in a constant didn't truncate: `0x1ff as u8` was 511, so
+/// `(0x1ff as u8) as u64` was wrong and `0x1ff as u8` alone was refused.
+#[test]
+fn casts_in_constants_keep_the_low_bits() {
+    let o = compile_and_interpret(
+        "const A: u64 = (0x1ff as u8) as u64;\nconst B: u16 = (0x3363c89f as u16);\n\
+         fn entrypoint() -> u64 { if A == 255 && B == 0xc89f { 0 } else { 1 } }",
+    );
+    assert_eq!(o.result, Ok(0));
+}
