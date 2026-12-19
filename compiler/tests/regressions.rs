@@ -699,3 +699,15 @@ fn stores_into_the_generated_heap_are_warned() {
     let plain = "use sol::*;\nfn entrypoint() -> u64 {\n    store_u64(0x3_0000_7000, 1);\n    0\n}\n";
     assert!(rattlec::warnings_files("p.rt", plain, &mut |_| None).is_empty());
 }
+
+/// Audit L2: a vector or slice of a struct with no fields would have
+/// u32::MAX elements in 4 bytes (and Borsh refuses such vectors).
+#[test]
+fn zero_size_elements_are_refused() {
+    let arg = "#[repr(C, packed)]\nstruct Empty {}\n#[accounts]\nstruct A {}\n#[instruction(0)]\nfn f(a: &A, v: Vec<Empty>) -> u64 { 0 }\n";
+    let e = rattlec::compile(arg).unwrap_err().render();
+    assert!(e.contains("`Empty` has no fields"), "{e}");
+    let slice = "#[repr(C)]\nstruct Empty {}\nfn entrypoint() -> u64 { Empty::slice_at(0x3_0000_0000, 5).len() }\n";
+    let e = rattlec::compile(slice).unwrap_err().render();
+    assert!(e.contains("`Empty` has no fields"), "{e}");
+}

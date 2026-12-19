@@ -1641,6 +1641,13 @@ impl Gen {
                 return Err(Error::at(pos, format!("`{}::slice_at` takes an address and a length", path[0])));
             }
             let size = self.element_size(elem);
+            if size == 0 {
+                return Err(Error::at(pos, format!("`{}` has no fields, so a slice of them would have no size", path[0])));
+            }
+            // Indexing multiplies by the size as a 32-bit immediate.
+            if size >= 1 << 31 {
+                return Err(Error::at(pos, format!("`{}` is too big to be an element", path[0])));
+            }
             let slot = self.alloc(1, pos)?;
             for (k, a) in args.iter().enumerate() {
                 let t = self.expr(a, Some(Type::U64))?;

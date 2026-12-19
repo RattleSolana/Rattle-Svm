@@ -19,6 +19,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   there changed the argument after its checks. The memory map now lists
   the generated code's last 4 KiB, and `rattlec build` warns of a store to
   a constant address in it (`rattlec::warnings_files`).
+- Audit L2: a `Vec<S>` argument of a struct with no fields was accepted:
+  4 bytes could claim u32::MAX elements, and Borsh refuses such vectors.
+  It, and `S::slice_at` of one, no longer compile. (I4: an element of 2^31
+  bytes or more, which indexing's 32-bit multiply can't take, doesn't
+  either.)
 
 ### Language
 - Instruction arguments beyond integers and `bool`, in Borsh's layout:

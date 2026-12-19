@@ -990,7 +990,13 @@ impl Decoder<'_> {
                     return Err(Error::at(self.pos, format!("`{}`: a `Vec<{n}>` needs `{n}` without padding", self.ins))
                         .help(format!("declare `{n}` `#[repr(C, packed)]`, or order its fields so none needs padding")));
                 }
-                self.packed_size(n)?
+                let size = self.packed_size(n)?;
+                if size == 0 {
+                    // Its count could be anything at no cost in bytes, and
+                    // Borsh refuses such vectors.
+                    return Err(Error::at(self.pos, format!("`{}`: `{n}` has no fields, so a `Vec<{n}>` would have no size", self.ins)));
+                }
+                size
             }
             _ => return Err(Error::at(self.pos, format!("`{}`: a `Vec`'s elements have a fixed size", self.ins))),
         })
