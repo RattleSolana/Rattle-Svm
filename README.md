@@ -24,6 +24,12 @@ Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 consumed 164 of 200000 comp
 Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 success
 ```
 
+The counter program is live too, counting in an 8-byte account it owns:
+
+* Program: [`5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7`](https://explorer.solana.com/address/5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7?cluster=devnet)
+* Counter account: [`C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6`](https://explorer.solana.com/address/C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6?cluster=devnet)
+* Count 1, 2, 3: [`3Lt9P6K7…`](https://explorer.solana.com/tx/3Lt9P6K7hDGWLWFTPtRVheonK8eMUXskoKVNXLQBzmGuwmgNatWe8kBhKnSmcTxEMGiFWXkmUAkXftp12spvvt9N?cluster=devnet), [`4tvAKjhx…`](https://explorer.solana.com/tx/4tvAKjhxDhgjJ1aX8uuu9hoZEGCAxMwLax7MFnR2ZqR3wTBJ1fSskQg8pR1o9Y28BK7D1LN7Znr6EvFCTAdGTWKY?cluster=devnet), [`2b6N9BjN…`](https://explorer.solana.com/tx/2b6N9BjNCgdtgMwfytVCX1RgJSitADCScidMJzeeWFx9HRMAHZVpHodi9S3hA2mcf3e43tLFQew93rFaTF5r3SEz?cluster=devnet)
+
 ## One file, two tools
 
 A Rattle program carries its own specification. rattle-svm reads the same
@@ -100,6 +106,7 @@ program, and one that calls it:
 cd deploy
 cargo run --release --bin rattle-svm-deploy -- program.so program-keypair.json payer.json https://api.devnet.solana.com
 cargo run --release --bin call -- <program-id> payer.json https://api.devnet.solana.com 2121454c54544152
+cargo run --release --bin counter -- <program-id> counter-keypair.json payer.json https://api.devnet.solana.com
 ```
 
 ## Status and roadmap
@@ -109,7 +116,7 @@ Solana's VM and on devnet. Its own output is not yet verified: the contracts
 in a program are checked by Rattle's prover, not by rattle-svm.
 
 1. **Hello and unlock in the VM.** Done.
-2. **Unlock live on devnet; a counter that checks its account.** Done.
+2. **Unlock and the counter live on devnet.** Done.
 3. Accounts and instruction data as types, instead of raw offsets.
 4. `u128` arithmetic and constant-product AMM swap math.
 5. Translation validation: check each compiled program against its source.
