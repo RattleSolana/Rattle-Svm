@@ -1209,3 +1209,26 @@ fn loop_carried_frame_references_are_refused() {
         }
     }
 }
+
+/// Re-check of 2d9599d, gap D: a chain of any length in a loop, its links
+/// in reverse, so each pass carries the reference one link further: no
+/// number of passes is too many. And a large function that is fine
+/// compiles quickly.
+#[test]
+fn long_loop_carried_chains_are_refused() {
+    let types = "use sol::*;\n#[repr(C)]\nstruct P { x: u64, y: u64 }\n";
+    let chain = |n: usize, src: &str| -> String {
+        let lets: String = (0..=n).map(|i| format!("let mut a{i} = P::at(0x3_0000_0000); ")).collect();
+        let links: String = (0..n).map(|i| format!("a{i} = a{}; ", i + 1)).collect();
+        format!("{types}fn f() -> &mut P {{ let mut p = P {{ x: 1, y: 2 }}; {lets}let mut i = 0u64; while i < 2 {{ {links}a{n} = {src}; i += 1; }} a0 }}\nfn entrypoint() -> u64 {{ f().x }}")
+    };
+    for n in [63, 64, 65, 66, 70, 200] {
+        let e = rattlec::compile(&chain(n, "&mut p")).map(|_| ()).expect_err(&format!("{n} links compile")).render();
+        assert!(e.contains("returns a reference into `p`"), "{n} links: {e}");
+    }
+    // The same 200 links from memory: fine, and quick.
+    let start = std::time::Instant::now();
+    rattlec::compile(&chain(200, "P::at(0x3_0000_0100)")).unwrap_or_else(|e| panic!("{}", e.render()));
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "200 links took {took:?}");
+}

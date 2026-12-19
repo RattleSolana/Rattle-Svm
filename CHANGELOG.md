@@ -43,7 +43,11 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   assignments are now followed until what each variable can point into
   stops growing. Tested failing first, with the reported forms and 400
   random chains of variables, assigned in random orders, in loops and
-  loops in loops.
+  loops in loops. That following stopped after 64 passes and went on with what
+  it had, so a chain of 65 or more variables, linked in reverse, still
+  slipped by; it now goes on until nothing grows, which always ends.
+  Tested failing first with chains of 63 to 200 links, and a 200-link
+  one that is fine compiling quickly.
 - The interpreter refused list methods on a `mut` struct value parameter
   (`fn f(mut b: Bag) { b.items.push(1); }`), which compiles; it now runs
   them. The differential generator's value helpers now change their

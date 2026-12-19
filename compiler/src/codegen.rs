@@ -2591,14 +2591,16 @@ impl Gen {
 
     /// Before a loop is compiled: what its variables can point into on any
     /// pass, not just the first. Each assignment in it, and each `let`, is
-    /// followed again until none adds anything (what a variable points
-    /// into only grows), so a read before the assignment that, on the
-    /// previous pass, gave it a reference into the frame knows of it.
+    /// followed again until none adds anything, so a read before the
+    /// assignment that, on the previous pass, gave it a reference into the
+    /// frame knows of it. There is no cap on the passes: each one that
+    /// goes on adds an origin to a variable or a block, of which there are
+    /// finitely many, so it ends.
     fn carried(&mut self, cond: Option<&Expr>, body: &Block) {
         if !self.checks() {
             return;
         }
-        for _ in 0..64 {
+        loop {
             let mut grew = false;
             if let Some(c) = cond {
                 grew |= self.carry_expr(c);
