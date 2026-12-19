@@ -41,7 +41,8 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ### Tests
 - The differential test counts a VM run that used all its compute units
   as out of compute even when the log limit dropped the runtime's
-  message (it had reported a difference).
+  message (it had reported a difference); the case that showed it is
+  now a test.
 
 ### IDL
 - The new arguments in both formats: `pubkey`, `{ "bytes": N }`,

@@ -1841,3 +1841,11 @@ fn one_file() {
         Verdict::Differ(why) => panic!("{path}: {why}"),
     }
 }
+
+/// A run that fills the log and then runs out of compute is out of compute,
+/// though the log limit drops the runtime's message saying so (case
+/// 10145532 had been reported as a difference).
+#[test]
+fn out_of_compute_past_the_log_limit() {
+    assert!(matches!(check(&generate(10145532)), Verdict::OutOfCompute));
+}
