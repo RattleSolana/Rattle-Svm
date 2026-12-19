@@ -1,3 +1,6 @@
 target/
 *.so
 .DS_Store
+scripts/anchor-idl-check/node_modules/
+scripts/anchor-idl-check/package-lock.json
+scripts/anchor-idl-check/generated/

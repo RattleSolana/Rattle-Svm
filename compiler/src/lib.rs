@@ -7,11 +7,13 @@ pub mod ast;
 pub mod codegen;
 pub mod accounts;
 pub mod annotate;
+pub mod anchor_idl;
 pub mod sha256;
 pub mod elf;
 pub mod fmt;
 pub mod interp;
 pub mod error;
+pub mod json;
 pub mod lexer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lsp;
@@ -137,6 +139,14 @@ pub fn idl_files(root_name: &str, root: &str, read: &mut dyn FnMut(&str) -> Opti
     let (program, files) = modules::load(root_name, root, read);
     let program = program.map_err(|e| modules::annotate(e, &files))?;
     Ok(accounts::idl(&program, name))
+}
+
+/// The program's interface in Anchor's IDL format (spec 0.1.0), for
+/// Codama and Anchor's client generators: see `anchor_idl`. `address` is
+/// the program's address, base58.
+pub fn anchor_idl_files(root_name: &str, root: &str, read: &mut dyn FnMut(&str) -> Option<String>, name: &str, address: &str) -> Result<String, Error> {
+    let own = idl_files(root_name, root, read, name)?;
+    anchor_idl::from_idl(&own, address, "0.1.0").map_err(|e| Error::at(error::Pos::default(), e))
 }
 
 /// Parses a single-file program and resolves its inline modules, as the

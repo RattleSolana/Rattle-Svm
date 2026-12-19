@@ -1,0 +1,12 @@
+{
+  "name": "anchor-idl-check",
+  "private": true,
+  "type": "module",
+  "description": "Reads rattle-svm's Anchor-format IDL with Codama and Anchor's TypeScript coder",
+  "dependencies": {
+    "@codama/nodes-from-anchor": "1.5.7",
+    "@codama/renderers-js": "2.9.1",
+    "@coral-xyz/anchor": "0.32.1",
+    "codama": "1.11.1"
+  }
+}

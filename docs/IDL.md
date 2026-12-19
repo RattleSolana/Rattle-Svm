@@ -18,6 +18,31 @@ The same JSON comes from the library, `rattle_svm::idl_files(root_name,
 source, read, name)`, and from the WebAssembly build, `compiler.idl(source)`
 in `playground/rattle_svm.js`, which returns it parsed.
 
+## Anchor's format
+
+`rattle-svm build program.rt --idl program.json --idl-format anchor
+--address <program id>` writes the interface in the format of Anchor's IDL
+(spec 0.1.0, as Anchor 0.30 and later write it) instead, so that the
+client generators made for Anchor programs work on a Rattle program:
+Codama (`@codama/nodes-from-anchor`, then any of its renderers) and
+Anchor's TypeScript client (`new Program(idl)`, `BorshCoder`). The library
+call is `rattle_svm::anchor_idl_files(root_name, source, read, name,
+address)`. Without `--address` the system program's address stands in.
+
+| rattle-svm | Anchor's IDL |
+|---|---|
+| `#[instruction(N)]` | an instruction with `"discriminator": [N]`, one byte (Anchor allows custom discriminators); its arguments follow it packed and little-endian, which is what Borsh makes of them |
+| `#[accounts]` field | an instruction account with `writable` and `signer`; `#[address]` as `address`, `#[seeds]` as `pda.seeds` (`const` bytes, `account` and `arg` paths), and `#[has_one(f)]` on account `a` as `relations: ["a"]` on account `f` |
+| `Account<T>` data | an entry in `accounts` (name and 8-byte discriminator, the same as Anchor's) and a type `T` with `"serialization": "bytemuck"` and `"repr": {"kind": "c"}`, whose fields include the padding `#[repr(C)]` adds as `_paddingN` byte arrays, so reading the fields in order finds each at its offset |
+| `#[event]` | an entry in `events` (Anchor's discriminator) and a plain struct type: `emit!` logs the fields packed, as Anchor does |
+| `#[error]` enums and the generated checks' codes | `errors`, with each `msg` |
+
+What Anchor's format has no place for (owner checks, `#[token]` and
+`#[mint]`, `#[init]`, `#[close]`, `#[realloc]`, `#[constraint]`) is only
+in rattle-svm's own IDL. [`scripts/anchor-idl-check`](../scripts/anchor-idl-check)
+runs Codama and Anchor's coder on the IDL of a test program, and checks
+an instruction's data, an account and an event against rattle-svm's bytes.
+
 ## Shape
 
 ```json

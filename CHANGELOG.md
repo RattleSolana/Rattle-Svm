@@ -5,6 +5,14 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Tools
+- `--idl-format anchor [--address <program id>]`: the IDL in Anchor's
+  format (spec 0.1.0), for Codama and Anchor's client generators:
+  one-byte instruction discriminators, account and event discriminators,
+  bytemuck account types with `#[repr(C)]` padding made explicit, PDA
+  seeds, `has_one` relations and errors. Tested for the spec's shape, and
+  with Codama 1.11 and Anchor's TypeScript coder 0.32
+  (`scripts/anchor-idl-check`): they convert it, render a client, and
+  encode and decode the program's bytes.
 - `rattle-svm profile program.rt trace.regs [--cu N] [--top N]`: compute
   units by source line from a VM register trace (litesvm's
   `SBF_TRACE_DIR`), with the costliest lines, each function's units and an

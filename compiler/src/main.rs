@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
+    eprintln!("                        [--idl-format rattle|anchor] [--address <program id>]");
     eprintln!("       rattle-svm annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     eprintln!("       rattle-svm fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
     eprintln!("       rattle-svm profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--no-opt]");
@@ -49,6 +50,8 @@ fn run() -> ExitCode {
     let mut output = None;
     let mut emit_asm = false;
     let mut idl = None;
+    let mut anchor = false;
+    let mut address: Option<String> = None;
     let mut options = rattle_svm::Options::default();
     let mut i = 2;
     while i < args.len() {
@@ -63,6 +66,14 @@ fn run() -> ExitCode {
                 i += 1;
             }
             "--no-opt" => options.optimize = false,
+            "--idl-format" if i + 1 < args.len() && matches!(args[i + 1].as_str(), "rattle" | "anchor") => {
+                anchor = args[i + 1] == "anchor";
+                i += 1;
+            }
+            "--address" if i + 1 < args.len() => {
+                address = Some(args[i + 1].clone());
+                i += 1;
+            }
             _ => return usage(),
         }
         i += 1;
@@ -102,7 +113,16 @@ fn run() -> ExitCode {
     eprintln!("rattle-svm: wrote {output} ({} instructions, {} bytes)", out.text.len(), bytes.len());
     if let Some(path) = idl {
         let name = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or("program");
-        let json = match rattle_svm::idl_files(input, &src, &mut read, name) {
+        let json = if anchor {
+            let addr = address.clone().unwrap_or_else(|| {
+                eprintln!("rattle-svm: no --address given; the Anchor IDL names the system program's address in its place");
+                "11111111111111111111111111111111".to_string()
+            });
+            rattle_svm::anchor_idl_files(input, &src, &mut read, name, &addr)
+        } else {
+            rattle_svm::idl_files(input, &src, &mut read, name)
+        };
+        let json = match json {
             Ok(j) => j,
             Err(e) => {
                 eprintln!("{}", e.render());

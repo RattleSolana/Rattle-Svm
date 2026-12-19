@@ -1,0 +1,94 @@
+//! `--idl-format anchor`: the IDL has the shape of Anchor's IDL spec 0.1.0,
+//! and its types describe the bytes the program reads and writes.
+//! (scripts/anchor-idl-check runs Codama and Anchor's own coder on it.)
+
+use rattle_svm::json::Json;
+
+fn idl(src: &str) -> Json {
+    let text = rattle_svm::anchor_idl_files("p.rt", src, &mut |_| None, "p", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin").unwrap();
+    Json::parse(&text).expect("JSON")
+}
+
+fn keys(v: &Json) -> Vec<&str> {
+    match v {
+        Json::Obj(f) => f.iter().map(|x| x.0.as_str()).collect(),
+        _ => panic!("not an object: {}", v.text()),
+    }
+}
+
+/// An `IdlType` of the spec; its size in bytes as Borsh (and bytemuck,
+/// with no padding) lays it out.
+fn type_size(t: &Json, types: &[Json]) -> u64 {
+    match t {
+        Json::Str(s) => match s.as_str() {
+            "bool" | "u8" | "i8" => 1,
+            "u16" | "i16" => 2,
+            "u32" | "i32" | "f32" => 4,
+            "u64" | "i64" | "f64" => 8,
+            "u128" | "i128" => 16,
+            "pubkey" => 32,
+            other => panic!("not a fixed-size IdlType: {other}"),
+        },
+        _ => {
+            if let [e, n] = t.get("array").arr() {
+                return type_size(e, types) * n.num().expect("array length") as u64;
+            }
+            let name = t.get("defined").get("name").str().unwrap_or_else(|| panic!("unknown IdlType {}", t.text()));
+            let def = types.iter().find(|d| d.get("name").str() == Some(name)).expect("defined type");
+            def.get("type").get("fields").arr().iter().map(|f| type_size(f.get("type"), types)).sum()
+        }
+    }
+}
+
+#[test]
+fn the_shape_of_anchors_idl() {
+    let src = std::fs::read_to_string(format!("{}/tests/programs/anchor_idl.rt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let v = idl(&src);
+    assert_eq!(keys(&v), ["address", "metadata", "instructions", "accounts", "events", "errors", "types"]);
+    assert_eq!(v.get("metadata").get("spec").str(), Some("0.1.0"));
+    assert_eq!(v.get("metadata").get("name").str(), Some("p"));
+    let types = v.get("types").arr();
+
+    let ix = &v.get("instructions").arr()[0];
+    assert_eq!(ix.get("name").str(), Some("deposit"));
+    assert_eq!(ix.get("discriminator").text(), "[7]");
+    for a in ix.get("accounts").arr() {
+        assert!(matches!(a.get("writable"), Json::Bool(_)) && matches!(a.get("signer"), Json::Bool(_)));
+    }
+    let vault = &ix.get("accounts").arr()[1];
+    assert_eq!(vault.get("pda").get("seeds").text(), r#"[{"kind":"const","value":[118,97,117,108,116]},{"kind":"account","path":"authority"}]"#);
+    assert_eq!(ix.get("accounts").arr()[0].get("relations").text(), r#"["vault"]"#);
+    // Arguments: the bytes after the tag, as rattle-svm reads them.
+    let args: u64 = ix.get("args").arr().iter().map(|a| type_size(a.get("type"), types)).sum();
+    assert_eq!(args, 8 + 1);
+
+    // The account: its discriminator, and a bytemuck type whose fields,
+    // padding included, cover the struct.
+    let acc = &v.get("accounts").arr()[0];
+    assert_eq!(acc.get("name").str(), Some("Vault"));
+    let disc: Vec<u8> = acc.get("discriminator").arr().iter().map(|x| x.num().unwrap() as u8).collect();
+    assert_eq!(u64::from_le_bytes(disc.try_into().unwrap()), rattle_svm::accounts::discriminator("Vault"));
+    let vault_t = types.iter().find(|t| t.get("name").str() == Some("Vault")).unwrap();
+    assert_eq!(vault_t.get("serialization").str(), Some("bytemuck"));
+    assert_eq!(vault_t.get("repr").get("kind").str(), Some("c"));
+    assert_eq!(type_size(&Json::parse(r#"{"defined":{"name":"Vault"}}"#).unwrap(), types), 56);
+    let names: Vec<&str> = vault_t.get("type").get("fields").arr().iter().map(|f| f.get("name").str().unwrap()).collect();
+    assert_eq!(names, ["flag", "authority", "_padding0", "amount", "small", "_padding1"]);
+
+    // The event, as `emit!` logs it: packed.
+    let ev = &v.get("events").arr()[0];
+    assert_eq!(ev.get("name").str(), Some("Deposited"));
+    assert_eq!(type_size(&Json::parse(r#"{"defined":{"name":"Deposited"}}"#).unwrap(), types), 32 + 8 + 1);
+
+    // Errors: the program's, and the generated checks'.
+    let errors = v.get("errors").arr();
+    assert!(errors.iter().any(|e| e.get("code").num() == Some(6000.0) && e.get("name").str() == Some("Locked") && e.get("msg").str() == Some("The vault is locked.")));
+    assert!(errors.iter().any(|e| e.get("code").num() == Some(2017.0)));
+}
+
+#[test]
+fn a_program_without_instructions_has_an_empty_one() {
+    let v = idl("use sol::*;\n#[entrypoint]\nfn main(input: u64) -> u64 {\n    0\n}\n");
+    assert_eq!(v.get("instructions").text(), "[]");
+    assert_eq!(v.get("types").text(), "[]");
+}

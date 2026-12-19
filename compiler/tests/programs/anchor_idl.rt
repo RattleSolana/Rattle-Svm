@@ -1,0 +1,39 @@
+use sol::*;
+
+#[error]
+enum VaultError {
+    /// The vault is locked.
+    Locked = 6000,
+}
+
+#[repr(C)]
+struct Vault {
+    flag: u8,
+    authority: Pubkey,
+    amount: u64,
+    small: u16,
+}
+
+#[event]
+struct Deposited {
+    user: Pubkey,
+    amount: u64,
+    ok: bool,
+}
+
+#[accounts]
+struct Deposit {
+    #[signer]
+    authority: Account,
+    #[writable]
+    #[has_one(authority)]
+    #[seeds("vault", authority)]
+    vault: Account<Vault>,
+}
+
+#[instruction(7)]
+fn deposit(a: &mut Deposit, amount: u64, tip: u8) -> u64 {
+    a.vault.amount = a.vault.amount + amount;
+    emit!(Deposited { user: a.authority.key, amount, ok: true });
+    0
+}
