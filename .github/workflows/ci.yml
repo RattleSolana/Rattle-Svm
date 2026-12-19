@@ -29,14 +29,6 @@ jobs:
         working-directory: harness
         run: cargo test --release --locked --test differential -- --nocapture
 
-  std:
-    name: Standard library in Solana's VM
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - working-directory: std/tests
-        run: cargo test --release --locked
-
   wasm:
     name: WebAssembly build matches native
     runs-on: ubuntu-latest

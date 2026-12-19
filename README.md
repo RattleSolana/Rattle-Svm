@@ -309,6 +309,20 @@ cargo run --release --bin counter -- <program-id> counter-keypair.json payer.jso
 cargo run --release --bin amm -- <program-id> pool-keypair.json payer.json https://api.devnet.solana.com <tag> <a> <b>
 ```
 
+## Writing programs: Rattler
+
+rattle-svm is the compiler. To write, test, deploy and verify programs, use
+[**Rattler**](https://github.com/RattleSolana/Rattler), the framework built
+on it: a `rattle` command (`new`, `build`, `test`, `deploy`, `verify`,
+`client`), a standard library (accounts, program addresses, calls to the
+system program and SPL Token, rounding maths), TypeScript clients from the
+IDL, and templates.
+
+```console
+cargo install --locked --git https://github.com/RattleSolana/Rattler rattle-cli
+rattle new my-amm --template amm && cd my-amm && rattle test
+```
+
 ## Status and roadmap
 
 rattle-svm is new. It compiles the subset above, and its examples run in

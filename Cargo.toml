@@ -1,4 +1,4 @@
 [workspace]
 members = ["compiler"]
-exclude = ["harness", "deploy", "std/tests", "cli"]
+exclude = ["harness", "deploy"]
 resolver = "2"
