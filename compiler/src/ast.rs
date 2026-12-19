@@ -596,6 +596,8 @@ pub struct FnDef {
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    /// `mut name: T`: the function's own copy, which it can change.
+    pub mutable: bool,
     /// As written, for an `#[instruction]` argument's layout.
     pub shape: ArgShape,
     pub pos: Pos,

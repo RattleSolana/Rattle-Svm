@@ -200,6 +200,8 @@ struct TupleFn {
     name: String,
     params: Vec<Ty>,
     elems: Vec<Ty>,
+    /// Whether it takes a tuple of its own type first.
+    takes: bool,
 }
 
 const HEAP: u64 = 0x3_0000_0000;
@@ -246,9 +248,18 @@ struct Gen {
     vlocals: Vec<(String, usize, bool)>,
     /// Whether the function being made lets a reference escape (`Func`).
     escapes: bool,
+    /// The `mut` tuple variables in scope, their elements' types, and the
+    /// depth of the scope they're in.
+    tuple_vars: Vec<(String, Vec<Ty>, usize)>,
 }
 
 impl Gen {
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        let depth = self.scopes.len();
+        self.tuple_vars.retain(|v| v.2 <= depth);
+    }
+
     fn fresh(&mut self, prefix: &str) -> String {
         self.names += 1;
         format!("{prefix}{}", self.names)
@@ -302,8 +313,36 @@ impl Gen {
 
     /// A call of a tuple function, its arguments made up.
     fn tuple_call(&mut self, f: &TupleFn) -> String {
-        let args: Vec<String> = f.params.clone().iter().map(|&p| self.expr(p, 1, true)).collect();
+        let mut args: Vec<String> = Vec::new();
+        if f.takes {
+            let t = self.tuple_of(&f.elems.clone(), 1);
+            args.push(t);
+        }
+        args.extend(f.params.clone().iter().map(|&p| self.expr(p, 1, true)));
         format!("{}({})", f.name, args.join(", "))
+    }
+
+    /// A tuple of `elems`: a literal, a tuple variable of that type, or
+    /// another tuple function's result.
+    fn tuple_of(&mut self, elems: &[Ty], depth: u32) -> String {
+        let locals: Vec<String> = self.tuple_vars.iter().filter(|v| v.1 == elems).map(|v| v.0.clone()).collect();
+        let fs: Vec<TupleFn> = self.tuple_fns.iter().filter(|f| f.elems == elems).cloned().collect();
+        match self.rng.below(4) {
+            0 if !locals.is_empty() => self.rng.pick(&locals).clone(),
+            1 if !fs.is_empty() && depth < 3 => {
+                let f = self.rng.pick(&fs).clone();
+                let mut args: Vec<String> = Vec::new();
+                if f.takes {
+                    args.push(self.tuple_of(elems, depth + 1));
+                }
+                args.extend(f.params.clone().iter().map(|&p| self.expr(p, 1, true)));
+                format!("{}({})", f.name, args.join(", "))
+            }
+            _ => {
+                let xs: Vec<String> = elems.iter().map(|&e| self.expr(e, 1, true)).collect();
+                format!("({})", xs.join(", "))
+            }
+        }
     }
 
     /// `let (a, mut b, _) = tI(..);`, or the tuple in one local read by
@@ -313,7 +352,22 @@ impl Gen {
         let call = self.tuple_call(&f);
         if self.rng.chance(25) {
             let t = self.fresh("tup");
-            self.line(&format!("let {t} = {call};"));
+            let m = self.rng.chance(60);
+            self.line(&format!("let {}{t} = {call};", if m { "mut " } else { "" }));
+            if m {
+                // Its elements, or the whole of it, assigned.
+                for _ in 0..1 + self.rng.below(3) {
+                    if self.rng.chance(30) {
+                        let whole = self.tuple_of(&f.elems.clone(), 1);
+                        self.line(&format!("{t} = {whole};"));
+                    } else {
+                        let k = self.rng.below(f.elems.len() as u64) as usize;
+                        let a = self.assign(&format!("{t}.{k}"), f.elems[k]);
+                        self.line(&a);
+                    }
+                }
+                self.tuple_vars.push((t.clone(), f.elems.clone(), self.scopes.len()));
+            }
             let k = self.rng.below(f.elems.len() as u64) as usize;
             let v = self.fresh("v");
             self.line(&format!("let {v}: {} = {t}.{k};", f.elems[k].name()));
@@ -399,7 +453,7 @@ impl Gen {
                 self.log();
             }
             self.loops -= 1;
-            self.scopes.pop();
+            self.pop_scope();
             self.indent -= 1;
             self.line("}");
         } else if self.rng.chance(30) && self.loops < 2 {
@@ -415,7 +469,7 @@ impl Gen {
                 self.log();
             }
             self.loops -= 1;
-            self.scopes.pop();
+            self.pop_scope();
             self.indent -= 1;
             self.line("}");
         } else {
@@ -984,7 +1038,7 @@ impl Gen {
                 let init = self.int_expr(ty, d, true);
                 self.scopes.push(vec![Var { name: name.clone(), ty, assignable: false, len: 0 }]);
                 let tail = self.int_expr(ty, d, ctx);
-                self.scopes.pop();
+                self.pop_scope();
                 format!("{{ let {name}: {} = {init}; {tail} }}", ty.name())
             }
             12 | 13 => {
@@ -1109,7 +1163,7 @@ impl Gen {
                     self.scopes.push(vec![Var { name: name.clone(), ty: sty, assignable: false, len: 0 }]);
                     let guard = self.bool_expr(d);
                     let body = self.int_expr(ty, d, ctx || !arms.is_empty());
-                    self.scopes.pop();
+                    self.pop_scope();
                     arms.push(format!("{name} if {guard} => {body}"));
                     continue;
                 }
@@ -1124,7 +1178,7 @@ impl Gen {
             let name = self.fresh("m");
             self.scopes.push(vec![Var { name: name.clone(), ty: sty, assignable: false, len: 0 }]);
             let body = self.int_expr(ty, d, true);
-            self.scopes.pop();
+            self.pop_scope();
             arms.push(format!("{name} => {body}"));
         }
         format!("(match {scrutinee} {{ {} }})", arms.join(", "))
@@ -1218,7 +1272,7 @@ impl Gen {
             self.stmt();
         }
         self.indent -= 1;
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn stmt(&mut self) {
@@ -1301,7 +1355,7 @@ impl Gen {
                 let what = if self.rng.chance(50) { "break" } else { "continue" };
                 self.line(&format!("if {c} {{ {what}; }}"));
             }
-            17 if self.rng.chance(40) && self.values.iter().any(|v| *v) => self.value_block(),
+            17 if self.rng.chance(25) && self.values.iter().any(|v| *v) => self.value_block(),
             17 if self.rng.chance(50) && !self.structs.is_empty() => {
                 if self.rng.chance(30) {
                     // A reference in a variable, for later reads and writes.
@@ -1436,7 +1490,7 @@ impl Gen {
                 self.declare(Var { name: var, ty, assignable: false, len: 0 });
             }
             self.block(3);
-            self.scopes.pop();
+            self.pop_scope();
         } else if self.rng.chance(70) {
             self.line(&format!("while {counter} < {bound} {{"));
             self.indent += 1;
@@ -1459,6 +1513,7 @@ impl Gen {
 
     fn function(&mut self, name: &str, params: &[Ty], ret: Ty, fuel: usize) {
         self.scopes = vec![Vec::new()];
+        self.tuple_vars.clear();
         self.fuel = fuel;
         self.ret = ret;
         let mut ps = Vec::new();
@@ -1535,11 +1590,27 @@ fn tuple_fn(g: &mut Gen, i: u64) {
     if elems.len() < 2 {
         elems.push(Ty::Bool);
     }
-    let params: Vec<Ty> = (0..g.rng.below(4)).map(|_| g.some_int(&[Ty::U8, Ty::U32, Ty::U64, Ty::U128, Ty::Bool])).collect();
+    let mut params: Vec<Ty> = (0..g.rng.below(4)).map(|_| g.some_int(&[Ty::U8, Ty::U32, Ty::U64, Ty::U128, Ty::Bool])).collect();
     let name = format!("t{i}");
     g.scopes = vec![Vec::new()];
     g.ret = Ty::U64;
     let mut ps = Vec::new();
+    // Sometimes a tuple of its own type comes first: it can change its copy
+    // and give it back.
+    let takes = g.rng.chance(40);
+    let tm = takes && g.rng.chance(60);
+    let saved_vars = std::mem::take(&mut g.tuple_vars);
+    if takes {
+        let words: usize = elems.iter().map(|e| e.words()).sum();
+        let mut w = words;
+        params.retain(|p| {
+            w += p.words();
+            w <= 9
+        });
+        let types: Vec<&str> = elems.iter().map(|e| e.name()).collect();
+        ps.push(format!("{}tp: ({})", if tm { "mut " } else { "" }, types.join(", ")));
+        g.tuple_vars.push(("tp".to_string(), elems.clone(), 1));
+    }
     for &p in &params {
         let n = g.fresh("p");
         ps.push(format!("{n}: {}", p.name()));
@@ -1553,19 +1624,32 @@ fn tuple_fn(g: &mut Gen, i: u64) {
         let xs: Vec<String> = elems.clone().iter().map(|&e| g.expr(e, depth, true)).collect();
         format!("({})", xs.join(", "))
     };
+    if tm {
+        for _ in 0..1 + g.rng.below(3) {
+            if g.rng.chance(25) {
+                let whole = tuple(g);
+                g.line(&format!("tp = {whole};"));
+            } else {
+                let k = g.rng.below(elems.len() as u64) as usize;
+                let a = g.assign(&format!("tp.{k}"), elems[k]);
+                g.line(&a);
+            }
+        }
+    }
     if g.rng.chance(30) {
         let c = g.bool_expr(2);
-        let early = tuple(g);
+        let early = if takes && g.rng.chance(50) { "tp".to_string() } else { tuple(g) };
         g.line(&format!("if {c} {{"));
         g.line(&format!("    return {early};"));
         g.line("}");
     }
-    let tail = tuple(g);
+    let tail = if takes && g.rng.chance(50) { "tp".to_string() } else { tuple(g) };
     g.line(&tail);
     g.indent -= 1;
     g.line("}");
     g.out.push('\n');
-    g.tuple_fns.push(TupleFn { name, params, elems });
+    g.tuple_vars = saved_vars;
+    g.tuple_fns.push(TupleFn { name, params, elems, takes });
 }
 
 /// A constant: a literal, a cast of one (which keeps the low bits), or an
@@ -1680,6 +1764,7 @@ fn generate(seed: u64) -> String {
         literal: Vec::new(),
         vlocals: Vec::new(),
         escapes: false,
+        tuple_vars: Vec::new(),
     };
     let _ = writeln!(g.out, "// differential case {seed}");
     g.qualified = g.rng.chance(30);
@@ -2031,7 +2116,7 @@ impl Gen {
         let r = self.struct_ref(i);
         self.line(&format!("*({r}) = {name};"));
         self.vlocals.truncate(mark);
-        self.scopes.pop();
+        self.pop_scope();
         self.indent -= 1;
         self.line("}");
     }
@@ -2164,7 +2249,7 @@ fn the_generator_is_deterministic() {
 /// few hundred programs, each of these appears.
 #[test]
 fn the_generator_covers_its_constructs() {
-    let programs: Vec<String> = (0..1000).map(generate).collect();
+    let programs: Vec<String> = (0..3000).map(generate).collect();
     for needle in [
         "u128",
         "i128",
@@ -2184,6 +2269,11 @@ fn the_generator_covers_its_constructs() {
         "::at(",
         "::SIZE",
         "::zeroed()",
+        "(mut tp: (",
+        "(tp: (",
+        "    tp = (",
+        "    return tp;",
+        "let mut tup",
         "S0 { f0: ",
         "= *(S",
         "*(S0::at(",
@@ -2344,7 +2434,10 @@ fn one_file() {
 /// 10145532 had been reported as a difference).
 #[test]
 fn out_of_compute_past_the_log_limit() {
-    assert!(matches!(check(&generate(10145532)), Verdict::OutOfCompute));
+    // Logs past Solana's 10 KB, then a loop that never ends in time (written
+    // out, not a generator seed, which moves whenever the generator does).
+    let chatty = "use sol::*;\nfn entrypoint() -> u64 {\n    let mut i: u64 = 0;\n    while i < 400 {\n        log_u64(i, i, i, i, i);\n        i += 1;\n    }\n    let mut s: u64 = 0;\n    while i < 100000000 {\n        s = s ^ i;\n        i += 1;\n    }\n    s & 1\n}\n";
+    assert!(matches!(check(chatty), Verdict::OutOfCompute));
     // A tight loop runs out too, with little to log.
     let spin = "use sol::*;\nfn entrypoint() -> u64 {\n    let mut i: u64 = 0;\n    let mut s: u64 = 0;\n    while i < 10000000 {\n        s = s ^ i;\n        i += 1;\n    }\n    s & 1\n}\n";
     assert!(matches!(check(spin), Verdict::OutOfCompute));

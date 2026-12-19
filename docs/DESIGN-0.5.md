@@ -106,7 +106,11 @@ argument), and tuples only as `let` and return values of up to 4 words.
   (copying padded struct arguments to the stack, not the heap at
   `0x3_0000_7000`) needs; that change can come with this one.
 - **Tuples** become values the same way: as parameters, in struct fields,
-  and in arrays.
+  and in arrays. *As built:* as parameters (and `mut` ones), with
+  element and whole assignment; they stay in registers and slots, as
+  before. Not in struct fields or arrays: memory has a layout and a tuple
+  has none (Rust leaves it unspecified, and account clients have no tuple
+  type); a struct is the way to name one there.
 
 ### Tests
 

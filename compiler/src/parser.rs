@@ -1037,10 +1037,7 @@ impl Parser {
             if let Some((written, n)) = self.array_len.take() {
                 sized.push((pname.clone(), written, n, ppos));
             }
-            if matches!(ty, Type::Tuple(_)) {
-                return Err(Error::at(ppos, format!("`{pname}`: a tuple can't be a parameter")).help("pass its elements"));
-            }
-            params.push(Param { name: pname, ty, shape, pos: ppos });
+            params.push(Param { name: pname, ty, shape, mutable: pmut, pos: ppos });
             if !self.eat_punct(",") {
                 self.expect_punct(")")?;
                 break;
@@ -1077,6 +1074,10 @@ impl Parser {
     /// A struct field's type: an integer, `bool`, or `[u8; N]`.
     fn field_ty(&mut self) -> Result<FieldTy, Error> {
         let pos = self.pos();
+        if self.is_punct("(") {
+            return Err(Error::at(pos, "a struct field can't be a tuple: a tuple has no layout in memory")
+                .help("use a struct of its elements, or one field for each"));
+        }
         // `&S` or `&mut S`: the address of a struct, 8 bytes.
         if self.eat_punct("&") {
             let mutable = self.eat_ident("mut");

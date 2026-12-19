@@ -729,7 +729,7 @@ impl Gen {
                 }
                 word += 1;
             }
-            self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false, array: None });
+            self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: p.mutable, array: None });
         }
         let ty = self.block(&f.body, Some(f.ret))?;
         if let (Type::Val(s, _), Type::Val(..)) = (f.ret, ty) {
@@ -1694,6 +1694,33 @@ impl Gen {
             self.next_slot = mark;
             return Ok(Type::Unit);
         }
+        // A tuple's element, in a local's slots.
+        if let ExprKind::Field(base, name) = &place.kind {
+            if let Some(bt @ Type::Tuple(_)) = self.type_of(base) {
+                let local = match &base.kind {
+                    ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]).cloned().map(|l| (l, p)),
+                    _ => None,
+                };
+                let Some((local, p)) = local else {
+                    return Err(Error::at(pos, "can only assign to an element of a tuple variable"));
+                };
+                let i: usize = name.parse().map_err(|_| Error::at(pos, format!("a tuple's elements are `.0`, `.1` and so on, not `.{name}`")))?;
+                let (et, off) = bt.element(i).ok_or_else(|| Error::at(pos, format!("`{}` has no element {i}", bt.name())))?;
+                if !local.mutable {
+                    return Err(Error::at(pos, format!("`{}` is not `mut`", p[0])).help(format!("declare it `let mut {}`", p[0])));
+                }
+                let e = match op {
+                    None => value.clone(),
+                    Some(op) => Expr { kind: ExprKind::Binary(op, Box::new(place.clone()), Box::new(value.clone())), pos },
+                };
+                let t = self.expr(&e, Some(et))?;
+                if !et.accepts(t) {
+                    return Err(Error::at(pos, format!("`{}.{i}` is `{}` but is given a `{}`", p[0], et.name(), t.name())));
+                }
+                self.store_value(local.slot + off, et);
+                return Ok(Type::Unit);
+            }
+        }
         if let ExprKind::Field(base, name) = &place.kind {
             return self.write_field(place, base, name, op, value, pos);
         }
@@ -1749,7 +1776,7 @@ impl Gen {
         }
         if !local.mutable {
             return Err(Error::at(pos, format!("`{}` is not `mut`", path[0]))
-                .help(format!("declare it `let mut {}` to change it (a parameter: copy it with `let mut {0} = {0};`)", path[0])));
+                .help(format!("declare it `let mut {}` to change it (a parameter: `mut {0}: ..`)", path[0])));
         }
         match op {
             None => {
@@ -2041,7 +2068,7 @@ impl Gen {
                     self.store(slot + w, R1 + word as Reg);
                     word += 1;
                 }
-                self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false, array: None });
+                self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: p.mutable, array: None });
             }
             self.block(&f.body, Some(f.ret))
         })();

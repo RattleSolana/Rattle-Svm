@@ -60,6 +60,22 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
 - `mut` on a parameter is kept for struct values (it was accepted and
   ignored).
 
+### Tuple values
+- A tuple can be a parameter (`fn f(t: (u64, bool))`), passed in
+  registers as its elements would be, and a `let mut` tuple's elements
+  can be assigned (`t.0 += 1`), as can the whole of it (`t = (a, b)`).
+  A struct field can't be a tuple (an error says to use a struct: a tuple
+  has no layout in memory), nor can an array element, as before.
+- `mut` on any parameter makes it the function's own copy to change, as
+  in Rust (it was accepted and ignored).
+- Tested: a VM program (pairs, a 128-bit element, a `&mut` element, a
+  tuple among more than five words of arguments, `mut` parameters) in the
+  VM and the interpreter, optimizer on and off; errors for misuse; the
+  differential generator makes tuple functions that take a tuple of their
+  own type and change or return it, and `let mut` tuples assigned by
+  element and whole (100k cases agree). The generator's coverage test
+  now looks at 3000 programs.
+
 ### Docs
 - `docs/DESIGN-0.5.md`: the plan for 0.5.0's generics (monomorphized)
   and structs and tuples by value, and the roadmap entry for it.

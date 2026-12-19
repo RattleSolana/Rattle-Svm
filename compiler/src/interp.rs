@@ -276,7 +276,7 @@ impl<'a> Machine<'a> {
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret);
         for (p, v) in f.params.iter().zip(args) {
-            self.scopes[0].insert(p.name.clone(), (v, false));
+            self.scopes[0].insert(p.name.clone(), (v, p.mutable));
         }
         let result = match self.block(&f.body, Some(f.ret)) {
             Ok(v) => Ok(v),
@@ -607,6 +607,24 @@ impl<'a> Machine<'a> {
                     Some(op) => Expr { kind: ExprKind::Binary(*op, place.clone(), value.clone()), pos },
                 };
                 self.list(l, "__set", array, &[(**idx).clone(), value], pos)
+            }
+            ExprKind::Assign(place, op, value) if matches!(&place.kind, ExprKind::Field(b, _) if matches!(self.type_of(b), Some(Type::Tuple(_)))) => {
+                let ExprKind::Field(base, name) = &place.kind else { unreachable!() };
+                let ExprKind::Path(p) = &base.kind else { return unsupported("an element of a non-variable tuple") };
+                let Some(Type::Tuple(ts)) = self.type_of(base) else { unreachable!() };
+                let Some(i) = name.parse::<usize>().ok().filter(|i| *i < ts.len()) else { return unsupported("a missing element") };
+                let e = match op {
+                    None => (**value).clone(),
+                    Some(op) => Expr { kind: ExprKind::Binary(*op, place.clone(), value.clone()), pos },
+                };
+                let new = self.expr(&e, Some(ts[i]))?;
+                for scope in self.scopes.iter_mut().rev() {
+                    if let Some((V::Tuple(items), _)) = scope.get_mut(&p[0]) {
+                        items[i] = new;
+                        break;
+                    }
+                }
+                Ok(V::Unit)
             }
             ExprKind::Assign(place, op, value) if matches!(place.kind, ExprKind::Field(..)) => {
                 let ExprKind::Field(base, name) = &place.kind else { unreachable!() };

@@ -486,14 +486,38 @@ fn entrypoint() -> u64 {
 }
 ```
 
-A tuple can't be a parameter or a struct field; pass or store its
-elements.
+A tuple is a value: it can be a parameter (`fn f(t: (u64, bool))`,
+`mut t` to change its own copy), passed and returned, copied, and a `let
+mut` tuple's elements assigned, `t.0 += 1`, or the whole of it, `t = (a,
+b)`. It travels in registers and the parameter's words count toward a
+call's limit as its elements would. It can't be a struct field or an
+array element, which are memory with a layout, and a tuple has none: use
+a struct.
+
+```rust
+use sol::log_u64;
+
+fn step(mut at: (u64, u64), by: (u64, bool)) -> (u64, u64) {
+    at.0 += by.0;
+    if by.1 {
+        at = (at.1, at.0);
+    }
+    at
+}
+
+fn entrypoint() -> u64 {
+    let mut p = (1u64, 2u64);
+    p = step(p, (10, true));
+    p.1 *= 2;
+    log_u64(p.0, p.1, 0, 0, 0);
+    0
+}
+```
 
 ```rust,compile_fail
-// error: a tuple can't be a parameter
-fn sum(t: (u64, u64)) -> u64 {
-    t.0 + t.1
-}
+// error: a struct field can't be a tuple
+#[repr(C)]
+struct Span { ends: (u64, u64) }
 
 fn entrypoint() -> u64 {
     0
