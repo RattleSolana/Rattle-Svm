@@ -4,6 +4,18 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
 
 ## [Unreleased]
 
+### Optimizer
+- Slots are private one by one, not a whole frame at a time. A function
+  that indexes a local array, passes more than five words of arguments, or
+  reads a sysvar or hash into its frame used to keep every local in
+  memory and remember nothing about its slots across a call or a store.
+  The code generator now says which frame bytes it lets pointers reach
+  (`Output::exposed`); the optimizer leaves those alone and treats the
+  rest as before, so such functions keep their locals in r6..r9 and lose
+  their dead stores (0.5.0's first step to struct and tuple values in the
+  frame). Tested: the register use, and a VM program with every kind of
+  pointer into its frame, optimizer on and off.
+
 ### Docs
 - `docs/DESIGN-0.5.md`: the plan for 0.5.0's generics (monomorphized)
   and structs and tuples by value, and the roadmap entry for it.

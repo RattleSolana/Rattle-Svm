@@ -7,9 +7,9 @@
 //!
 //! 1. **Registers for stack slots.** The four slots a function uses most,
 //!    weighted by loop nesting, move into r6..r9, which the VM saves across
-//!    calls. A load or store of such a slot becomes a register move. A
-//!    function whose stack address escapes (`slot()`, long argument lists)
-//!    or that uses r6..r9 itself keeps its slots.
+//!    calls. A load or store of such a slot becomes a register move. Only
+//!    private slots move (see below); a function that uses r6..r9 itself
+//!    keeps its slots.
 //! 2. **Copy and constant propagation**, over each function's control flow
 //!    (where paths join, what they all agree on): a use of a register that
 //!    holds a copy of another uses the original, one that holds a known
@@ -17,8 +17,8 @@
 //!    address goes through a register holding a nearby constant. It starts
 //!    from what is known on entry: arguments every call passes the same
 //!    constant in, and for the entry point, the input region's address in
-//!    r1. A function whose frame's address never leaves it keeps what it
-//!    knows about its stack slots across calls and stores elsewhere.
+//!    r1. It keeps what it knows about private slots across calls and
+//!    stores elsewhere.
 //! 3. **Constant folding**: an operation on known values becomes a load of
 //!    the result, and a conditional jump on known values becomes a jump or
 //!    nothing, so checks that can't fail disappear. Ranges count too: a
@@ -30,8 +30,7 @@
 //! 4. **Stack slots in straight-line code**: a load of a slot just stored
 //!    becomes a move of what was stored.
 //! 5. **Dead code**: instructions whose results are never used, stores to a
-//!    slot nothing reads again (in a function whose frame's address never
-//!    leaves it), values set in r0..r5 for a return that no caller reads
+//!    private slot nothing reads again, values set in r0..r5 for a return that no caller reads
 //!    (the runtime reads only r0 from the entry point), moves of a register
 //!    to itself, code no path reaches, jumps to the next
 //!    instruction; a jump to a jump goes straight to the end of the chain,
@@ -49,6 +48,17 @@
 //!    load or store, `add a, K`, moves into its offset.
 //! 7. **Functions no call reaches** from the entry point go, such as those
 //!    whose every call the code generator inlined.
+//!
+//! **Private slots.** A function's stack slots are private when only its
+//! own doubleword loads and stores at r10 reach them. The code generator
+//! lets a frame's address out only to reach particular slots (a local
+//! array's, the words of a call's arguments past the fifth, a sysvar or
+//! hash read into the frame), and says which (`Output::exposed`): pointers
+//! reach those bytes and no others. Every other slot is private, and so is
+//! every slot of a function that lets no address out. The exposed bytes
+//! are memory to every pass here: never kept in a register, never
+//! remembered, never a dead store. A function that uses r10 in any way
+//! but these keeps no slot private.
 //!
 //! Steps 2 to 6 repeat until nothing changes. Nothing here reorders memory
 //! accesses, or removes a call, a store other than to a private stack slot,
@@ -361,7 +371,12 @@ pub fn optimize(out: &mut Output) {
     let mut starts: Vec<usize> = out.functions.iter().map(|(_, pc)| node_at[*pc]).collect();
     let mut entry = node_at[out.entry];
 
-    let mut opt = Optimizer { nodes, exit_uses: Default::default(), entry_uses: Default::default(), seeds: Default::default() };
+    let mut frames: std::collections::HashMap<usize, Vec<(i16, i16)>> = Default::default();
+    for (k, (_, pc)) in out.functions.iter().enumerate() {
+        let ranges = out.exposed.get(k).cloned().unwrap_or_default();
+        frames.entry(node_at[*pc]).or_default().extend(ranges);
+    }
+    let mut opt = Optimizer { nodes, exit_uses: Default::default(), entry_uses: Default::default(), seeds: Default::default(), frames };
     let ranges = opt.ranges(&starts);
     for &(s, e) in &ranges {
         opt.promote(s, e);
@@ -451,8 +466,10 @@ pub fn optimize(out: &mut Output) {
     for (f, s) in out.functions.iter_mut().zip(&starts) {
         f.1 = pos[*s];
     }
-    let mut keep = kept.into_iter();
-    out.functions.retain(|_| keep.next().unwrap_or(true));
+    let mut keep = kept.iter();
+    out.functions.retain(|_| *keep.next().unwrap_or(&true));
+    let mut keep = kept.iter();
+    out.exposed.retain(|_| *keep.next().unwrap_or(&true));
     out.entry = pos[entry];
 }
 
@@ -468,6 +485,9 @@ struct Optimizer {
     /// the same constant at every call (for the entry point, r1 holds the
     /// input region's address).
     seeds: std::collections::HashMap<usize, Vec<(Reg, u64)>>,
+    /// For each function, by its first node: the bytes of its frame that
+    /// pointers can reach (`Output::exposed`).
+    frames: std::collections::HashMap<usize, Vec<(i16, i16)>>,
 }
 
 /// What a register is known to hold.
@@ -664,22 +684,22 @@ impl Optimizer {
                 }
             }
         }
+        // Only private slots move: those of a frame no pointer reaches, or
+        // outside the bytes pointers can reach.
+        let Some(private) = self.private_slots(s, e) else { return };
         for k in s..e {
             let i = self.nodes[k].insn;
-            // The function must not use r6..r9 itself, nor let its frame's
-            // address out: r10 appears only as the base of a doubleword
-            // load or store.
-            let slot_access = (i.opc == sbpf::LDXDW && i.src == R10 && i.dst != R10)
-                || (i.opc == sbpf::STXDW && i.dst == R10 && i.src != R10);
+            // The function must not use r6..r9 itself.
             let mentions = |r: Reg| i.src == r || i.dst == r;
-            if (!slot_access && mentions(R10)) || (!is_call(&i) && SAVED.iter().any(|&r| mentions(r))) {
+            if !is_call(&i) && SAVED.iter().any(|&r| mentions(r)) {
                 return;
             }
             let slot = match i.opc {
                 sbpf::LDXDW if i.src == R10 => Some(i.off),
                 sbpf::STXDW if i.dst == R10 => Some(i.off),
                 _ => None,
-            };
+            }
+            .filter(|o| private.contains(o));
             if let Some(off) = slot {
                 let w = 10u64.saturating_pow(depth[k - s].min(6));
                 match weight.iter_mut().find(|(o, _)| *o == off) {
@@ -756,7 +776,7 @@ impl Optimizer {
         entry_args[1] = Some(sbpf::MM_INPUT_START);
         found.insert(entry, entry_args);
         for &(s, e) in &ranges {
-            let private = self.private_slots(s, e).is_some();
+            let private = self.private_slots(s, e);
             let (blocks, ins) = self.block_states(s, e);
             for (bi, &b) in blocks.iter().enumerate() {
                 let end = blocks.get(bi + 1).copied().unwrap_or(e);
@@ -781,7 +801,7 @@ impl Optimizer {
                         }
                     }
                     let mut copy = n;
-                    Self::step(&mut copy, &mut st, private);
+                    Self::step(&mut copy, &mut st, private.as_deref());
                 }
             }
         }
@@ -810,7 +830,7 @@ impl Optimizer {
     /// on entry to it, for blocks some path reaches.
     fn block_states(&self, s: usize, e: usize) -> (Vec<usize>, std::collections::HashMap<usize, State>) {
         let leaders = self.leaders(s, e);
-        let private = self.private_slots(s, e).is_some();
+        let private = self.private_slots(s, e);
         let mut blocks: Vec<usize> = leaders.iter().copied().filter(|&k| k >= s && k < e).collect();
         blocks.sort_unstable();
         let mut start = State::new();
@@ -849,7 +869,7 @@ impl Optimizer {
                         continue;
                     }
                     let mut copy = n;
-                    Self::step(&mut copy, &mut st, private);
+                    Self::step(&mut copy, &mut st, private.as_deref());
                     if let Some(t) = n.target {
                         if class(n.insn.opc) == JMP && !is_call(&n.insn) && t >= s && t < e {
                             changed |= merge(&mut ins, t, &st);
@@ -872,7 +892,7 @@ impl Optimizer {
     }
 
     fn propagate(&mut self, s: usize, e: usize) -> bool {
-        let private = self.private_slots(s, e).is_some();
+        let private = self.private_slots(s, e);
         let (blocks, ins) = self.block_states(s, e);
         let mut changed = false;
         for (bi, &b) in blocks.iter().enumerate() {
@@ -890,7 +910,7 @@ impl Optimizer {
                     changed = true;
                 }
                 let mut n = self.nodes[k];
-                Self::step(&mut n, &mut st, private);
+                Self::step(&mut n, &mut st, private.as_deref());
                 // Jump threading: a jump to a conditional jump whose outcome
                 // is already known here goes straight to where that one
                 // would go.
@@ -985,11 +1005,12 @@ impl Optimizer {
     }
 
     /// One instruction: rewrites it with what `st` knows, and updates `st`.
-    /// `private`: the function's frame address never leaves it, so only its
-    /// own stack loads and stores touch its slots. Programs can't reach the
-    /// stack by address (it is the compiler's own; see the language
-    /// reference's memory map), and nothing hands the frame to a callee.
-    fn step(n: &mut Node, st: &mut State, private: bool) {
+    /// `private`: the slots (`private_slots`) that only the function's own
+    /// doubleword loads and stores at r10 touch: no pointer reaches them,
+    /// neither its own nor a callee's. Programs can't reach the stack by
+    /// address (it is the compiler's own; see the language reference's
+    /// memory map). `None`: any store or call may write any slot.
+    fn step(n: &mut Node, st: &mut State, private: Option<&[i16]>) {
         let mut i = n.insn;
         match class(i.opc) {
             ALU64 => {
@@ -1049,7 +1070,7 @@ impl Optimizer {
             }
             LDX => {
                 // A load of a stack slot whose contents are known.
-                if i.opc == sbpf::LDXDW && i.src == R10 {
+                if i.opc == sbpf::LDXDW && i.src == R10 && private.is_none_or(|p| p.contains(&i.off)) {
                     match st.slot(i.off) {
                         Some(Val::Const(c)) => {
                             let (insn, hi) = load_const(i.dst, c);
@@ -1083,19 +1104,22 @@ impl Optimizer {
                 rebase(st, &mut i.dst, &mut i.off);
                 n.insn = i;
                 accessed(st, i.dst, i.off);
-                if i.opc == sbpf::STXDW && i.dst == R10 {
+                if i.opc == sbpf::STXDW && i.dst == R10 && private.is_none_or(|p| p.contains(&i.off)) {
                     st.store_slot(i.off, i.src);
-                } else if !private {
+                } else if private.is_none() {
                     // It may write anywhere, the stack included.
                     st.slots.clear();
                 }
+                // Else it writes memory no private slot is in: a pointer's
+                // bytes (exposed, which are never tracked) or elsewhere.
             }
             JMP if is_call(&i) => {
                 for r in 0..=5 {
                     st.write(r, Val::Unknown);
                 }
-                // A call may write the stack through a pointer it was given.
-                if !private {
+                // A call may write the stack through a pointer it was given,
+                // but only the exposed bytes, which aren't tracked.
+                if private.is_none() {
                     st.slots.clear();
                 }
             }
@@ -1258,17 +1282,49 @@ impl Optimizer {
 
     // ------------------------------------------------------- dead code
 
-    /// The stack slots of a function whose frame's address never leaves
-    /// it: r10 appears only as the base of doubleword loads and stores, so
-    /// nothing else, not even a function it calls, can reach its slots.
-    /// `None` if it does leave, or there are too many slots to track.
+    /// The private stack slots of a function: those that nothing but its
+    /// own doubleword loads and stores at r10 reaches, not a pointer, not a
+    /// function it calls. r10 may appear only
+    ///
+    /// * as the base of a doubleword load or store outside the bytes the
+    ///   code generator says pointers can reach (`Output::exposed`): a
+    ///   private slot;
+    /// * as the base of a load or store of any width inside those bytes;
+    /// * copied, `mov rX, r10`, which the code generator does only to make
+    ///   a pointer into those bytes (`frame_addr`), and so only in a
+    ///   function that has some.
+    ///
+    /// `None` if it appears otherwise, or a private slot overlaps another,
+    /// or there are too many to track: then any store or call may write
+    /// any slot.
     fn private_slots(&self, s: usize, e: usize) -> Option<Vec<i16>> {
+        let exposed = self.frames.get(&s).map(|v| v.as_slice()).unwrap_or(&[]);
+        let within = |off: i16, len: i32| exposed.iter().any(|&(lo, hi)| off as i32 >= lo as i32 && off as i32 + len <= hi as i32);
+        let touches = |off: i16, len: i32| exposed.iter().any(|&(lo, hi)| (off as i32) < hi as i32 && (lo as i32) < off as i32 + len);
         let mut slots = Vec::new();
         for n in &self.nodes[s..e] {
             let i = n.insn;
-            let off = match i.opc {
-                sbpf::LDXDW if i.src == R10 && i.dst != R10 => Some(i.off),
-                sbpf::STXDW if i.dst == R10 && i.src != R10 => Some(i.off),
+            let width = [4, 2, 1, 8][((i.opc & 0x18) >> 3) as usize];
+            let off = match class(i.opc) {
+                LDX if i.src == R10 && i.dst != R10 => {
+                    if i.opc == sbpf::LDXDW && !touches(i.off, 8) {
+                        Some(i.off)
+                    } else if within(i.off, width) {
+                        None
+                    } else {
+                        return None;
+                    }
+                }
+                STX if i.dst == R10 && i.src != R10 => {
+                    if i.opc == sbpf::STXDW && !touches(i.off, 8) {
+                        Some(i.off)
+                    } else if within(i.off, width) {
+                        None
+                    } else {
+                        return None;
+                    }
+                }
+                _ if i.opc == sbpf::MOV64_X && i.src == R10 && i.dst != R10 && !exposed.is_empty() => None,
                 _ if i.src == R10 || i.dst == R10 => return None,
                 _ => None,
             };
@@ -1584,6 +1640,13 @@ impl Optimizer {
         self.seeds = std::mem::take(&mut self.seeds).into_iter().map(|(k, v)| (map[k], v)).collect();
         self.exit_uses = std::mem::take(&mut self.exit_uses).into_iter().map(|(k, v)| (map[k], v)).collect();
         self.entry_uses = std::mem::take(&mut self.entry_uses).into_iter().map(|(k, v)| (map[k], v)).collect();
+        // Two functions whose first nodes meet (one had none left) share
+        // what either exposes.
+        let mut frames: std::collections::HashMap<usize, Vec<(i16, i16)>> = Default::default();
+        for (k, v) in std::mem::take(&mut self.frames) {
+            frames.entry(map[k]).or_default().extend(v);
+        }
+        self.frames = frames;
         *entry = map[*entry];
         true
     }

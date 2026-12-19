@@ -667,3 +667,65 @@ fn entrypoint(input: u64) -> u64 {
     // cells[1]; bump (call 2) then the field read, so 3 + 5.
     assert_eq!(logs, ["Program log: 0x1, 0x0, 0x0, 0x0, 0x0", "Program log: 0x2, 0x0, 0x0, 0x0, 0x0", "Program log: 0x1, 0x1, 0x0, 0x0, 0x0", "Program log: 0x1, 0x2, 0x0, 0x0, 0x0", "Program log: 0xa, 0x0, 0xa, 0x0, 0x8"]);
 }
+
+/// 0.5.0's address-taken rule: a frame whose address goes out (a local
+/// array indexed and filled by a loop, a call's arguments past the fifth
+/// word, the rent and clock sysvars and `sha256` read into the frame) keeps
+/// its other locals in registers and its known slots across calls. The
+/// same results with the optimizer on and off.
+#[test]
+fn a_frame_with_pointers_into_it() {
+    let src = r#"use sol::*;
+
+fn mix(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+    a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g
+}
+
+fn entrypoint() -> u64 {
+    let mut big = [7u64; 12];
+    let mut wide = [1u128; 3];
+    let mut n: u64 = 0;
+    let mut k: u64 = 0;
+    let fixed: u64 = 99;
+    while k < 12 {
+        big[k] = big[k] + k * k;
+        n += big[(k * 5) % 12];
+        k += 1;
+    }
+    wide[2] = wide[1] + (n as u128) * 1_000_000_000_000;
+    let m = mix(n, k, big[3], big[11], fixed, n + 1, k + 1);
+    let year = rent_lamports_per_byte_year();
+    let s = slot();
+    store_u64(0x3_0000_0000, 0);
+    sha256(b"rattle", 0x3_0000_0100);
+    let h = load_u64(0x3_0000_0100);
+    let mut t: u64 = 0;
+    for x in big { t += x; }
+    log_u64(n, k, m, t, fixed);
+    log_u64(big[0], big[11], (wide[2] >> 40) as u64, wide[0] as u64, year);
+    log_u64(s, h, n + k + fixed, 0, 0);
+    0
+}
+"#;
+    let mut seen = Vec::new();
+    for optimize in [true, false] {
+        let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattlec::elf::write(&out), &[]);
+        assert!(r.ok, "{}", r.err);
+        let logs: Vec<String> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).map(str::to_string).collect();
+        seen.push(logs);
+    }
+    assert_eq!(seen[0], seen[1]);
+    // n: the sum over k of big[5k mod 12] as it stands then.
+    let mut big = [7u64; 12];
+    let mut n = 0u64;
+    for k in 0..12u64 {
+        big[k as usize] += k * k;
+        n += big[((k * 5) % 12) as usize];
+    }
+    let m = n + 2 * 12 + 3 * big[3] + 4 * big[11] + 5 * 99 + 6 * (n + 1) + 7 * 13;
+    let t: u64 = big.iter().sum();
+    assert_eq!(seen[0][0], format!("{:#x}, 0xc, {:#x}, {:#x}, 0x63", n, m, t));
+    let w = (1u128 + n as u128 * 1_000_000_000_000) >> 40;
+    assert!(seen[0][1].starts_with(&format!("0x7, {:#x}, {:#x}, 0x1, ", big[11], w as u64)), "{}", seen[0][1]);
+}

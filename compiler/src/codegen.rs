@@ -30,6 +30,13 @@ pub struct Output {
     pub rodata: Vec<u8>,
     /// Each function's name and the index of its first instruction.
     pub functions: Vec<(String, usize)>,
+    /// For each function (as `functions`), the parts of its stack frame
+    /// that code can reach by address, as byte ranges `lo..hi` from r10:
+    /// every `mov rX, r10` in it makes a pointer that, with the checks the
+    /// code generator puts around its use, stays inside one of them. The
+    /// optimizer keeps its other slots as private as a frame whose address
+    /// never leaves it.
+    pub exposed: Vec<Vec<(i16, i16)>>,
     /// Index of the entry point's first instruction.
     pub entry: usize,
 }
@@ -183,6 +190,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         typing: Default::default(),
         next_slot: 0,
         max_slot: 0,
+        exposed: Vec::new(),
         loops: Vec::new(),
         want_option: None,
         ret: Type::Unit,
@@ -276,6 +284,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
     // Each function on its own: an error in one doesn't stop the others
     // being checked, so a run reports up to `MAX_ERRORS`.
     let mut functions = Vec::new();
+    let mut exposed = Vec::new();
     let mut errors = Vec::new();
     for item in &program.items {
         if let Item::Fn(f) = item {
@@ -294,6 +303,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
                 }
             }
             functions.push((f.name.clone(), start));
+            exposed.push(std::mem::take(&mut g.exposed));
         }
     }
     if let Some(e) = Error::several(errors) {
@@ -304,6 +314,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
     while done < g.helpers.len() {
         let (helper, label) = g.helpers[done];
         functions.push((helper.symbol().to_string(), g.text.len()));
+        exposed.push(Vec::new());
         g.place(label);
         // Runtime helpers belong to no source line.
         g.here = Pos::default();
@@ -312,7 +323,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
     }
     let entry = functions.iter().find(|(n, _)| *n == entry_name).map(|(_, i)| *i).unwrap_or(0);
     g.resolve()?;
-    Ok(Output { text: g.text, lines: g.lines, rodata: g.rodata, functions, entry })
+    Ok(Output { text: g.text, lines: g.lines, rodata: g.rodata, functions, exposed, entry })
 }
 
 /// The functions worth compiling into their callers: tiny (12 expressions
@@ -464,6 +475,9 @@ struct Gen {
     typing: std::cell::RefCell<Vec<(String, Type)>>,
     next_slot: usize,
     max_slot: usize,
+    /// The current function's frame bytes that a pointer can reach
+    /// (`frame_addr`), for the optimizer.
+    exposed: Vec<(i16, i16)>,
     /// For each enclosing loop: the labels of its end and of its next iteration.
     loops: Vec<(usize, usize)>,
     ret: Type,
@@ -605,6 +619,20 @@ impl Gen {
             return Err(Error::at(pos, "this function needs more than its 4 KiB stack frame"));
         }
         Ok(slot)
+    }
+
+    /// Leaves in `reg` the address of slot `at`, in a function whose code
+    /// reaches, through that address, only slots `from .. from + words`
+    /// (the checks around its use keep it there). The only way the code
+    /// generator lets a frame's address out: it records those slots for
+    /// the optimizer (`Output::exposed`).
+    fn frame_addr(&mut self, reg: Reg, at: usize, from: usize, words: usize) {
+        debug_assert!(at >= from && at < from + words);
+        let lo = Self::slot_off(from + words - 1);
+        let hi = Self::slot_off(from) + 8;
+        self.exposed.push((lo, hi));
+        self.emit(sbpf::MOV64_X, reg, R10, 0, 0);
+        self.emit(sbpf::ADD64_K, reg, 0, 0, Self::slot_off(at) as i32);
     }
 
     fn store(&mut self, slot: usize, reg: Reg) {
@@ -1636,8 +1664,7 @@ impl Gen {
             }
         }
         if let Some(block) = extra {
-            self.emit(sbpf::MOV64_X, R5, R10, 0, 0);
-            self.emit(sbpf::ADD64_K, R5, 0, 0, Self::slot_off(block) as i32);
+            self.frame_addr(R5, block, block, words - 4);
         }
         if let Some(first) = slots.first() {
             self.next_slot = *first;
@@ -1844,8 +1871,7 @@ impl Gen {
                     return Err(Error::at(pos, "the rent sysvar's words take no arguments"));
                 }
                 let base = self.alloc(3, pos)?;
-                self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
-                self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(base + 2) as i32);
+                self.frame_addr(R1, base + 2, base, 3);
                 self.syscall("sol_get_rent_sysvar");
                 self.load(R0, base + 2 - (off as usize / 8));
                 self.next_slot = base;
@@ -1868,8 +1894,7 @@ impl Gen {
                     return Err(Error::at(args[1].pos, "the digest's address must be a `u64`"));
                 }
                 self.emit(sbpf::MOV64_X, R3, R0, 0, 0);
-                self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
-                self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(base + 1) as i32);
+                self.frame_addr(R1, base + 1, base, 2);
                 self.emit(sbpf::MOV64_K, R2, 0, 0, 1);
                 self.syscall("sol_sha256");
                 self.next_slot = base;
@@ -1898,8 +1923,7 @@ impl Gen {
                     return Err(Error::at(pos, "`slot` takes no arguments"));
                 }
                 let base = self.alloc(5, pos)?;
-                self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
-                self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(base + 4) as i32);
+                self.frame_addr(R1, base + 4, base, 5);
                 self.syscall("sol_get_clock_sysvar");
                 self.load(R0, base + 4);
                 self.next_slot = base;
@@ -2292,8 +2316,9 @@ impl Gen {
         self.load_imm(R2, n);
         self.check(sbpf::JGT_X, R2, R0, 0, pos, "index out of bounds");
         self.emit(sbpf::LSH64_K, R0, 0, 0, if t.is_wide() { 4 } else { 3 });
-        self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
-        self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(slot) as i32);
+        // The check above keeps the element inside the array.
+        let words = n as usize * t.words();
+        self.frame_addr(R1, slot, slot, words);
         self.emit(sbpf::SUB64_X, R1, R0, 0, 0);
         self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
         Ok(())
@@ -2345,8 +2370,7 @@ impl Gen {
                     }
                 } else {
                     // A loop down the slots, `r2` the element, `r3` the count.
-                    self.emit(sbpf::MOV64_X, R2, R10, 0, 0);
-                    self.emit(sbpf::ADD64_K, R2, 0, 0, Self::slot_off(slot) as i32);
+                    self.frame_addr(R2, slot, slot, (n * w) as usize);
                     self.load_imm(R3, n);
                     let top = self.new_label();
                     self.place(top);

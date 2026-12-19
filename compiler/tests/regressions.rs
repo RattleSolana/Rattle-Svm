@@ -907,3 +907,26 @@ fn names_starting_with_two_underscores_are_reserved() {
         assert!(e.contains("names starting with `__` are the compiler's own"), "{src}\n---\n{e}");
     }
 }
+
+/// 0.5.0, the optimizer's address-taken rule: a function that takes the
+/// address of a local array (to index it) used to
+/// keep every slot in memory. Now only the array's own slots are left
+/// alone, and its other locals can still live in r6..r9.
+#[test]
+fn a_local_array_leaves_the_other_slots_to_the_optimizer() {
+    let src = "
+fn entrypoint() -> u64 {
+    let mut a = [0u64; 4];
+    let mut n: u64 = 0;
+    let mut k: u64 = 0;
+    while k < 4 { a[k] = k * 3; n += k; k += 1; }
+    let mut s: u64 = 0;
+    for x in a { s += x; }
+    if s + n == 24 { 0 } else { 1 }
+}";
+    let out = rattlec::compile_to_output(src).unwrap();
+    let start = out.functions.iter().find(|(n, _)| n == "entrypoint").unwrap().1;
+    let end = out.functions.iter().map(|f| f.1).filter(|&p| p > start).min().unwrap_or(out.text.len());
+    let saved = out.text[start..end].iter().filter(|i| (6..=9).contains(&i.dst) || (6..=9).contains(&i.src)).count();
+    assert!(saved > 0, "no local of `entrypoint` was kept in r6..r9");
+}
