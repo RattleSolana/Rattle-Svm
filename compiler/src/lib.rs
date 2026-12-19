@@ -18,6 +18,7 @@ pub mod lexer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lsp;
 pub mod modules;
+pub mod mono;
 pub mod optimize;
 pub mod parser;
 pub mod profile;

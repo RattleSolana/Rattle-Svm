@@ -169,6 +169,8 @@ pub fn format(src: &str) -> Option<String> {
     let mut braces: Vec<bool> = Vec::new();
     // Inside `Name<..>`: how many.
     let mut generic = 0usize;
+    // Whether the token before closed generics: `f::<u64>(`, no gap.
+    let mut closed_generic = false;
     let mut prev: Option<Tok> = None;
     let mut prev_prefix = false;
     for (k, t) in toks.iter().enumerate() {
@@ -218,7 +220,8 @@ pub fn format(src: &str) -> Option<String> {
             let tight = (t.text == "{" && p.text == "::")
                 || (p.text == "{" && braces.last() == Some(&true) && p.kind == Kind::Punct)
                 || (t.text == "}" && t.kind == Kind::Punct && braces.last() == Some(&true));
-            let gap = !tight && gap(p, t, prev_prefix, generic > 0, toks.get(k + 1));
+            let call = closed_generic && t.kind == Kind::Punct && t.text == "(";
+            let gap = !tight && !call && gap(p, t, prev_prefix, generic > 0, is_generic_open(&toks, k), toks.get(k + 1));
             if gap {
                 out.push(' ');
             }
@@ -227,10 +230,12 @@ pub fn format(src: &str) -> Option<String> {
         // Bookkeeping for the next token.
         let p = prev.as_ref();
         let this_prefix = t.kind == Kind::Punct && matches!(t.text.as_str(), "-" | "!" | "&" | "*") && prefix_after(p);
-        if t.kind == Kind::Punct && t.text == "<" && is_generic_open(p, t) {
+        closed_generic = false;
+        if t.kind == Kind::Punct && t.text == "<" && is_generic_open(&toks, k) {
             generic += 1;
         } else if t.kind == Kind::Punct && t.text == ">" && generic > 0 {
             generic -= 1;
+            closed_generic = true;
         }
         if t.kind == Kind::Punct && t.text == "{" {
             braces.push(p.is_some_and(|p| p.text == "::"));
@@ -268,14 +273,23 @@ pub fn format(src: &str) -> Option<String> {
     Some(result)
 }
 
-/// `Name<` of a type, as in `Account<Vault>`: a capitalized name right
-/// before it, with nothing between.
-fn is_generic_open(p: Option<&Tok>, t: &Tok) -> bool {
-    matches!(p, Some(p) if p.kind == Kind::Word && p.text.starts_with(|c: char| c.is_ascii_uppercase())) && !t.spaced
+/// Whether token `k`, a `<`, opens generics: `Name<` of a type, as in
+/// `Account<Vault>` (a capitalized name right before it, with nothing
+/// between), a generic function's `fn name<`, or a call's `f::<`.
+fn is_generic_open(toks: &[Tok], k: usize) -> bool {
+    let t = &toks[k];
+    if !(t.kind == Kind::Punct && t.text == "<") || k == 0 {
+        return false;
+    }
+    let p = &toks[k - 1];
+    let type_name = p.kind == Kind::Word && p.text.starts_with(|c: char| c.is_ascii_uppercase()) && !t.spaced;
+    let turbofish = p.kind == Kind::Punct && p.text == "::";
+    let fn_name = k >= 2 && p.kind == Kind::Word && toks[k - 2].kind == Kind::Word && toks[k - 2].text == "fn";
+    type_name || turbofish || fn_name
 }
 
 /// Whether a space goes between `p` and `t` on one line.
-fn gap(p: &Tok, t: &Tok, p_prefix: bool, in_generic: bool, next: Option<&Tok>) -> bool {
+fn gap(p: &Tok, t: &Tok, p_prefix: bool, in_generic: bool, t_opens: bool, next: Option<&Tok>) -> bool {
     let punct = |x: &Tok, s: &[&str]| x.kind == Kind::Punct && s.contains(&x.text.as_str());
     if t.kind == Kind::Comment || p.kind == Kind::Comment {
         return true;
@@ -313,7 +327,7 @@ fn gap(p: &Tok, t: &Tok, p_prefix: bool, in_generic: bool, next: Option<&Tok>) -
         return false;
     }
     // Generics: `Account<Vault>`.
-    if punct(t, &["<"]) && is_generic_open(Some(p), t) {
+    if punct(t, &["<"]) && t_opens {
         return false;
     }
     if in_generic && (punct(t, &[">"]) || punct(p, &["<"])) {
@@ -354,6 +368,10 @@ mod tests {
 
     #[test]
     fn attributes_generics_ranges_comments() {
+        let generic = "fn  id < T ,const N:usize > (a:T)->T{a}\nfn g()->u64{ id::< u64 ,4 > (1) }\n";
+        let want = "fn id<T, const N: usize>(a: T) -> T { a }\nfn g() -> u64 { id::<u64, 4>(1) }\n";
+        assert_eq!(format(generic).unwrap(), want);
+        assert_eq!(format(want).unwrap(), want);
         let src = "# [accounts]\nstruct S {\n  #[signer] user : Account , // who\n  v: Account<V >,\n}\nfn g() {\n  for i in 0 .. 3 { emit ! (E { n: i }); }\n  let s = b\"a  b\";\n  /* a\n     block */\n}\nuse sol::{ log, f };\n";
         let want = "#[accounts]\nstruct S {\n    #[signer] user: Account, // who\n    v: Account<V>,\n}\nfn g() {\n    for i in 0..3 { emit!(E { n: i }); }\n    let s = b\"a  b\";\n    /* a\n     block */\n}\nuse sol::{log, f};\n";
         let got = format(src).unwrap();

@@ -477,6 +477,7 @@ impl<'a> Machine<'a> {
         self.step()?;
         let pos = e.pos;
         match &e.kind {
+            ExprKind::Generic(p, ..) => unsupported(format!("`{}::<..>` wasn't made concrete", p.join("::"))),
             ExprKind::Int(v, suffix) => {
                 let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(Type::U64);
                 if *v > ty.max() {

@@ -98,6 +98,12 @@ impl Type {
     }
 
     /// A tuple of these types.
+    /// Whether a tuple of these types can be: integers, `bool`s and
+    /// struct references, at most 4 words.
+    pub fn tuple_ok(t: Type) -> bool {
+        !(t.words() > 4 || matches!(t, Type::Tuple(ts) if ts.iter().any(|e| !(e.is_int() || matches!(e, Type::Bool | Type::Struct(..))))))
+    }
+
     pub fn tuple(types: Vec<Type>) -> Type {
         Type::Tuple(Box::leak(types.into_boxed_slice()))
     }
@@ -590,6 +596,23 @@ pub struct FnDef {
     /// Marked `pub`: usable from outside its module.
     pub public: bool,
     pub pos: Pos,
+    /// Its generic parameters, in order: a name, and whether it is a
+    /// `const N: usize`. A generic function is a template: `mono` makes
+    /// the functions the code generator sees, one for each set of
+    /// arguments it is used with.
+    pub generics: Vec<String>,
+    pub consts: Vec<bool>,
+    /// For an instance of a generic function: its template's name and the
+    /// call that first used it.
+    pub origin: Option<(String, Pos)>,
+}
+
+/// An explicit generic argument, `f::<u64, 4>`: a type, or a constant (a
+/// number, `{ expression }`, or the name of a `const`).
+#[derive(Clone, Debug)]
+pub enum GenericArg {
+    Type(Type),
+    Const(Expr),
 }
 
 #[derive(Clone, Debug)]
@@ -682,6 +705,9 @@ pub enum ExprKind {
     /// `place = value`, or `place op= value` with the operator.
     Assign(Box<Expr>, Option<BinOp>, Box<Expr>),
     Call(Vec<String>, Vec<Expr>),
+    /// `f::<A, 4>(args)`: a generic function's call with its generic
+    /// arguments written; `mono` turns it into a `Call` of the instance.
+    Generic(Vec<String>, Vec<GenericArg>, Vec<Expr>),
     MethodCall(Box<Expr>, String, Vec<Expr>),
     /// `base.field`, for a reference to a struct.
     Field(Box<Expr>, String),

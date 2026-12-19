@@ -139,6 +139,24 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   element and whole (100k cases agree). The generator's coverage test
   now looks at 3000 programs.
 
+### Generic functions
+
+- `fn f<T, U, const N: usize>(..)`: type and const parameters, without
+  traits or bounds. Each set of generic arguments a program uses makes an
+  instance (`largest<u64>`), compiled like any function, so what a body
+  does with `T` is checked for each type (an error names the instance and
+  the call). Arguments are told from the call's (`T`, `&T`, `&[T]`, in an
+  `Option` or tuple) or written, `f::<u8>(..)`, `n::<{ K + 1 }>()`. `T::SIZE`,
+  `T::MAX`, `T::MIN`, `T::at`, `T::zeroed`; `&[T; N]` checks its length.
+  At most 64 instances of a function, made at most 8 deep. A
+  `#[instruction]` function or the entry point can't be generic.
+- `&[u64; N]` and other integer arrays are now parameters (a slice whose
+  length is checked when the function starts), as struct arrays were.
+- `rattlec fmt` lays out `fn f<T>(..)` and `f::<u64>(..)` without spaces.
+- The differential generator writes generic functions (`gsel`, `gmax`,
+  `gpick`, `gswap`, `gsize`, `gcount`) and calls them with types, structs
+  and constants, the arguments written or told.
+
 ### Account discriminators
 
 - `S::DISCRIMINATOR`: the 8-byte discriminator an `Account<S>`'s data is

@@ -93,6 +93,7 @@ fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> R
     let root_dir = dir_of(&files.names[0]);
     collect(&mut modules, files, read, root.items, Vec::new(), None, &root_dir)?;
     let mut program = resolve(modules)?;
+    crate::mono::expand(&mut program)?;
     program.interface = files.interface.clone();
     crate::accounts::check(&program)?;
     crate::accounts::fill_discriminators(&mut program)?;
@@ -392,7 +393,7 @@ fn resolve(modules: Vec<Module>) -> Result<Program, Error> {
         items.push(Item::Use(vec![path], pos));
     }
     for (i, m) in modules.iter().enumerate() {
-        let r = Resolver { modules: &modules, scopes: &scopes, module: i, locals: Vec::new() };
+        let r = Resolver { modules: &modules, scopes: &scopes, module: i, locals: Vec::new(), generics: Vec::new() };
         for item in &m.items {
             items.push(r.item(item)?);
         }
@@ -407,6 +408,8 @@ struct Resolver<'a> {
     module: usize,
     /// Local variables in scope, innermost last.
     locals: Vec<HashSet<String>>,
+    /// In a generic function: its type parameters, which `mono` replaces.
+    generics: Vec<String>,
 }
 
 impl Resolver<'_> {
@@ -416,11 +419,19 @@ impl Resolver<'_> {
     }
 
     fn item(&self, item: &Item) -> Result<Item, Error> {
-        let mut r = Resolver { modules: self.modules, scopes: self.scopes, module: self.module, locals: vec![HashSet::new()] };
+        let mut r = Resolver { modules: self.modules, scopes: self.scopes, module: self.module, locals: vec![HashSet::new()], generics: Vec::new() };
         Ok(match item {
             Item::Fn(f) => {
                 let mut f = f.clone();
                 f.name = self.qualified(&f.name);
+                // Type parameters stay as they are; const ones are values.
+                for (g, c) in f.generics.iter().zip(&f.consts) {
+                    if *c {
+                        r.locals[0].insert(g.clone());
+                    } else {
+                        r.generics.push(g.clone());
+                    }
+                }
                 for p in &mut f.params {
                     p.ty = r.ty(p.ty, p.pos)?;
                     r.locals[0].insert(p.name.clone());
@@ -477,6 +488,10 @@ impl Resolver<'_> {
         if path.len() == 1 && (self.is_local(&path[0]) || path[0] == "Some" || path[0] == "None") {
             return Ok(());
         }
+        // `T::SIZE`, `T::at(..)`: `mono` gives `T`.
+        if self.generics.contains(&path[0]) {
+            return Ok(());
+        }
         // `S::at` and `S::SIZE` for a struct `S`, wherever it is.
         if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "DISCRIMINATOR" | "load" | "slice_at" | "zeroed")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
             if let Ok(Some(Target::Item { full, kind: Kind::Struct, .. })) = self.lookup(&path[..path.len() - 1], pos) {
@@ -519,8 +534,12 @@ impl Resolver<'_> {
         let (name, mutable, value) = match t {
             Type::Struct(name, mutable) => (name, mutable, false),
             Type::Val(name, mutable) => (name, mutable, true),
+            Type::Tuple(ts) => return Ok(Type::tuple(ts.iter().map(|t| self.ty(*t, pos)).collect::<Result<_, _>>()?)),
             _ => return Ok(t),
         };
+        if self.generics.iter().any(|g| g == name) {
+            return Ok(t);
+        }
         let path: Vec<String> = name.split("::").map(str::to_string).collect();
         match self.lookup(&path, pos)? {
             Some(Target::Item { full, kind: Kind::Struct, .. }) if value => Ok(Type::Val(Box::leak(full.into_boxed_str()), mutable)),
@@ -558,6 +577,32 @@ impl Resolver<'_> {
             ExprKind::Path(p) => self.path(p, pos)?,
             ExprKind::Call(p, args) => {
                 self.path(p, pos)?;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            ExprKind::Generic(p, gargs, args) => {
+                self.path(p, pos)?;
+                for g in gargs.iter_mut() {
+                    match g {
+                        // A name that is a `const` (or a const parameter):
+                        // a value, not a type.
+                        GenericArg::Type(Type::Val(name, _)) if !self.generics.iter().any(|x| x == name) => {
+                            let path: Vec<String> = name.split("::").map(str::to_string).collect();
+                            let is_value = (path.len() == 1 && self.is_local(&path[0]))
+                                || matches!(self.lookup(&path, pos), Ok(Some(Target::Item { kind: Kind::Const, .. })));
+                            if is_value {
+                                let mut e = Expr { kind: ExprKind::Path(path), pos };
+                                self.expr(&mut e)?;
+                                *g = GenericArg::Const(e);
+                            } else {
+                                *g = GenericArg::Type(self.ty(Type::Val(name, false), pos)?);
+                            }
+                        }
+                        GenericArg::Type(t) => *t = self.ty(*t, pos)?,
+                        GenericArg::Const(e) => self.expr(e)?,
+                    }
+                }
                 for a in args {
                     self.expr(a)?;
                 }

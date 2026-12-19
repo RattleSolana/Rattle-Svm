@@ -162,6 +162,103 @@ group, or all of them: `use sol::log;`, `use sol::{log, log_u64};`,
 of the program with the same name as a builtin takes precedence. `use` also
 imports from the program's own modules.
 
+## Generic functions
+
+A function can take type parameters and `const` parameters:
+`fn f<T, const N: usize>(..)`. There are no traits, so a parameter has no
+bounds (`T: Ord` is refused): what the body does with `T` is checked for
+each type it is used with. Each set of generic arguments the program uses
+makes an instance, a function of its own named for them (`largest<u64>`),
+compiled like any other; an operation `T` lacks is an error in that
+instance, which the error names with the call that made it.
+
+The arguments are told from the call's, where a parameter's type is `T`,
+`&T`, `&mut T`, `&[T]`, or an `Option` or tuple of them; a block counts
+by its tail (`{ let g: i32 = -1; g }` is an `i32`), and a number with no
+suffix counts as a `u64`. Otherwise write them, `f::<u8>(..)`; a const
+argument is a number, a `const`, or arithmetic on them in braces,
+`n::<{ K + 1 }>()`.
+
+In the body, `T` is a type (`let x: T`, `x as T`, `(T, u64)`), and
+`T::SIZE` its size in bytes (1 for a `bool`), `T::MAX` and `T::MIN` an
+integer's limits, `T::at(address)` and `T::zeroed()` a struct's. A const
+parameter `N` is a `u64`, and a parameter `&[T; N]` is a slice whose
+length is checked to be `N` when the function starts
+(`` `xs` is a `&[T; N]` but has another length ``). `T` can be an integer,
+a `bool`, a struct (a value as `T`, a reference as `&T`), a tuple or an
+`Option`. An `#[instruction]` function or the entry point can't be
+generic. One function has at most 64 instances, and instances that make
+instances go at most 8 deep.
+
+```rust
+use sol::*;
+
+#[repr(C)]
+struct Point { x: u64, y: u64 }
+
+fn largest<T>(xs: &[T]) -> T {
+    let mut best = xs[0];
+    let mut i = 1;
+    while i < xs.len() {
+        if xs[i] > best {
+            best = xs[i];
+        }
+        i += 1;
+    }
+    best
+}
+
+fn total<const N: usize>(xs: &[u64; N]) -> u64 {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < N {
+        sum += xs[i];
+        i += 1;
+    }
+    sum
+}
+
+fn pick<T>(first: bool, a: T, b: T) -> T {
+    if first { a } else { b }
+}
+
+fn entrypoint() -> u64 {
+    store_u64(0x3_0000_0000, 3);
+    store_u64(0x3_0000_0008, 9);
+    let xs = u64::slice_at(0x3_0000_0000, 2);
+    let p: Point = pick(false, Point { x: 1, y: 2 }, Point { x: 3, y: 4 });
+    let ok = largest(xs) == 9 && total::<2>(xs) == 12 && p.y == 4
+        && pick::<u8>(true, 7, 8) == 7 && Point::SIZE == 16;
+    if ok { 0 } else { 1 }
+}
+```
+
+```rust,compile_fail
+// error: can't compare `Point` with `Point`
+#[repr(C)]
+struct Point { x: u64, y: u64 }
+
+fn larger<T>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn entrypoint() -> u64 {
+    let p: Point = larger(Point { x: 1, y: 2 }, Point { x: 3, y: 4 });
+    p.x
+}
+```
+
+```rust,compile_fail
+// error: can't tell what `T` is in this call of `size`
+fn size<T>() -> u64 {
+    T::SIZE
+}
+
+fn entrypoint() -> u64 {
+    size()
+}
+```
+
 ## Modules
 
 A program can span files. `mod name;` loads `name.rt` (or `name/mod.rt`)
@@ -2064,8 +2161,8 @@ Each of these is refused with an error that says so:
 | Feature | Error |
 |---|---|
 | enum variants with data | `` enum variants with data aren't supported yet `` |
-| `impl`, traits, generics, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
-| tuple parameters, struct values, arrays as values | `` a tuple can't be a parameter ``, `` struct values .. ``, `` `a` is an array .. `` |
+| `impl`, traits, generic structs, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
+| arrays as values | `` `a` is an array .. `` |
 | `?`, loop labels, `if let` on anything but an `Option` | `` `if let` matches an `Option` `` and the like |
 | `type`, `static`, `unsafe` | `` type aliases aren't supported yet `` and the like |
 | macros such as `println!` | ``macro `println!` is not supported`` |
@@ -2092,8 +2189,8 @@ fn entrypoint() -> u64 {
 }
 ```
 
-Also not supported yet: structs by value (a field can hold one in place,
-or a reference to one), enum variants with data, local arrays of other
-than integers and `bool`s, arrays passed as values, tuples as parameters or fields, closures, traits, generics, `pub(crate)` and other restricted
+Also not supported yet: enum variants with data, local arrays of other
+than integers and `bool`s, arrays passed as values, tuples as fields,
+closures, traits, generic structs, `pub(crate)` and other restricted
 visibility, re-exports with `pub use`, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

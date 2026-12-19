@@ -364,7 +364,15 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
             let start = g.text.len();
             let label = g.fn_labels[g.fn_index[&f.name]];
             g.place(label);
-            if let Err(e) = g.function(f) {
+            if let Err(mut e) = g.function(f) {
+                // In an instance of a generic function: which, and why.
+                if let Some((t, at)) = &f.origin {
+                    let ctx = format!("in `{}`, the instance of `{t}` made for the call at line {}", f.name, at.line);
+                    e.help = Some(match e.help.take() {
+                        Some(h) => format!("{h}; {ctx}"),
+                        None => ctx,
+                    });
+                }
                 errors.push(e);
                 if errors.len() >= crate::error::MAX_ERRORS {
                     break;
@@ -498,7 +506,7 @@ fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit_expr(a, f);
             visit_expr(b, f);
         }
-        ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().for_each(|a| visit_expr(a, f)),
+        ExprKind::Call(_, args) | ExprKind::Generic(_, _, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().for_each(|a| visit_expr(a, f)),
         ExprKind::StructLit(_, fields) => fields.iter().for_each(|(_, a)| visit_expr(a, f)),
         ExprKind::Repeat(a, b) => {
             visit_expr(a, f);
@@ -1097,6 +1105,8 @@ impl Gen {
     fn expr_at(&mut self, e: &Expr, expected: Option<Type>) -> Result<Type, Error> {
         let pos = e.pos;
         match &e.kind {
+            // `mono` makes each a call of an instance.
+            ExprKind::Generic(p, ..) => Err(Error::at(pos, format!("internal: `{}::<..>` wasn't made concrete (rattlec::modules::load does)", p.join("::")))),
             ExprKind::Int(v, suffix) => {
                 let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(Type::U64);
                 if *v > ty.max() {
@@ -4260,6 +4270,11 @@ fn breaks(b: &Block) -> bool {
 }
 
 /// Every constant's value, each evaluated after the constants it names.
+/// Every constant's value and type, for `mono`.
+pub(crate) fn const_values(program: &Program) -> Result<HashMap<String, (u128, Type)>, Error> {
+    eval_consts(program)
+}
+
 fn eval_consts(program: &Program) -> Result<HashMap<String, (u128, Type)>, Error> {
     let mut defs: HashMap<&str, &ConstDef> = HashMap::new();
     for item in &program.items {

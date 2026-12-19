@@ -62,6 +62,29 @@ parameters, inference, explicit `::<..>`, and a generic struct held in
 place. Errors: an operation `T` doesn't have, too many instances, an
 uninferrable `T`.
 
+### As built (step 1: generic functions)
+
+Generic functions are in, as above: `compiler/src/mono.rs` runs in
+`modules::load` after `resolve`, so the code generator and the interpreter
+both see only instances. What differs from the plan:
+
+- Inference has its own small typer (locals, parameters, literals with a
+  suffix, casts, fields, calls, `slice_at`, method results), not
+  `type_of`, as it runs before code generation. A number with no suffix
+  counts as a `u64`: there is no expected type to go by, so the
+  differential generator casts its inferred arguments.
+- `T` can also be a tuple or an `Option`; `Pubkey` isn't separate (it is
+  `&[u8]`, which `&[T]` with `T` a `u8` gives).
+- `&[T; N]` for integers is now allowed everywhere (a slice with its
+  length checked on entry, as for structs). `N` isn't inferred: a local
+  array can't be passed as a slice, so it is always written.
+- A const argument can be arithmetic in braces (`{ N + 1 }`), which is
+  what lets instances make instances and the depth limit be reached.
+- Errors in an instance carry help naming it and the call that made it.
+
+Generic structs (and so the account-data and IDL rules above) are the next
+step; until then `struct W<T>` says `generic structs aren't supported yet`.
+
 ## Structs and tuples by value (gap 5)
 
 ### What

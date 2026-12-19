@@ -579,6 +579,9 @@ impl Gen {
     /// An expression of type `ty`. With `ctx`, the compiler is told the
     /// type it expects; without, the expression must carry its own.
     fn expr(&mut self, ty: Ty, depth: u32, ctx: bool) -> String {
+        if depth > 0 && !matches!(ty, Ty::Str | Ty::Bytes) && self.rng.chance(3) {
+            return self.generic_call(ty, depth - 1);
+        }
         match ty {
             Ty::Bool => self.bool_expr(depth),
             Ty::Str | Ty::Bytes => {
@@ -591,6 +594,62 @@ impl Gen {
             }
             Ty::Ref(i) => self.struct_ref(i),
             _ => self.int_expr(ty, depth, ctx),
+        }
+    }
+
+    /// A call of one of the generic functions (`GENERICS`) giving a `ty`:
+    /// its generic arguments written (`::<..>`), or told from its
+    /// arguments, each given its type by a `let` so that a number with no
+    /// suffix (which would be a `u64`) doesn't decide it. A cast wouldn't
+    /// do: a cast's operand gets no type from it, so `(-1) as i32` is a
+    /// negated `u64`.
+    fn generic_call(&mut self, ty: Ty, depth: u32) -> String {
+        let typed = |e: &str, t: &str| format!("{{ let g: {t} = {e}; g }}");
+        let written = self.rng.chance(50);
+        if let Ty::Ref(i) = ty {
+            let c = self.bool_expr(depth);
+            let (a, b) = (self.struct_ref(i), self.struct_ref(i));
+            return if written { format!("gpick::<S{i}>({c}, {a}, {b})") } else { format!("gpick({c}, {a}, {b})") };
+        }
+        let t = ty.name();
+        let mut kinds = vec![0];
+        if ty != Ty::Bool {
+            kinds.extend([1, 2]);
+        }
+        if ty == Ty::U64 {
+            kinds.extend([3, 4]);
+        }
+        match *self.rng.pick(&kinds) {
+            0 => {
+                let c = self.bool_expr(depth);
+                let (a, b) = (self.expr(ty, depth, true), self.expr(ty, depth, true));
+                if written || ty == Ty::Bool {
+                    format!("gsel::<{t}>({c}, {a}, {b})")
+                } else {
+                    format!("gsel({c}, {}, {})", typed(&a, t), typed(&b, t))
+                }
+            }
+            1 => {
+                let (a, b) = (self.expr(ty, depth, true), self.expr(ty, depth, true));
+                if written { format!("gmax::<{t}>({a}, {b})") } else { format!("gmax({}, {})", typed(&a, t), typed(&b, t)) }
+            }
+            2 => {
+                let other = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::I32, Ty::U128]);
+                let u = other.name();
+                let (a, b) = (self.expr(ty, depth, true), self.expr(other, depth, true));
+                if written { format!("gswap::<{t}, {u}>({a}, {b}).1") } else { format!("gswap({}, {}).1", typed(&a, t), typed(&b, u)) }
+            }
+            3 => {
+                let mut names: Vec<String> = ["u8", "u16", "u32", "u64", "u128", "i8", "i64", "bool"].iter().map(|s| s.to_string()).collect();
+                names.extend((0..self.structs.len()).map(|i| format!("S{i}")));
+                let x = self.rng.pick(&names).clone();
+                format!("gsize::<{x}>()")
+            }
+            _ => {
+                let n = self.rng.below(6);
+                let a = self.expr(Ty::U64, depth, true);
+                format!("gcount::<{n}>({a})")
+            }
         }
     }
 
@@ -1855,6 +1914,9 @@ fn generate(seed: u64) -> String {
         });
         g.literal.push(lit);
     }
+    // Generic functions, which expressions sometimes call: each type they
+    // are used with makes an instance (0.5.0).
+    g.out.push_str(GENERICS);
     let helpers = g.rng.below(4);
     // Sometimes the helpers live in a module, which sees the root's items
     // through `use super::*`.
@@ -1920,6 +1982,33 @@ fn generate(seed: u64) -> String {
     g.out
 }
 
+/// The generic functions every program has.
+const GENERICS: &str = "fn gsel<T>(c: bool, a: T, b: T) -> T {
+    if c { a } else { b }
+}
+
+fn gmax<T>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn gpick<T>(c: bool, a: &mut T, b: &mut T) -> &mut T {
+    if c { a } else { b }
+}
+
+fn gswap<T, U>(a: T, b: U) -> (U, T) {
+    (b, a)
+}
+
+fn gsize<T>() -> u64 {
+    T::SIZE
+}
+
+fn gcount<const N: usize>(x: u64) -> u64 {
+    x % (N as u64 + 1) + N
+}
+
+";
+
 /// `fn vI(mut a: SI, n: u64, b: &mut SI) -> SI`: changes its copy, and
 /// returns it, a copy of `*b`, or a value made in its own frame.
 fn value_fn(g: &mut Gen, i: usize) {
@@ -1979,7 +2068,7 @@ impl Gen {
             opts.push(4);
         }
         if depth < 2 {
-            opts.extend([5, 6]);
+            opts.extend([5, 6, 7]);
         }
         match *self.rng.pick(&opts) {
             0 => {
@@ -2022,11 +2111,24 @@ impl Gen {
                 let b = self.struct_ref(i);
                 format!("v{i}({a}, {n}, {b})")
             }
-            _ => {
+            6 => {
                 let c = self.bool_expr(1);
                 let a = self.value(i, depth + 1);
                 let b = self.value(i, depth + 1);
                 format!("if {c} {{ {a} }} else {{ {b} }}")
+            }
+            _ => {
+                // A generic function's instance for the struct: told from
+                // the arguments when both surely are values of it.
+                let c = self.bool_expr(1);
+                let a = self.value(i, depth + 1);
+                let b = self.value(i, depth + 1);
+                let sure = |v: &str| v.starts_with(&format!("S{i} {{")) || v.starts_with(&format!("S{i}::zeroed")) || v.starts_with('*') || v.starts_with('v');
+                if sure(&a) && sure(&b) && self.rng.chance(50) {
+                    format!("gsel({c}, {a}, {b})")
+                } else {
+                    format!("gsel::<S{i}>({c}, {a}, {b})")
+                }
             }
         }
     }
@@ -2357,6 +2459,18 @@ fn the_generator_covers_its_constructs() {
         ".capacity()",
         // A value helper's lists, in its own copy.
         "{ a.f",
+        // Generic functions: written and told arguments, types and consts.
+        "gsel::<",
+        "gsel(",
+        "gmax::<",
+        "gmax({ let g: ",
+        "gpick::<S",
+        "gpick(",
+        "gswap::<",
+        "gswap({ let g: ",
+        "gsize::<S",
+        "gcount::<",
+        "gsel::<S",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }

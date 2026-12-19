@@ -283,7 +283,7 @@ fn accounts_and_instructions() {
     ];
     for (src, want) in cases {
         let src = format!("{pool}{src}");
-        let e = rattlec::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(&src).render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -435,7 +435,7 @@ fn entrypoint(input: u64) -> u64 {
     ];
     for (src, want) in cases {
         let src = format!("{src}\nfn entrypoint() -> u64 {{ 0 }}");
-        let e = rattlec::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(&src).render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -562,7 +562,7 @@ fn entrypoint() -> u64 {
     ];
     for (src, want) in cases {
         let src = format!("{s}{src}");
-        let e = rattlec::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(&src).render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
     for (src, want) in [
@@ -630,14 +630,13 @@ fn unsupported_rust_says_so() {
         ("fn g() -> (u128, u128, u64) { (0, 0, 0) }", "at most 4 words"),
         ("fn g() -> (u64, &str) { (0, \"a\") }", "a tuple holds integers"),
         ("fn g() -> u64 { let t = (1u64, 2u64); t.2 }", "has no element 2"),
-        ("fn g(x: &[u64; 4]) -> u64 { 0 }", "a local array is `let a = [0u64; N];`"),
         ("fn g() -> u64 { let a = [0u64; 4]; a }", "`a` is an array, `[u64; 4]`; use its elements"),
         ("fn g() -> u64 { let a = [0u64; 4]; a[0] = 1; 0 }", "`a` is not `mut`"),
         ("fn g() -> u64 { let a: [u64; 3] = [0; 4]; 0 }", "is declared with 3 elements but is given 4"),
         ("fn g(x: u64) -> u64 { x + [1u64, 2][0] }", "an array value can only start a `let`"),
         ("fn g() -> u64 { let a = [\"x\"; 2]; 0 }", "an array holds integers or `bool`s"),
         ("fn g() -> u64 { 'outer: loop { break; } 0 }", "loop labels aren't supported yet"),
-        ("fn g<T>(x: T) -> u64 { 0 }", "generic functions aren't supported yet"),
+        ("struct W<T> { a: u64 }", "generic structs aren't supported yet"),
         ("struct S { a: u64 }\nfn g() -> u64 { let s = S { a: 1 }; let t = (s, 1u64); 0 }", "a tuple holds"),
         ("type A = u64;", "type aliases aren't supported yet"),
         ("static X: u64 = 1;", "`static` items aren't supported"),
@@ -647,7 +646,7 @@ fn unsupported_rust_says_so() {
     ];
     for (src, want) in cases {
         let src = format!("{src}\nfn entrypoint() -> u64 {{ 0 }}\n");
-        let e = rattlec::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(&src).render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -1265,4 +1264,45 @@ fn loop_local_assignments_settle() {
     let deeper = "fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let mut o = P::at(0x3_0000_0000); for a in 0..2 { let mut r = P::at(0x3_0000_0000); for b in 0..2 { let mut q = P::at(0x3_0000_0000); for c in 0..2 { o = r; r = q; q = &mut p; } } } o }\nfn entrypoint() -> u64 { f().x }";
     let e = within(&format!("{types}{deeper}")).expect_err("compiles");
     assert!(e.contains("returns a reference into `p`"), "{e}");
+}
+
+/// Generic functions: what a body does with `T` is checked in each
+/// instance; what can't be told, or would make too many, is refused.
+#[test]
+fn generic_misuse_is_refused() {
+    let types = "use sol::*;\n#[repr(C)]\nstruct Pt { x: u64, y: u64 }\n";
+    let mut cases: Vec<(String, &str)> = [
+        ("fn big<T>(a: T, b: T) -> T { if a > b { a } else { b } }\nfn entrypoint() -> u64 { let p = Pt { x: 1, y: 2 }; let q: Pt = big(p, p); q.x }", "in `big<Pt>`, the instance of `big`"),
+        ("fn none<T>() -> u64 { 0 }\nfn entrypoint() -> u64 { none() }", "can't tell what `T` is in this call of `none`"),
+        ("fn b<T: Ord>(a: T) -> T { a }\nfn entrypoint() -> u64 { 0 }", "`T` has a bound, and there are no traits"),
+        ("#[instruction(1)]\nfn ix<T>(a: T) -> u64 { 0 }\nfn entrypoint() -> u64 { 0 }", "a `#[instruction]` function can't be generic"),
+        ("fn id<T>(a: T) -> T { a }\nfn entrypoint() -> u64 { id::<u64, u8>(1) }", "`id` takes 1 generic argument, given 2"),
+        ("fn n<const N: usize>() -> u64 { N }\nfn entrypoint() -> u64 { n::<u64>() }", "`N` is a `const` parameter, given the type `u64`"),
+        ("fn id<T>(a: T) -> T { a }\nfn entrypoint() -> u64 { id::<4>(1) }", "`T` is a type parameter, given a number"),
+        ("fn plain(a: u64) -> u64 { a }\nfn entrypoint() -> u64 { plain::<u64>(1) }", "`plain` isn't a generic function"),
+        ("fn r<T>(a: &T) -> u64 { 0 }\nfn entrypoint() -> u64 { r::<u64>(1) }", "`&T` with `T` a `u64`"),
+        ("fn two<T>(a: T, b: T) -> T { a }\nfn entrypoint() -> u64 { two(1u8, 2u16) as u64 }", "`T` is `u16` here, but `u8` before"),
+        ("fn n<const N: usize>() -> u64 { n::<{ N + 1 }>() }\nfn entrypoint() -> u64 { n::<0>() }", "generic functions can make each other 8 deep"),
+        ("fn n<const N: usize>() -> u64 { N }\nfn entrypoint() -> u64 { n::<{ 1 - 2 }>() }", "`N` must be a number known when compiling"),
+        ("fn x<T>(a: T) -> (T, T, T, T, T) { (a, a, a, a, a) }\nfn entrypoint() -> u64 { x(1u64).0 }", "a tuple holds"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b))
+    .collect();
+    let calls: Vec<String> = (0..65).map(|i| format!("n::<{i}>()")).collect();
+    cases.push((format!("fn n<const N: usize>() -> u64 {{ N }}\nfn entrypoint() -> u64 {{ {} }}", calls.join(" + ")), "`n` is used with more than 64 sets of generic arguments"));
+    for (body, want) in &cases {
+        let src = format!("{types}{body}");
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(body).render();
+        assert!(e.contains(want), "{body}\n---\n{e}");
+    }
+    // 64 is fine, as are `const`s and arithmetic for a const parameter.
+    let calls: Vec<String> = (0..64).map(|i| format!("n::<{i}>()")).collect();
+    for body in [
+        format!("fn n<const N: usize>() -> u64 {{ N }}\nfn entrypoint() -> u64 {{ {} }}", calls.join(" + ")),
+        "fn n<const N: usize>() -> u64 { N * 2 }\nconst K: u64 = 21;\nfn entrypoint() -> u64 { n::<K>() + n::<{ K + 3 }>() }".to_string(),
+    ] {
+        let src = format!("{types}{body}");
+        rattlec::compile(&src).unwrap_or_else(|e| panic!("{body}\n---\n{}", e.render()));
+    }
 }

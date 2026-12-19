@@ -242,6 +242,10 @@ struct Parser {
     /// The length of the `&[S; N]` that `ty` read last, as written, for a
     /// parameter to check.
     array_len: Option<(String, u64)>,
+    /// With `array_len`: the name its length is, when not a number.
+    array_len_name: Option<String>,
+    /// In a generic function: its type parameters' names.
+    generic_names: Vec<String>,
     /// Whether the file's top level got them.
     top_helpers: bool,
     interface: accounts::Interface,
@@ -259,7 +263,7 @@ struct Parser {
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
         let enums = scan_enums(&tokens);
-        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new(), made_at: Vec::new(), array_len: None }
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new(), made_at: Vec::new(), array_len: None, array_len_name: None, generic_names: Vec::new() }
     }
 
     fn is_enum(&self, name: &str) -> bool {
@@ -610,6 +614,9 @@ impl Parser {
                 return self.accounts_struct(public, pos).map(Some);
             }
             let name = self.ident()?;
+            if self.is_punct("<") {
+                return Err(Error::at(self.pos(), "generic structs aren't supported yet").help("generic functions are: `fn f<T>(x: &T)`"));
+            }
             self.expect_punct("{")?;
             let mut fields = Vec::new();
             while !self.eat_punct("}") {
@@ -1006,10 +1013,48 @@ impl Parser {
 
     fn function(&mut self, attrs: Vec<String>, pos: Pos) -> Result<FnDef, Error> {
         let name = self.ident()?;
-        if self.is_punct("<") {
-            return Err(Error::at(self.pos(), "generic functions aren't supported yet").help("write one function for each type"));
+        // `<T, U, const N: usize>`: no bounds, as there are no traits.
+        let (mut generics, mut consts) = (Vec::new(), Vec::new());
+        if self.eat_punct("<") {
+            while !self.is_punct(">") {
+                let gpos = self.pos();
+                let is_const = self.eat_ident("const");
+                let g = self.ident()?;
+                if is_const {
+                    self.expect_punct(":")?;
+                    let t = self.ident()?;
+                    if !matches!(t.as_str(), "usize" | "u64") {
+                        return Err(Error::at(gpos, format!("`const {g}: {t}`: a const parameter is a `usize`")));
+                    }
+                } else if self.is_punct(":") {
+                    return Err(Error::at(gpos, format!("`{g}` has a bound, and there are no traits"))
+                        .help(format!("write `{g}` alone: what the function does with it is checked for each type it is used with")));
+                }
+                if !g.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    return Err(Error::at(gpos, format!("a generic parameter's name starts with a capital: `{}`", g.to_uppercase())));
+                }
+                if generics.contains(&g) {
+                    return Err(Error::at(gpos, format!("`{g}` is a parameter twice")));
+                }
+                generics.push(g);
+                consts.push(is_const);
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.close_angle()?;
+            if let Some(a) = attrs.iter().find(|a| a.starts_with("instruction") || *a == "entrypoint") {
+                return Err(Error::at(pos, format!("a `#[{}]` function can't be generic: it is called with bytes, not types", a.split(['(', '=']).next().unwrap_or(a))));
+            }
         }
         self.expect_punct("(")?;
+        self.generic_names = generics.iter().zip(&consts).filter(|g| !*g.1).map(|g| g.0.clone()).collect();
+        let r = self.function_rest(name, attrs, pos, generics, consts);
+        self.generic_names.clear();
+        r
+    }
+
+    fn function_rest(&mut self, name: String, attrs: Vec<String>, pos: Pos, generics: Vec<String>, consts: Vec<bool>) -> Result<FnDef, Error> {
         let mut params = Vec::new();
         // `&[S; N]` parameters, to check their length on entry.
         let mut sized = Vec::new();
@@ -1026,7 +1071,12 @@ impl Parser {
                 t => t,
             };
             if let Some((written, n)) = self.array_len.take() {
-                sized.push((pname.clone(), written, n, ppos));
+                // `&[T; N]` with `N` a name: a const parameter, or a `const`.
+                let len = match self.array_len_name.take() {
+                    Some(g) => Expr { kind: ExprKind::Path(vec![g]), pos: ppos },
+                    None => Expr { kind: ExprKind::Int(n as u128, Some(Type::U64)), pos: ppos },
+                };
+                sized.push((pname.clone(), written, len, ppos));
             }
             params.push(Param { name: pname, ty, shape, mutable: pmut, pos: ppos });
             if !self.eat_punct(",") {
@@ -1053,13 +1103,13 @@ impl Parser {
         for (k, (pname, written, n, ppos)) in sized.into_iter().enumerate() {
             let e = |kind| Expr { kind, pos: ppos };
             let len = e(ExprKind::MethodCall(Box::new(e(ExprKind::Path(vec![pname.clone()]))), "len".into(), vec![]));
-            let test = e(ExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(e(ExprKind::Int(n as u128, Some(Type::U64))))));
+            let test = e(ExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(n)));
             let msg = e(ExprKind::Str(format!("`{pname}` is a `{written}` but has another length").into_bytes()));
             let call = e(ExprKind::Call(vec!["sol".into(), "__assert".into()], vec![test, msg]));
             self.made_at.push(ppos);
             body.stmts.insert(k, Stmt::Expr(call));
         }
-        Ok(FnDef { name, params, ret, body, attrs, contracts, public: false, pos })
+        Ok(FnDef { name, params, ret, body, attrs, contracts, public: false, pos, generics, consts, origin: None })
     }
 
     /// A struct field's type: an integer, `bool`, or `[u8; N]`.
@@ -1179,7 +1229,9 @@ impl Parser {
                 return Ok(types[0]);
             }
             let t = Type::tuple(types);
-            if t.words() > 4 || matches!(t, Type::Tuple(ts) if ts.iter().any(|e| !(e.is_int() || matches!(e, Type::Bool | Type::Struct(..))))) {
+            // A generic function's `T` is checked in each instance.
+            let generic = matches!(t, Type::Tuple(ts) if ts.iter().any(|e| matches!(e, Type::Val(g, _) if self.generic_names.iter().any(|n| n == g))));
+            if !generic && !Type::tuple_ok(t) {
                 return Err(Error::at(pos, format!("`{}`: a tuple holds integers, `bool`s and struct references, at most 4 words (a 128-bit integer takes 2)", t.name())));
             }
             return Ok(t);
@@ -1196,14 +1248,15 @@ impl Parser {
                 }
                 let builtin = Type::from_name(&inner).is_some();
                 if self.eat_punct(";") {
-                    // `&[S; N]` of structs or `Pubkey`s is a slice of them, as
-                    // a field `[S; N]` reads; of integers it isn't anything.
-                    if builtin {
-                        return Err(Error::at(pos, format!("`&[{inner}; N]`: references to arrays aren't supported"))
-                            .help(format!("a local array is `let a = [0{inner}; N];`, and one in memory a field `[{inner}; N]` of a struct")));
-                    }
+                    // `&[T; N]` is a slice of them whose length is checked to
+                    // be N when the function starts.
                     match self.bump().tok {
                         Tok::Int(n, _) => self.array_len = Some((format!("&{}[{inner}; {n}]", if mut_slice { "mut " } else { "" }), n as u64)),
+                        // A const parameter's name, or a `const`'s.
+                        Tok::Ident(g) if g.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                            self.array_len = Some((format!("&{}[{inner}; {g}]", if mut_slice { "mut " } else { "" }), 0));
+                            self.array_len_name = Some(g);
+                        }
                         _ => return Err(Error::at(pos, "an array's length must be a number")),
                     }
                 }
@@ -1334,6 +1387,31 @@ impl Parser {
             _ => ArgShape::Other,
         };
         Ok((t, shape))
+    }
+
+    /// `<A, 4, B>` after `f::`: types, and numbers (or `{ expression }`)
+    /// for const parameters.
+    fn generic_args(&mut self) -> Result<Vec<GenericArg>, Error> {
+        self.expect_punct("<")?;
+        let mut out = Vec::new();
+        while !self.is_punct(">") && !self.is_punct(">>") {
+            let pos = self.pos();
+            if let Tok::Int(v, _) = self.peek().clone() {
+                self.bump();
+                out.push(GenericArg::Const(Expr { kind: ExprKind::Int(v, Some(Type::U64)), pos }));
+            } else if self.eat_punct("{") {
+                let e = self.expr()?;
+                self.expect_punct("}")?;
+                out.push(GenericArg::Const(e));
+            } else {
+                out.push(GenericArg::Type(self.ty()?));
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.close_angle()?;
+        Ok(out)
     }
 
     /// The `>` that closes `<..>`, also as the first half of a `>>`.
@@ -1890,8 +1968,21 @@ impl Parser {
                 "match" => self.match_expr(),
                 _ => {
                     let mut path = vec![self.ident()?];
+                    let mut generic = None;
                     while self.eat_punct("::") {
+                        // `f::<A, 4>(..)`: a generic function's arguments.
+                        if self.is_punct("<") {
+                            generic = Some(self.generic_args()?);
+                            break;
+                        }
                         path.push(self.ident()?);
+                    }
+                    if let Some(gargs) = generic {
+                        if !self.is_punct("(") {
+                            return Err(self.unexpected("`(` after a generic function's arguments"));
+                        }
+                        let args = self.args()?;
+                        return Ok(Expr { kind: ExprKind::Generic(path, gargs, args), pos });
                     }
                     if path == ["emit"] && self.is_punct("!") {
                         // `emit!(E { a: x, b })`: a call of `E`'s emit
