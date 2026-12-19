@@ -947,6 +947,10 @@ fn a_constant_stack_address_is_refused() {
         "use sol::*;\nconst FRAME: u64 = 0x2_0000_1000;\nfn entrypoint() -> u64 { memcpy(0x3_0000_0000, FRAME - 8, 8); 0 }",
         "#[repr(C)]\nstruct S { a: u64 }\nfn entrypoint() -> u64 { let s = S::at(0x2_0000_0f00); s.a }",
         "use sol::*;\nfn entrypoint() -> u64 { let x = u64::slice_at(0x2_0000_0f00 as u64, 2); x[0] }",
+        // Audit of 76af404..17ae5b5, bug 1: memcmp writes its result at its
+        // fourth argument.
+        "use sol::*;\nfn entrypoint() -> u64 { memcmp(0x3_0000_0000, 0x3_0000_0000, 8, 0x2_0000_0ff8); 0 }",
+        "use sol::*;\nfn entrypoint() -> u64 { try_find_program_address(0x3_0000_0000, 1, 0x3_0000_0100, 0x3_0000_0200, 0x2_0000_0ff8); 0 }",
     ] {
         let e = rattlec::compile(src).map(|_| ()).expect_err(src).render();
         assert!(e.contains("is in the stack"), "{src}\n---\n{e}");
@@ -995,5 +999,14 @@ fn struct_value_misuse_is_refused() {
         let src = format!("{types}{body}");
         let e = rattlec::compile(&src).map(|_| ()).expect_err(body).render();
         assert!(e.contains(want), "{body}\n---\n{e}");
+    }
+}
+
+/// Every builtin says which of its arguments are addresses, so the check of
+/// constant stack addresses can't miss one.
+#[test]
+fn every_builtin_lists_its_addresses() {
+    for name in rattlec::codegen::BUILTIN_NAMES {
+        assert!(rattlec::codegen::address_args(name).is_some(), "`{name}` has no entry in `address_args`");
     }
 }

@@ -115,6 +115,35 @@ fn builtin(name: &str) -> Option<Builtin> {
     })
 }
 
+/// Which of a builtin's arguments are addresses it reads or writes, from
+/// the signatures `builtin` lists; `None` for a name that isn't one. Every
+/// name in `BUILTIN_NAMES` has an entry (a test holds them together), so a
+/// check of constant addresses can't miss a new builtin's.
+pub fn address_args(name: &str) -> Option<&'static [usize]> {
+    Some(match name {
+        "load_u8" | "load_u16" | "load_u32" | "load_u64" | "load_u128" => &[0],
+        "store_u8" | "store_u16" | "store_u32" | "store_u64" | "store_u128" => &[0],
+        // (instruction, account infos, count, signer seeds, count)
+        "invoke_signed" => &[0, 1, 3],
+        // (seeds, count, program id, address out)
+        "create_program_address" => &[0, 2, 3],
+        // (seeds, count, program id, address out, bump out)
+        "try_find_program_address" => &[0, 2, 3, 4],
+        // (to, from, length)
+        "memcpy" => &[0, 1],
+        // (a, b, length, result out)
+        "memcmp" => &[0, 1, 3],
+        "log_pubkey" => &[0],
+        // (slices, count)
+        "log_data" => &[0],
+        // (data, out): the data is a slice; out takes 32 bytes.
+        "sha256" => &[1],
+        "log" | "log_u64" | "abort" | "slot" | "rent_lamports_per_byte_year" | "rent_exemption_threshold_bits" | "rent_minimum"
+        | "walk_table" | "generated_loading" => &[],
+        _ => return None,
+    })
+}
+
 /// The unsigned type of a signed one's width: `u8` for an `i8`.
 pub fn unsigned_of(t: Type) -> Type {
     width_type(t.bits())

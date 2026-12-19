@@ -14,6 +14,12 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   Only arguments that are addresses are checked: a value stored, a length
   or a byte that happens to be in that range is a number (found by the
   differential test: `store_u64(heap, 8589934592)` was refused). Tested.
+- Audit of 76af404..17ae5b5, bug 1: that change stopped checking
+  `memcmp`'s fourth argument, where it writes its result (and
+  `try_find_program_address`'s bump), so `memcmp(a, b, 8, 0x2_0000_0ff8)`
+  compiled. Which arguments are addresses now comes from one table beside
+  the builtins' signatures (`codegen::address_args`), and a test requires
+  an entry for every builtin. Tested failing first.
 - Audit of 482d38e, R2: a test that the optimizer's range analysis never
   removes a local array's index check while the index can be out of bounds
   (`harness/tests/bounds.rs`: eight programs over every byte of input,

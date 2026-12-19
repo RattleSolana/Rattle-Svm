@@ -143,29 +143,20 @@ fn stack_addresses(items: &[Item], made_at: &[Pos]) -> Option<Error> {
             _ => None,
         }
     }
-    const MEMORY: [&str; 18] = [
-        "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8", "store_u16", "store_u32", "store_u64",
-        "store_u128", "memcpy", "memcmp", "memset", "sha256", "log_pubkey", "log_data", "invoke_signed", "create_program_address",
-    ];
     let mut named = std::collections::HashMap::new();
     consts(items, &mut named);
     let mut found = None;
     let mut each = |e: &Expr| {
         let ExprKind::Call(path, args) = &e.kind else { return };
         let name = path.last().map(String::as_str).unwrap_or("");
-        let builtin = (path.len() == 1 || (path.len() == 2 && path[0] == "sol")) && (MEMORY.contains(&name) || name == "try_find_program_address");
+        let builtin = (path.len() == 1 || (path.len() == 2 && path[0] == "sol")) && crate::codegen::address_args(name).is_some_and(|a| !a.is_empty());
         let at = path.len() == 2 && matches!(name, "at" | "slice_at");
         if !(builtin || at) || made_at.contains(&e.pos) || found.is_some() {
             return;
         }
-        // The arguments that are addresses: a stored value, `memset`'s byte
-        // and a length are numbers, whatever they are.
-        let addresses: &[usize] = match name {
-            n if n.starts_with("load_") || n.starts_with("store_") => &[0],
-            "memcpy" | "memcmp" => &[0, 1],
-            "memset" | "at" | "slice_at" => &[0],
-            _ => &[0, 1, 2, 3, 4, 5, 6, 7],
-        };
+        // The arguments that are addresses (a stored value or a length is a
+        // number, whatever it is), from the builtins' signatures.
+        let addresses: &[usize] = if at { &[0] } else { crate::codegen::address_args(name).unwrap_or(&[]) };
         for a in addresses.iter().filter_map(|&i| args.get(i)) {
             if let Some(v) = constant(a, &named, 0).filter(|v| (FROM..TO).contains(v)) {
                 found = Some(
