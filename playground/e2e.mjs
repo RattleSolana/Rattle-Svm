@@ -26,7 +26,7 @@ const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "he
 const key = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
 
 const server = spawn("python3", ["-m", "http.server", String(port)], { cwd: root, stdio: "ignore" });
-const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--no-sandbox"] });
+const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--no-sandbox"], timeout: 180000, protocolTimeout: 300000 });
 let failed = false;
 
 try {

@@ -9,10 +9,10 @@ const root = new URL("..", import.meta.url).pathname;
 const compiler = await loadCompiler(readFileSync(root + "playground/rattle_svm.wasm"));
 const conn = new Connection("https://api.devnet.solana.com", "confirmed");
 const live = {
-  unlock: "7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8",
-  counter: "5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7",
-  amm: "9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7",
-  bonding_curve: "DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre",
+  unlock: "AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC",
+  counter: "2Nxj6HWnyw6cjD7UMoTQgEgKguBGyoc2o4RMksbqmJPS",
+  amm: "BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq",
+  bonding_curve: "9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS",
 };
 let bad = 0;
 for (const [name, id] of Object.entries(live)) {

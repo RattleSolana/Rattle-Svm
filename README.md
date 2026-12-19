@@ -11,7 +11,22 @@ rattle-svm: wrote unlock.so (88 instructions, 1528 bytes)
 
 ## Live on devnet
 
-The unlock program, compiled by rattle-svm, is deployed on Solana devnet:
+The examples as compiled by rattle-svm 0.1.0, deployed on Solana devnet,
+each matching its source byte for byte (see [Verify by address](#a-bonding-curve-launchpad-in-rattle-on-devnet)):
+
+| Example | Program |
+|---|---|
+| [`unlock.rt`](examples/unlock.rt) | [`AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC`](https://explorer.solana.com/address/AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC?cluster=devnet) |
+| [`counter.rt`](examples/counter.rt) | [`2Nxj6HWnyw6cjD7UMoTQgEgKguBGyoc2o4RMksbqmJPS`](https://explorer.solana.com/address/2Nxj6HWnyw6cjD7UMoTQgEgKguBGyoc2o4RMksbqmJPS?cluster=devnet) |
+| [`amm.rt`](examples/amm.rt) | [`BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq`](https://explorer.solana.com/address/BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq?cluster=devnet) |
+| [`bonding_curve.rt`](examples/bonding_curve.rt) | [`9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS`](https://explorer.solana.com/address/9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS?cluster=devnet) |
+
+The first deployments, below, were compiled by an earlier version of
+rattle-svm, before `u128`, the optimizer and structs; they still run, and
+their transactions show the programs at work, but their bytes no longer
+match today's compiler output.
+
+The unlock program, compiled by an earlier version, on devnet:
 
 * Program: [`7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8`](https://explorer.solana.com/address/7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8?cluster=devnet)
 * Right code, `unlocked`: [`3Rc7y67d…`](https://explorer.solana.com/tx/3Rc7y67dhttn5SFD5oeCfSLKGY2nzoZPexTcPbHL9HaoSM8JaTeqXkSEbZMYhdxXd313Gk2qseNQfMti7bukXRo?cluster=devnet)
@@ -24,7 +39,8 @@ Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 consumed 164 of 200000 comp
 Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 success
 ```
 
-The counter program is live too, counting in an 8-byte account it owns:
+The counter program, compiled by an earlier version, counting in an 8-byte
+account it owns:
 
 * Program: [`5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7`](https://explorer.solana.com/address/5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7?cluster=devnet)
 * Counter account: [`C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6`](https://explorer.solana.com/address/C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6?cluster=devnet)
@@ -38,7 +54,7 @@ bonding curve: x · y = k over virtual reserves of 30 SOL and 1.073B tokens,
 buyers pay into the curve, and sellers are paid out of it. [`launchpad/`](launchpad)
 is a web page to launch tokens and trade them with a browser wallet.
 
-* Program: [`DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre`](https://explorer.solana.com/address/DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre?cluster=devnet)
+* Program (compiled by an earlier version; the launchpad page uses it; 0.1.0 build: [`9omF6fdq…`](https://explorer.solana.com/address/9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS?cluster=devnet)): [`DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre`](https://explorer.solana.com/address/DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre?cluster=devnet)
 * Launch "Rattle": [`5q1b4aBD…`](https://explorer.solana.com/tx/5q1b4aBDTysANJGQ6pfXvWM47DcjGbD2ivt6rHcjkbzTntiFNAZ4sbs3ieD6tSZvvQTJ3JJ3gpf2cVcJogXTUmGX?cluster=devnet),
   buy for 0.5 SOL: [`43Ej6wCz…`](https://explorer.solana.com/tx/43Ej6wCzsbEtKjjGkf2iXJoecAYh7ziifHUwU1fdc8gmnWukv9aRZp4ME28XxmJgPWVXxtWnCAvF9NSTUyCfpqYd?cluster=devnet),
   sell half: [`21YqLEYv…`](https://explorer.solana.com/tx/21YqLEYvUGVcWRp5PXDC1L56DooTh3DYgC5FhydP8xg64kxV38RTUgLUnR92Dbv27MxJqV5AvBLrseg2rz9nVWm6?cluster=devnet),
@@ -87,7 +103,8 @@ fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64
 }
 ```
 
-Live on devnet:
+Live on devnet, with its pool (compiled by an earlier version, before
+`u128`; the 0.1.0 build is [`BJVFp5v9…`](https://explorer.solana.com/address/BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq?cluster=devnet)):
 
 * Program: [`9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7`](https://explorer.solana.com/address/9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7?cluster=devnet)
 * Pool: [`4FxXAbfjARRoGobaKrnbX5RhVrKDYmiL4V95P1Qh2thY`](https://explorer.solana.com/address/4FxXAbfjARRoGobaKrnbX5RhVrKDYmiL4V95P1Qh2thY?cluster=devnet)
@@ -114,16 +131,16 @@ bytes from devnet, compiles the source in the editor, and compares the two.
 A match means the program on chain is exactly that source. rattle-svm is
 deterministic and has no toolchain to pin, so anyone can do this check in
 a browser tab. When the compiler's output changes, a program matches again
-once it is redeployed: the AMM and bonding curve below were compiled before
-`u128`, and will be upgraded in place with the next release. The check, as
-of their deployment:
+once it is redeployed, so the examples were redeployed for 0.1.0; the
+earlier ids (`7cRrQcR4…`, `5kbvAcXT…`, `9DfNnunA…`, `DBKYSX2a…`) are
+programs compiled by an earlier version. The check:
 
 ```console
 $ node playground/verify-devnet.mjs
-match    unlock 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8: all 1528 bytes match
-match    counter 5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7: all 4728 bytes match
-match    amm 9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7: all 14712 bytes match
-match    bonding_curve DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre: all 39760 bytes match
+match    unlock AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC: all 1200 bytes match
+match    counter 2Nxj6HWnyw6cjD7UMoTQgEgKguBGyoc2o4RMksbqmJPS: all 3192 bytes match
+match    amm BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq: all 10200 bytes match
+match    bonding_curve 9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS: all 26632 bytes match
 ```
 
 **Same output, native or WebAssembly.** [`playground/test.mjs`](playground/test.mjs)
@@ -148,7 +165,7 @@ To run it, serve the repository's root and open `/playground/`:
 python3 -m http.server 8080    # then open http://localhost:8080/playground/
 ```
 
-Links can load an example and verify a program: `/playground/?example=unlock&verify=7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8`.
+Links can load an example and verify a program: `/playground/?example=unlock&verify=AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC`.
 
 ## Cross-program invocation and real SPL tokens
 
