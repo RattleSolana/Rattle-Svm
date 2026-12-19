@@ -75,6 +75,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   (Anchor's "account:T"), so `treasury::State` and `notes::State` shared
   one and either could pose as the other. Where more than one struct has
   `T`'s name, an `Account<T>` now needs its own `#[discriminator(N)]`.
+- `#[init]` bound the new account to no one and checked only its first 8
+  bytes, so whoever came first could initialize an account created but
+  not yet initialized, and an account with data past the discriminator
+  passed as new. `#[init]` now needs `#[signer]` (a new keypair account,
+  created in the same transaction) or `#[seeds(..)]`, and all of the
+  account's data must be zeros. examples/amm_accounts.rt's pool signs its
+  `init`.
 
 ### Compiler
 - Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with

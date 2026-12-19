@@ -373,7 +373,10 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         // same size can't pose as a `T`.
         let disc = f.discriminator.or(f.data.as_deref().map(discriminator));
         if f.init {
-            s.push_str(&format!("    if sol::load_u64(a{k} + 88) != 0 {{\n        sol::log(\"{who}: already initialized\");\n        return 2014;\n    }}\n"));
+            // Every byte of a new account is 0, not only the discriminator's.
+            s.push_str(&format!(
+                "    let ilen{k} = sol::load_u64(a{k} + 80);\n    let mut z{k}: u64 = 0;\n    while z{k} < ilen{k} {{\n        if z{k} + 8 <= ilen{k} {{\n            if sol::load_u64(a{k} + 88 + z{k}) != 0 {{\n                sol::log(\"{who}: already initialized\");\n                return 2014;\n            }}\n            z{k} = z{k} + 8;\n        }} else {{\n            if sol::load_u8(a{k} + 88 + z{k}) != 0 {{\n                sol::log(\"{who}: already initialized\");\n                return 2014;\n            }}\n            z{k} = z{k} + 1;\n        }}\n    }}\n"
+            ));
         } else if let Some(d) = disc {
             s.push_str(&format!("    if sol::load_u64(a{k} + 88) != {d:#x} {{\n        sol::log(\"{who}: wrong discriminator\");\n        return 2007;\n    }}\n"));
         }

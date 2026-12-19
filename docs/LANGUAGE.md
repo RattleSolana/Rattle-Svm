@@ -929,7 +929,7 @@ whose data is a `T`), with attributes for what to check:
 | `#[owner("base58")]` | that address owns it |
 | `#[address("base58")]` | it is that address |
 | `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator; never 0, nor another type's |
-| `#[init]` | for a `#[writable]` `Account<T>` being created: its discriminator is still 0, and once every check passes, loading writes it (else 2014 `DiscriminatorAlreadySet`) |
+| `#[init]` | for a `#[writable]` `Account<T>` being created, which is also `#[signer]` (a new keypair account) or `#[seeds(..)]` (a PDA): all its data is still 0, and once every check passes, loading writes the discriminator (else 2014 `DiscriminatorAlreadySet`) |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes, another account's name (its key), or `args.name`, an argument of the instruction (its bytes in the instruction data, little-endian: what `to_le_bytes()` gives), up to 15 seeds (the bump makes 16, the runtime's limit) |
 | `#[token(mint = m, authority = u)]` | it is an initialized, unfrozen SPL token account of mint `m` (under the same token program as `m`), owned by `u`; both are optional and name other accounts. Owned by the Token or Token-2022 program, and 165 bytes, or a Token-2022 account with extensions (its account type byte saying token account; never 355 bytes, a multisig's size). Add `allow_frozen` to accept a frozen account too |
 | `#[mint]` | it is an initialized SPL token mint: owned by a token program, and 82 bytes, or a Token-2022 mint with extensions (more than 165 bytes but not 355, a multisig's size, its account type byte saying mint); never a token account, whose fields would read as a forged supply and decimals |
@@ -975,8 +975,13 @@ alone gives it, two structs of one name in different modules (`a::State`,
 without its own `#[discriminator(N)]`, and no two types may share a value.
 It needs at least
 `8 + T::SIZE` bytes of data. An account is made a `T` by an instruction
-that declares it `#[init]`: the account must hold zeros where the
-discriminator goes, and loading the accounts writes it. No account may
+that declares it `#[init]`: the account must hold only zeros, and loading
+the accounts writes the discriminator. An `#[init]` account must sign or
+be the address of its seeds, so that no one else can initialize an account
+that was created but not yet initialized: create a keypair account and
+initialize it in the same transaction. Loading runs before the
+instruction, so a PDA is created (by a call to the system program from
+another instruction) before the one that initializes it. No account may
 be passed twice among the declared ones; more accounts may follow them.
 The struct the program receives holds, for each account, a reference:
 `name` is the `T` for an `Account<T>` (so `a.counter.count` is its data) or

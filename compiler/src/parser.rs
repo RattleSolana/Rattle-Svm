@@ -712,6 +712,11 @@ impl Parser {
             if f.init && (f.data.is_none() || !f.writable) {
                 return Err(Error::at(fpos, format!("`{}`: `#[init]` is for a `#[writable]` `Account<T>`, whose discriminator it writes", f.name)));
             }
+            if f.init && !f.signer && f.seeds.is_none() {
+                return Err(Error::at(fpos, format!("`{}`: `#[init]` needs `#[signer]` or `#[seeds(..)]`", f.name)).help(
+                    "else anyone could initialize an account created but not yet initialized: a new keypair account signs, and is created in the same transaction; a PDA is the address of its seeds",
+                ));
+            }
             if (f.token.is_some() || f.mint) && f.data.is_some() {
                 return Err(Error::at(fpos, format!("`{}`: a token account or mint is an `Account`, its data the token program's", f.name)));
             }

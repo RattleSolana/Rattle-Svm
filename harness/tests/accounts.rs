@@ -31,6 +31,8 @@ struct Setup {
     id: Address,
     user: Keypair,
     pool: Address,
+    /// The pool's key, which signs its `init`.
+    pool_key: Keypair,
 }
 
 fn setup(optimize: bool) -> Setup {
@@ -39,10 +41,11 @@ fn setup(optimize: bool) -> Setup {
     svm.add_program(id, &program(optimize)).unwrap();
     let user = Keypair::new();
     svm.airdrop(&user.pubkey(), 10_000_000_000).unwrap();
-    let pool = Address::new_unique();
+    let pool_key = Keypair::new();
+    let pool = pool_key.pubkey();
     // Not yet initialized: `init` writes `Pool`'s discriminator.
     svm.set_account(pool, Account { lamports: 1_000_000_000, data: vec![0; 32], owner: id, executable: false, rent_epoch: 0 }).unwrap();
-    Setup { svm, id, user, pool }
+    Setup { svm, id, user, pool, pool_key }
 }
 
 fn data(tag: u8, a: u64, b: u64) -> Vec<u8> {
@@ -54,14 +57,22 @@ fn data(tag: u8, a: u64, b: u64) -> Vec<u8> {
 
 /// Sends one instruction with these accounts; the user always pays.
 fn send(s: &mut Setup, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Result<Vec<String>, (String, Vec<String>)> {
+    // The pool signs when it is passed as a signer, for `init`.
+    let pool_signs = accounts.iter().any(|m| m.pubkey == s.pool && m.is_signer);
     let ix = Instruction { program_id: s.id, accounts, data };
     s.svm.expire_blockhash();
-    let tx = Transaction::new(&[&s.user], Message::new(&[ix], Some(&s.user.pubkey())), s.svm.latest_blockhash());
+    let signers: Vec<&Keypair> = if pool_signs { vec![&s.user, &s.pool_key] } else { vec![&s.user] };
+    let tx = Transaction::new(&signers, Message::new(&[ix], Some(&s.user.pubkey())), s.svm.latest_blockhash());
     s.svm.send_transaction(tx).map(|m| m.logs).map_err(|e| (format!("{:?}", e.err), e.meta.logs))
 }
 
 fn usual(s: &Setup) -> Vec<AccountMeta> {
     vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new(s.pool, false)]
+}
+
+/// The accounts of `init`: the pool signs.
+fn init_accounts(s: &Setup) -> Vec<AccountMeta> {
+    vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new(s.pool, true)]
 }
 
 fn reserves(s: &Setup) -> (u64, u64, u64) {
@@ -76,7 +87,7 @@ fn swaps_match_the_formula() {
     for optimize in [true, false] {
         let mut s = setup(optimize);
         let (mut x, mut y) = (1_000_000_000_000u64, 5_000_000_000_000u64);
-        let accounts = usual(&s);
+        let accounts = init_accounts(&s);
         send(&mut s, accounts, data(0, x, y)).unwrap();
         assert_eq!(reserves(&s), (1, x, y));
         let mut r: u64 = 7;
@@ -113,7 +124,7 @@ fn swaps_match_the_formula() {
 fn the_generated_checks_refuse_what_they_should() {
     for optimize in [true, false] {
         let mut s = setup(optimize);
-        let accounts = usual(&s);
+        let accounts = init_accounts(&s);
         send(&mut s, accounts, data(0, 1_000_000, 1_000_000)).unwrap();
         let before = reserves(&s);
         let user = s.user.pubkey();
@@ -133,7 +144,7 @@ fn the_generated_checks_refuse_what_they_should() {
             ("someone else's pool", vec![AccountMeta::new(user, true), AccountMeta::new(foreign, false)], data(1, 1000, 0), 2004, "account `pool` (1): not owned by this program"),
             ("a pool too small", vec![AccountMeta::new(user, true), AccountMeta::new(small, false)], data(1, 1000, 0), 2005, "account `pool` (1): data too small"),
             ("a pool never initialized", vec![AccountMeta::new(user, true), AccountMeta::new(blank, false)], data(1, 1000, 0), 2007, "account `pool` (1): wrong discriminator"),
-            ("initializing the pool again", usual(&s), data(0, 5, 5), 2014, "account `pool` (1): already initialized"),
+            ("initializing the pool again", init_accounts(&s), data(0, 5, 5), 2014, "account `pool` (1): already initialized"),
             ("the same account twice", vec![AccountMeta::new(user, true), AccountMeta::new(user, true)], data(1, 1000, 0), 2001, "account `pool` (1): passed twice"),
             ("an unknown instruction", usual(&s), data(9, 1000, 0), 100, "unknown instruction"),
             ("too little data", usual(&s), vec![1, 2, 3], 101, "swap_x: the instruction data must be 17 bytes"),
@@ -794,4 +805,29 @@ fn account_types_of_one_name_need_their_own_discriminators() {
     assert!(e.contains("more than one struct is named `State`"), "{e}");
     let ok = src("#[discriminator(1)]").replace("n: Account<notes::State>", "#[discriminator(2)] n: Account<notes::State>");
     rattle_svm::compile(&ok).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `#[init]` binds the new account to someone: it signs (a new keypair
+/// account, created in the same transaction) or is the address of its
+/// seeds. And all its data must be zeros, not only the discriminator's.
+#[test]
+fn init_needs_a_signer_or_seeds_and_zeroed_data() {
+    let src = |attrs: &str| {
+        format!("use sol::*;\n#[repr(C)]\nstruct Config {{ admin: u64 }}\n#[accounts]\nstruct S {{ #[signer] user: Account, {attrs} #[init] #[writable] config: Account<Config> }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ a.config.admin = 7; 0 }}\n")
+    };
+    let e = rattle_svm::compile(&src("")).err().expect("`#[init]` with nothing binding it").to_string();
+    assert!(e.contains("`#[init]` needs `#[signer]` or `#[seeds(..)]`"), "{e}");
+    let out = rattle_svm::compile_with(&src("#[signer]"), rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let config = s.pool;
+    let metas = vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new(config, true)];
+    // Its discriminator's bytes zero, but not the rest.
+    let mut dirty = vec![0u8; 16];
+    dirty[8] = 9;
+    s.svm.set_account(config, Account { lamports: 1_000_000_000, data: dirty, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    let e = send(&mut s, metas.clone(), vec![0]).unwrap_err().0;
+    assert!(e.contains("Custom(2014)"), "{e}");
+    s.svm.set_account(config, Account { lamports: 1_000_000_000, data: vec![0; 16], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    send(&mut s, metas, vec![0]).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
 }

@@ -48,10 +48,12 @@ struct Pool {
 struct Init {
     #[signer]
     payer: Account,
-    // A pool account not yet initialized: its first 8 bytes still zero.
-    // Loading it writes `Pool`'s discriminator there, so no other account
-    // of this program can be passed as a pool later.
+    // A new pool account, created in the same transaction with its own
+    // key, which signs; its data still all zeros. Loading it writes
+    // `Pool`'s discriminator, so no other account of this program can be
+    // passed as a pool later.
     #[init]
+    #[signer]
     #[writable]
     pool: Account<Pool>,
 }
