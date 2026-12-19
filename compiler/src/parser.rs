@@ -1917,10 +1917,10 @@ impl Parser {
         if !self.eat_ident("in") {
             return Err(self.unexpected("`in`"));
         }
-        let lo = self.expr()?;
+        let lo = self.cond()?;
         let inclusive = self.eat_punct("..=");
         if !inclusive && !self.eat_punct("..") {
-            return Err(Error::at(self.pos(), "`for` loops go over a range, `a..b` or `a..=b`").help("loop over an array's indices with `for i in 0..N`"));
+            return self.for_each(name, lo, pos);
         }
         let hi = self.cond()?;
         let body = self.block()?;
@@ -1959,6 +1959,42 @@ impl Parser {
             cond = bin(BinOp::Lt, path(&n), path(&e));
             inner.push(assign(&n, Some(BinOp::Add), one()));
         }
+        inner.push(Stmt::Expr(Expr { kind: ExprKind::Block(body), pos }));
+        let w = Expr { kind: ExprKind::While(Box::new(cond), Block { stmts: inner, tail: None, pos }), pos };
+        stmts.push(Stmt::Expr(w));
+        Ok(Expr { kind: ExprKind::Block(Block { stmts, tail: None, pos }), pos })
+    }
+
+    /// `for x in s { body }` over anything with `len()` and `s[i]` (a
+    /// slice, a `List`, an array): `{ let t = s; let mut i = 0; while i <
+    /// t.len() { let x = t[i]; i += 1; body } }`. A local name is used as it
+    /// is (an array can't be bound again); the length is read each time
+    /// round, and each element is checked as `t[i]` is.
+    fn for_each(&mut self, name: String, seq: Expr, pos: Pos) -> Result<Expr, Error> {
+        let body = self.block()?;
+        let k = self.matches;
+        self.matches += 1;
+        let path = |s: &str| Expr { kind: ExprKind::Path(vec![s.to_string()]), pos };
+        let i = format!("__each{k}");
+        let mut stmts = Vec::new();
+        let seq = match &seq.kind {
+            ExprKind::Path(p) if p.len() == 1 => seq,
+            _ => {
+                let t = format!("__each{k}_of");
+                stmts.push(Stmt::Let { name: t.clone(), mutable: false, ty: None, init: seq, pos });
+                path(&t)
+            }
+        };
+        stmts.push(Stmt::Let { name: i.clone(), mutable: true, ty: Some(Type::U64), init: Expr { kind: ExprKind::Int(0, None), pos }, pos });
+        let len = Expr { kind: ExprKind::MethodCall(Box::new(seq.clone()), "len".into(), vec![]), pos };
+        let cond = Expr { kind: ExprKind::Binary(BinOp::Lt, Box::new(path(&i)), Box::new(len)), pos };
+        let mut inner = Vec::new();
+        if name != "_" {
+            let elem = Expr { kind: ExprKind::Index(Box::new(seq), Box::new(path(&i))), pos };
+            inner.push(Stmt::Let { name, mutable: false, ty: None, init: elem, pos });
+        }
+        let one = Expr { kind: ExprKind::Int(1, None), pos };
+        inner.push(Stmt::Expr(Expr { kind: ExprKind::Assign(Box::new(path(&i)), Some(BinOp::Add), Box::new(one)), pos }));
         inner.push(Stmt::Expr(Expr { kind: ExprKind::Block(body), pos }));
         let w = Expr { kind: ExprKind::While(Box::new(cond), Block { stmts: inner, tail: None, pos }), pos };
         stmts.push(Stmt::Expr(w));

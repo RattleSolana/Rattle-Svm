@@ -78,6 +78,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   `&[S; N]`, `&[S]` or `&mut [S]` takes such a slice. A struct that holds
   itself, or one with a reference field, is refused. Argument structs
   and events refuse these fields.
+- `for x in s` over a slice, a local array, an array field, a `[u8; N]`
+  or a `List`: an index loop, each element checked as `s[i]` is and a
+  struct element a reference. The differential generator goes over
+  arrays so, changing them as it goes; 100k cases, 0 differ.
 - Fixed: the type of a block's value now sees the block's own `let`s, so
   a compound assignment whose right side is an `if let` or a block that
   binds a struct reference compiles (it was typed as `u8`).

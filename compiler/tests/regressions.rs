@@ -487,7 +487,7 @@ fn entrypoint() -> u64 {
     assert_eq!(o.result, Ok(0));
     assert_eq!(o.logs, ["0x2d, 0x6, 0xff, 0x19, 0x1", "0x0, 0xb, 0x21, 0x0, 0x0"].map(String::from));
     let cases = [
-        ("fn entrypoint() -> u64 { for i in 10 { } 0 }", "`for` loops go over a range"),
+        ("fn entrypoint() -> u64 { for i in 10 { } 0 }", "`u64` has no `len`"),
         ("fn entrypoint() -> u64 { for i 0..3 { } 0 }", "expected `in`"),
         ("fn entrypoint() -> u64 { for i in 0u8..300 { } 0 }", "300"),
         ("fn entrypoint() -> u64 { let n: u32 = 3; for i in 0u8..n { } 0 }", "u32"),
@@ -745,4 +745,41 @@ fn entrypoint() -> u64 {
 "#;
     let o = compile_and_interpret(src);
     assert_eq!(o.result, Ok(70005), "{:?}", o.logs);
+}
+
+/// `for x in s` over a slice, a local array, an array of structs, a `List`
+/// and a `[u8; N]`: each element in order, a struct one by reference.
+#[test]
+fn for_goes_over_slices_arrays_and_lists() {
+    let src = r#"
+use sol::*;
+#[repr(C)]
+struct O { p: u64 }
+#[repr(C)]
+struct M { xs: [O; 3], ys: List<u32, 4>, b: [u8; 3] }
+fn sum(os: &[O]) -> u64 { let mut s = 0; for o in os { s += o.p; } s }
+fn entrypoint() -> u64 {
+    let m = M::at(0x300000000);
+    m.xs[0].p = 1;
+    m.xs[2].p = 5;
+    m.ys.push(7);
+    m.ys.push(8);
+    m.b[1] = 4;
+    let a = [3u64, 4, 5];
+    let mut t = 0;
+    for x in a { t += x; }
+    let mut l = 0;
+    for y in m.ys { if y == 7 { continue; } l += y as u64; }
+    let mut c = 0;
+    for _ in m.b { c += 1; }
+    let mut bb = 0;
+    for v in m.b { bb += v as u64; }
+    for o in m.xs { o.p += 1; }
+    log_u64(sum(m.xs), t, l, c, bb);
+    0
+}
+"#;
+    let o = compile_and_interpret(src);
+    assert_eq!(o.result, Ok(0), "{:?}", o.logs);
+    assert_eq!(o.logs, ["0x9, 0xc, 0x8, 0x3, 0x4"]);
 }

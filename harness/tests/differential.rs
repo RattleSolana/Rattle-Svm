@@ -373,7 +373,24 @@ impl Gen {
         let a = self.rng.pick(&arrays).clone();
         let depth = self.max_depth.min(3);
         let op = if a.ty != Ty::Bool && self.rng.chance(60) { *self.rng.pick(&["+=", "-=", "*=", "|=", "^="]) } else { "=" };
-        if self.rng.chance(30) && self.loops < 2 {
+        if self.rng.chance(15) && self.loops < 2 {
+            // Over the elements themselves, the array changing as it goes.
+            let x = self.fresh("x");
+            self.line(&format!("for {x} in {} {{", a.name));
+            self.indent += 1;
+            self.scopes.push(vec![Var { name: x.clone(), ty: a.ty, assignable: false, len: 0 }]);
+            self.loops += 1;
+            let idx = self.index(a.len);
+            let value = self.expr(a.ty, depth - 1, true);
+            self.line(&format!("{}[{idx}] {op} {value};", a.name));
+            if self.rng.chance(30) {
+                self.log();
+            }
+            self.loops -= 1;
+            self.scopes.pop();
+            self.indent -= 1;
+            self.line("}");
+        } else if self.rng.chance(30) && self.loops < 2 {
             // Over every element, by its index.
             let i = self.fresh("i");
             self.line(&format!("for {i} in 0..{}.len() {{", a.name));
@@ -1953,6 +1970,7 @@ fn the_generator_covers_its_constructs() {
         "let (",
         "return (",
         "in 0..arr",
+        "for x",
         "] += ",
         ": [i64; ",
         ".unwrap_or(",

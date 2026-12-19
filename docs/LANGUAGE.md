@@ -1087,7 +1087,15 @@ not including `b`; **`a..=b`** includes `b`, and can end at the type's
 largest value without overflowing. `i` can't be assigned (write `_` for a
 loop that doesn't use it). If one bound is a bare number it takes the
 other's type, and a range of two bare numbers is `u64`. `break` and
-`continue` work as in `while`. Ranges are the only thing `for` goes over.
+`continue` work as in `while`.
+
+**`for x in s { .. }`** goes over the elements of a slice, a local array,
+an array field or a `List`, in order: it is `for i in 0..s.len()` with
+`let x = s[i];` first, so the length is read before each element (a
+`List` that the body pushes to or pops from is gone over as it is then)
+and each element is checked as `s[i]` is. A struct element is a
+reference, so `for o in book.orders { o.price += 1; }` changes the
+orders through a `&mut`.
 
 ```rust
 use sol::log_u64;
@@ -1105,7 +1113,12 @@ fn entrypoint() -> u64 {
     for b in 250u8..=255 {
         top += b as u64;
     }
-    log_u64(sum as u64, top, 0, 0, 0);
+    let prices = [3u64, 4, 5];
+    let mut total = 0;
+    for p in prices {
+        total += p;
+    }
+    log_u64(sum as u64, top, total, 0, 0);
     0
 }
 ```
@@ -1784,7 +1797,6 @@ Each of these is refused with an error that says so:
 
 | Feature | Error |
 |---|---|
-| `for` over anything but a range | `` `for` loops go over a range, `a..b` or `a..=b` `` |
 | enum variants with data | `` enum variants with data aren't supported yet `` |
 | `impl`, traits, generics, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
 | tuple parameters, struct values, arrays as values | `` a tuple can't be a parameter ``, `` struct values .. ``, `` `a` is an array .. `` |
@@ -1797,7 +1809,7 @@ Each of these is refused with an error that says so:
 | other methods | ``method `m` is not supported yet`` |
 
 ```rust,compile_fail
-// error: `for` loops go over a range
+// error: `u64` has no `len`
 fn entrypoint() -> u64 {
     for i in 7 {
     }
