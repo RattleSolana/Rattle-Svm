@@ -4,6 +4,10 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
 
 ## [Unreleased]
 
+### Docs
+- `docs/DESIGN-0.5.md`: the plan for 0.5.0's generics (monomorphized)
+  and structs and tuples by value, and the roadmap entry for it.
+
 ## [0.4.0] - 2026-12-19
 
 ### Renamed: rattlec

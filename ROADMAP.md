@@ -50,6 +50,11 @@ of work from here. Each step lands with tests, in small commits.
 11. **Proofs.** Run Rattle's prover on the contracts in our programs, so
     their `ensures` clauses are checked, not just written.
 
+12. **0.5.0: generics, and structs and tuples by value.** Monomorphized
+    generic functions and structs (`T::SIZE`, const parameters), and
+    values in the stack frame, passed in registers up to 4 words; the
+    design is in [`docs/DESIGN-0.5.md`](docs/DESIGN-0.5.md).
+
 ## Not planned
 
 - Mainnet deployments of the examples or the launchpad before an
