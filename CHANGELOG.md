@@ -24,6 +24,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 - An event's byte field takes a `&[u8]` of its exact length (checked when
   the program runs); before, any number was taken as an address and as
   many bytes as the field holds were logged from it.
+- A custom error is checked as the generated code resolves it: a constant
+  whose value is that `#[error]` variant's code, so a module or plain enum
+  that shadows the enum's name is refused. A shrink refund is computed
+  from the account's length after the instruction, and only made when
+  that is still the size `#[realloc]` set.
 
 ### Accounts
 - Events: `#[event] struct E { .. }` and `emit!(E { field: value, .. })`,

@@ -843,8 +843,8 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             "    let r{k} = sol::load_u64({WALK_TABLE:#x} + {});
     let p{k} = sol::load_u64({WALK_TABLE:#x} + {});
     let was{k} = sol::load_u32(r{k} + 4) as u64;
-    let now{k}: u64 = {space};
-    if now{k} < was{k} {{
+    let now{k} = sol::load_u64(r{k} + 80);
+    if now{k} < was{k} && now{k} == {space} {{
         let keep{k} = sol::rent_minimum(now{k});
         let have{k} = sol::load_u64(r{k} + 72);
         let mut back{k} = sol::rent_minimum(was{k}) - keep{k};
@@ -1190,6 +1190,65 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
         }
         if let Some((what, pos)) = found {
             return Err(Error::at(pos, what).help("an `#[instruction]` gets its accounts as its first parameter"));
+        }
+    }
+    // A custom error, as the generated check resolved it, is a constant
+    // whose value is a code of an `#[error]` enum, under the same variant
+    // name (not a module or a plain enum that shadows one).
+    {
+        use crate::ast::{Block, ExprKind, Item, Stmt};
+        fn lets(b: &Block, out: &mut Vec<(String, Pos)>) {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let { name, init, pos, .. } if name == "e" => {
+                        if let ExprKind::Path(p) = &init.kind {
+                            out.push((p.join("::"), *pos));
+                        }
+                    }
+                    Stmt::Expr(e) => {
+                        if let ExprKind::If(_, then, _) = &e.kind {
+                            lets(then, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut consts: Vec<(&str, u128)> = Vec::new();
+        fn collect<'a>(items: &'a [Item], out: &mut Vec<(&'a str, u128)>) {
+            for i in items {
+                match i {
+                    Item::Const(c) => {
+                        if let ExprKind::Int(v, _) = c.value.kind {
+                            out.push((&c.name, v));
+                        }
+                    }
+                    Item::Mod(m) => collect(m.items.as_deref().unwrap_or(&[]), out),
+                    _ => {}
+                }
+            }
+        }
+        collect(&program.items, &mut consts);
+        for item in &program.items {
+            let Item::Fn(f) = item else { continue };
+            let Some(owner) = f.name.strip_suffix("__check") else { continue };
+            let mut found = Vec::new();
+            lets(&f.body, &mut found);
+            for (full, _) in found {
+                let mut parts = full.rsplit("::");
+                let (variant, en) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let value = consts.iter().find(|c| c.0 == full).map(|c| c.1);
+                let ok = iface.error_enums.iter().any(|e| e == en)
+                    && value.is_some_and(|v| iface.errors.iter().any(|e| e.0 == variant && e.1 as u128 == v));
+                if !ok {
+                    let st = iface.structs.iter().find(|s| s.name == owner || owner.ends_with(&format!("::{}", s.name)));
+                    let pos = st
+                        .and_then(|s| s.fields.iter().find(|f| f.has_one.iter().map(|h| &h.1).chain(f.constraints.iter().map(|c| &c.1)).flatten().any(|e| e.ends_with(variant))))
+                        .map(|f| f.pos)
+                        .unwrap_or(f.pos);
+                    return Err(Error::at(pos, format!("`{full}` isn't a variant of an `#[error]` enum")));
+                }
+            }
         }
     }
     // `#[has_one(f)]`: `f` is 32 bytes. A custom error is an `#[error]`

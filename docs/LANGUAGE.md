@@ -1180,7 +1180,8 @@ rent-exempt gets the difference from `p` (another `#[signer]`
 list. A smaller one gives `p` the rent it no longer needs (the rent
 minimum for its old size, less the one for its new size; never lamports
 deposited beyond that), once the instruction has returned 0, so that a
-call of the system program during the instruction still balances.
+call of the system program during the instruction still balances; if the
+instruction resized the account again, nothing is refunded.
 `zero` zeroes the new bytes, which otherwise may hold what a shrink
 earlier in the instruction left.
 

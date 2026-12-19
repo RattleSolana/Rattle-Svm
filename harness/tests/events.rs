@@ -130,4 +130,9 @@ fn event_bytes_have_their_length_and_names_are_unique() {
     let mut read = |name: &str| (name.ends_with("a.rt") || name.ends_with("b.rt")).then(|| "#[event]\npub struct Ping { n: u64 }\n".to_string());
     let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("two events named Ping").to_string();
     assert!(e.contains("are both events named `Ping`"), "{e}");
+    // Also when one module's file is named by `#[path]`.
+    let root = "use sol::*;\nmod a;\n#[path = \"other/pings.rt\"]\nmod b;\nfn entrypoint() -> u64 {\n    emit!(a::Ping { n: 3 });\n    emit!(b::Ping { n: 4 });\n    0\n}\n";
+    let mut read = |name: &str| (name.ends_with("a.rt") || name.ends_with("pings.rt")).then(|| "#[event]\npub struct Ping { n: u64 }\n".to_string());
+    let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("two events named Ping, one by #[path]").to_string();
+    assert!(e.contains("are both events named `Ping`"), "{e}");
 }

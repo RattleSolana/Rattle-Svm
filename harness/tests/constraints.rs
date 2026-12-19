@@ -126,6 +126,12 @@ fn custom_errors_and_has_one_fields_are_checked() {
     let mut read = |name: &str| name.ends_with("limits.rt").then(|| "pub const BIG: u64 = 4294967296;\n".to_string());
     let e = rattle_svm::compile_files("main.rt", &root, &mut read, rattle_svm::Options::default()).err().expect("a constant past 2^32 as the error").to_string();
     assert!(e.contains("`limits::BIG` isn't a variant of an `#[error]` enum"), "{e}");
+    // A module that shadows the enum's name with a constant 0.
+    let shadow = SRC
+        .replace("#[error]\nenum VaultError", "mod fake {\n    pub mod VaultError {\n        pub const Locked: u64 = 0;\n    }\n}\n\n#[error]\nenum VaultError")
+        .replace("#[constraint(vault.amount != 99)]", "#[constraint(vault.amount == 12345, fake::VaultError::Locked)]");
+    let e = rattle_svm::compile(&shadow).err().expect("a shadowing module's constant as the error").to_string();
+    assert!(e.contains("`fake::VaultError::Locked` isn't a variant of an `#[error]` enum"), "{e}");
     let short = SRC.replace("authority: [u8; 32],\n    amount", "authority: [u8; 8],\n    pad: [u8; 24],\n    amount");
     let e = rattle_svm::compile(&short).err().expect("an 8-byte has_one field").to_string();
     assert!(e.contains("needs its data's `authority` to be a key"), "{e}");
