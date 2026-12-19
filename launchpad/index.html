@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rattle Launch: bonding-curve tokens on Solana devnet</title>
+<script type="importmap">
+{ "imports": {
+  "@solana/web3.js": "https://esm.sh/@solana/web3.js@1.99.0",
+  "buffer": "https://esm.sh/buffer@6.0.3"
+} }
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="mark">◆</span> Rattle Launch <span class="pill">devnet</span></div>
+  <button id="connect" class="btn">Connect wallet</button>
+</header>
+
+<main>
+  <section class="intro">
+    <h1>Launch a token on a bonding curve.</h1>
+    <p>The curve is a Solana program written in Rattle and compiled straight to sBPF by
+      <a href="https://github.com/RattleSolana/Rattle-Svm">rattle-svm</a>: no Rust compiler, no LLVM.
+      Price follows x · y = k over virtual reserves; every trade pays a 1% fee to the token's creator.
+      <a id="program-link" target="_blank" rel="noopener">View the program</a>.</p>
+  </section>
+
+  <section class="layout">
+    <aside class="card launch">
+      <h2>New token</h2>
+      <label for="name">Name</label>
+      <input id="name" maxlength="32" placeholder="Up to 32 bytes" autocomplete="off">
+      <p class="hint">Costs only the account's rent, about 0.002 SOL. 793.1M tokens go on sale; the price starts near 0.000000028 SOL.</p>
+      <button id="launch" class="btn primary" disabled>Launch</button>
+    </aside>
+
+    <section class="tokens">
+      <div class="tokens-head">
+        <h2>Launches</h2>
+        <button id="refresh" class="btn ghost">Refresh</button>
+      </div>
+      <div id="grid" class="grid"><p class="muted">Loading…</p></div>
+    </section>
+  </section>
+</main>
+
+<dialog id="detail">
+  <div class="detail">
+    <div class="detail-head">
+      <div>
+        <h2 id="d-name"></h2>
+        <p class="muted mono" id="d-key"></p>
+      </div>
+      <button class="btn ghost" id="close" aria-label="Close">✕</button>
+    </div>
+    <div class="stats">
+      <div><span>Price</span><strong id="d-price"></strong></div>
+      <div><span>Market cap</span><strong id="d-mcap"></strong></div>
+      <div><span>SOL in curve</span><strong id="d-sol"></strong></div>
+      <div><span>Sold</span><strong id="d-sold"></strong></div>
+    </div>
+    <svg id="chart" viewBox="0 0 600 220" role="img" aria-label="Price along the curve"></svg>
+    <div class="trade">
+      <div class="tabs">
+        <button class="tab active" data-side="buy">Buy</button>
+        <button class="tab" data-side="sell">Sell</button>
+      </div>
+      <label for="amount" id="amount-label">Pay (SOL)</label>
+      <input id="amount" inputmode="decimal" placeholder="0.0" autocomplete="off">
+      <p class="quote" id="quote">&nbsp;</p>
+      <button id="trade" class="btn primary" disabled>Buy</button>
+      <p class="muted" id="holding"></p>
+    </div>
+    <div class="creator" id="creator" hidden>
+      <span>Your fees: <strong id="d-fees"></strong></span>
+      <button id="claim" class="btn">Claim</button>
+    </div>
+  </div>
+</dialog>
+
+<div id="toasts" aria-live="polite"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

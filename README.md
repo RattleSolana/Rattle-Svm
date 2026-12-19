@@ -30,6 +30,41 @@ The counter program is live too, counting in an 8-byte account it owns:
 * Counter account: [`C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6`](https://explorer.solana.com/address/C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6?cluster=devnet)
 * Count 1, 2, 3: [`3Lt9P6K7…`](https://explorer.solana.com/tx/3Lt9P6K7hDGWLWFTPtRVheonK8eMUXskoKVNXLQBzmGuwmgNatWe8kBhKnSmcTxEMGiFWXkmUAkXftp12spvvt9N?cluster=devnet), [`4tvAKjhx…`](https://explorer.solana.com/tx/4tvAKjhxDhgjJ1aX8uuu9hoZEGCAxMwLax7MFnR2ZqR3wTBJ1fSskQg8pR1o9Y28BK7D1LN7Znr6EvFCTAdGTWKY?cluster=devnet), [`2b6N9BjN…`](https://explorer.solana.com/tx/2b6N9BjNCgdtgMwfytVCX1RgJSitADCScidMJzeeWFx9HRMAHZVpHodi9S3hA2mcf3e43tLFQew93rFaTF5r3SEz?cluster=devnet)
 
+## A bonding-curve launchpad, in Rattle, on devnet
+
+[`examples/bonding_curve.rt`](examples/bonding_curve.rt) launches tokens on a
+bonding curve: x · y = k over virtual reserves of 30 SOL and 1.073B tokens,
+793.1M tokens for sale, and a 1% fee for the token's creator. Real SOL moves:
+buyers pay into the curve, and sellers are paid out of it. [`launchpad/`](launchpad)
+is a web page to launch tokens and trade them with a browser wallet.
+
+* Program: [`DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre`](https://explorer.solana.com/address/DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre?cluster=devnet)
+* Launch "Rattle": [`5q1b4aBD…`](https://explorer.solana.com/tx/5q1b4aBDTysANJGQ6pfXvWM47DcjGbD2ivt6rHcjkbzTntiFNAZ4sbs3ieD6tSZvvQTJ3JJ3gpf2cVcJogXTUmGX?cluster=devnet),
+  buy for 0.5 SOL: [`43Ej6wCz…`](https://explorer.solana.com/tx/43Ej6wCzsbEtKjjGkf2iXJoecAYh7ziifHUwU1fdc8gmnWukv9aRZp4ME28XxmJgPWVXxtWnCAvF9NSTUyCfpqYd?cluster=devnet),
+  sell half: [`21YqLEYv…`](https://explorer.solana.com/tx/21YqLEYvUGVcWRp5PXDC1L56DooTh3DYgC5FhydP8xg64kxV38RTUgLUnR92Dbv27MxJqV5AvBLrseg2rz9nVWm6?cluster=devnet),
+  claim fees: [`5jATp8MJ…`](https://explorer.solana.com/tx/5jATp8MJ4PKa6TEAHfQh6q76KvcnxvrAHvi6gBaZhSH2GLL4DBvZKkpubG8GWur9pu4DfFFPbDgc3nYbYYc3Thqu?cluster=devnet)
+
+What [`harness/tests/bonding_curve.rs`](harness/tests/bonding_curve.rs) checks in Solana's VM:
+
+* **It matches a model.** Over 150 random buys and sells by three traders,
+  every token amount, every lamport paid and received, and the curve's state
+  match a reference model to the unit.
+* **The books balance.** After every trade, the curve's lamports are exactly
+  its rent plus its SOL reserves plus unclaimed fees, and tokens held equal
+  tokens sold.
+* **No free money.** k never falls, a round trip never profits, and selling
+  out refunds the excess exactly.
+* **Attacks are refused, and change nothing:** selling someone else's
+  tokens; selling without the owner's signature; a position from another
+  curve; a fake curve with the same layout; a curve passed as a position;
+  the same account twice; re-initializing a curve or a position;
+  initializing an account without its signature; buying without paying;
+  selling tokens not held or `u64::MAX`; selling while SOL sits in the
+  curve; stealing the creator's fees; bad instruction data.
+
+These tests are not an audit, and the contracts in the source haven't been
+run through Rattle's prover. Treat it as devnet software.
+
 ## A constant-product AMM, in Rattle, on devnet
 
 [`examples/amm.rt`](examples/amm.rt) is an x · y = k pool with a 0.3% fee,
@@ -85,6 +120,7 @@ fn opens(code: u64) -> bool
 * [`hello.rt`](examples/hello.rt): logs a line.
 * [`unlock.rt`](examples/unlock.rt): opens for one 8-byte code sent as
   instruction data; any other input fails with an error code.
+* [`bonding_curve.rt`](examples/bonding_curve.rt): token launches on a bonding curve; see above.
 * [`amm.rt`](examples/amm.rt): a constant-product AMM; see above.
 * [`counter.rt`](examples/counter.rt): adds 1 to a `u64` in an account, after
   checking there is one account, that it's writable, that the program owns
@@ -92,7 +128,7 @@ fn opens(code: u64) -> bool
 
 [`harness/tests/vm.rs`](harness/tests/vm.rs) compiles each example and runs it
 in Solana's VM ([litesvm](https://github.com/LiteSVM/litesvm), with mainnet's
-features). Among its 15 tests: the unlock program opens for its code and for
+features). Among its 20 tests: the unlock program opens for its code and for
 none of 10,000 random others, and the counter counts, keeps the rest of the
 account's data, refuses accounts it shouldn't touch, and leaves the account
 unchanged when it would overflow.

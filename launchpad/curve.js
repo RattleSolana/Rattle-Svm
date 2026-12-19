@@ -4,6 +4,7 @@
 import {
   Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
 } from "@solana/web3.js";
+import { Buffer } from "buffer";
 
 export const PROGRAM_ID = new PublicKey("DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre");
 export const LAMPORTS_PER_SOL = 1_000_000_000n;
