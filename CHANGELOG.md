@@ -99,6 +99,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   resolved type with the discriminator its accounts are checked for: it
   had ignored `#[discriminator(N)]`, hashed a qualified name as written,
   and could describe another module's struct of the same name.
+- lib/cpi.rt's `account` and `next_account` read a repeated account's
+  entry (8 bytes, the index of the account it repeats) as a full header,
+  so with accounts `[user, A, A]` after an `#[accounts]` struct's loading
+  account 2's owner came from the instruction data after it. `account`
+  now gives the header of the account it repeats, and `next_account`
+  aborts on one; walking steps over the short entry (`entry_after`).
 - `place op= value` evaluated the place twice: once to read it and once
   to write it, so `a[next()] += 10` (a local array, or an array field of
   a struct or account) read one element and wrote another, and an index

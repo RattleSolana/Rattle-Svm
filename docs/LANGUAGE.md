@@ -1110,9 +1110,10 @@ aborts if a check fails; in a program with instructions it doesn't
 compile, since it would load them again over the ones each instruction
 gets. Loading records each account's data length in its header (as
 `original_data_len`), as lib/cpi.rt's `accounts_ok` does, so `cpi_info`
-and `next_account` work on a loaded account's `name_info` (or `name` for
-an `Account`); `account(input, i)` walks the input and assumes no account
-is repeated.
+and `next_account` work on a loaded account's `name_info as u64` (or `name as u64` for
+an `Account`). `account(input, i)` walks the input; for an account
+passed twice it gives the header of the first, and `next_account`
+aborts rather than read a repeated account's short entry as a header.
 
 The accounts API uses the last 2 KiB of the heap (from `0x3_0000_7800`);
 the rest is the program's.
@@ -1126,6 +1127,8 @@ provides:
 | Helper | Does |
 |---|---|
 | `accounts_ok(input, count) -> bool` | exactly `count` accounts, none duplicated |
+| `account(input, i) -> u64` | account `i`'s header (for a repeated account, the first one's) |
+| `next_account(at) -> u64` | the header after the one at `at`; aborts if that account repeats an earlier one |
 | `program_id_at(input) -> u64` | the address of the program's own id |
 | `ix_data_at(input) -> u64` | the address of the instruction data |
 | `key_eq(a, b) -> bool` | two 32-byte keys are equal |

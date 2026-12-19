@@ -230,3 +230,55 @@ mod token {
         assert_eq!(balance(&t, &a), 0);
     }
 }
+
+/// A duplicate account's entry is 8 bytes, not a header: lib/cpi.rt's
+/// `account` finds the account it repeats, and `next_account` refuses to
+/// read one as a header (which would read the instruction data after it).
+#[test]
+fn duplicate_accounts_resolve_to_the_original() {
+    let root = r#"
+use sol::*;
+#[path = "../lib/cpi.rt"]
+mod cpi;
+use cpi::*;
+
+#[accounts]
+struct S { #[signer] user: Account, a: Account }
+
+#[instruction(0)]
+fn look(s: &S) -> u64 {
+    let input = s.user as u64 - 8;
+    let a = account(input, 1);
+    let dup = account(input, 2);
+    log_u64(load_u64(dup + ACC_OWNER), load_u64(a + ACC_OWNER), (dup == a) as u64, 0, 0);
+    0
+}
+
+#[instruction(1)]
+fn step(s: &S) -> u64 {
+    next_account(s.a as u64);
+    0
+}
+"#;
+    let lib = std::fs::read_to_string(format!("{}/../lib/cpi.rt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut read = |name: &str| name.ends_with("cpi.rt").then(|| lib.clone());
+    let elf = rattle_svm::compile_files("examples/dup.rt", root, &mut read, rattle_svm::Options::default()).unwrap_or_else(|e| panic!("{e}"));
+    let elf = rattle_svm::elf::write(&elf);
+    let mut svm = LiteSVM::new().with_mainnet_features();
+    let id = Address::new_unique();
+    svm.add_program(id, &elf).unwrap();
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+    let a = Address::new_unique();
+    let owner = Address::new_from_array([0x22; 32]);
+    svm.set_account(a, solana_account::Account { lamports: 1_000_000, data: vec![0; 8], owner, executable: false, rent_epoch: 0 }).unwrap();
+    let metas = vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(a, false), AccountMeta::new(a, false)];
+    let ix = Instruction { program_id: id, accounts: metas.clone(), data: vec![0] };
+    let logs = send(&mut svm, ix, &[&payer]).unwrap();
+    let want = format!("Program log: {:#x}, {:#x}, 0x1, 0x0, 0x0", u64::from_le_bytes([0x22; 8]), u64::from_le_bytes([0x22; 8]));
+    assert!(logs.contains(&want), "{logs:#?}");
+    // `next_account` from `a` reaches the duplicate and aborts.
+    let ix = Instruction { program_id: id, accounts: metas, data: vec![1] };
+    let err = send(&mut svm, ix, &[&payer]).unwrap_err();
+    assert!(err.contains("the next account is a duplicate"), "{err}");
+}

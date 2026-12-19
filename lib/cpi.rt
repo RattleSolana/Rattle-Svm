@@ -53,21 +53,49 @@ pub const ACC_GROWTH_ROOM: u64 = 10240;
 // nothing in the input, so walking the accounts uses this length instead.
 pub const ACC_ORIGINAL_LEN: u64 = 4;
 
-/// The header of the account after the one at `at`.
-pub fn next_account(at: u64) -> u64 {
+/// The entry after the one at `at`: an account's header, a duplicate's
+/// 8 bytes (its first byte the index of the account it repeats, not
+/// 0xff), or, after the last account, the instruction data's length.
+pub fn entry_after(at: u64) -> u64 {
+    if load_u8(at) != 0xff {
+        return at + 8;
+    }
     let end = at + ACC_DATA + load_u32(at + ACC_ORIGINAL_LEN) as u64 + ACC_GROWTH_ROOM;
     ((end + 7) & !7) + 8
 }
 
-/// The header of account `index`. Callers must first call `accounts_ok`,
-/// which checks there are no duplicate accounts (they have a short header)
-/// and records the lengths this walk uses.
+/// The header of the account after the one at `at`. A duplicate has no
+/// header of its own, so if the next account repeats an earlier one this
+/// aborts: `account(input, i)` finds the one it repeats.
+pub fn next_account(at: u64) -> u64 {
+    let next = entry_after(at);
+    if load_u8(next) != 0xff {
+        log("next_account: the next account is a duplicate; use account(input, i)");
+        abort();
+    }
+    next
+}
+
+/// The header of account `index`; for a duplicate, the header of the
+/// account it repeats. With `index` the number of accounts, the address
+/// of the instruction data's length. The lengths this walk uses are
+/// recorded by `accounts_ok`, or by an `#[accounts]` struct's loading.
 pub fn account(input: u64, index: u64) -> u64 {
     let mut at = input + 8;
     let mut i: u64 = 0;
     while i < index {
-        at = next_account(at);
+        at = entry_after(at);
         i += 1;
+    }
+    if index < load_u64(input) && load_u8(at) != 0xff {
+        // A duplicate: walk again to the earlier account it repeats.
+        let original = load_u8(at) as u64;
+        at = input + 8;
+        i = 0;
+        while i < original {
+            at = entry_after(at);
+            i += 1;
+        }
     }
     at
 }
@@ -84,7 +112,7 @@ pub fn accounts_ok(input: u64, count: u64) -> bool {
             return false;
         }
         store_u32(at + ACC_ORIGINAL_LEN, load_u64(at + ACC_DATA_LEN) as u32);
-        at = next_account(at);
+        at = entry_after(at);
         i += 1;
     }
     true
@@ -117,7 +145,7 @@ pub fn cpi_info(slot: u64, acc: u64) {
     store_u64(at + 16, load_u64(acc + ACC_DATA_LEN));
     store_u64(at + 24, acc + ACC_DATA);
     store_u64(at + 32, acc + ACC_OWNER);
-    store_u64(at + 40, load_u64(next_account(acc) - 8));
+    store_u64(at + 40, load_u64(entry_after(acc) - 8));
     store_u8(at + 48, load_u8(acc + ACC_IS_SIGNER));
     store_u8(at + 49, load_u8(acc + ACC_IS_WRITABLE));
     store_u8(at + 50, load_u8(acc + ACC_EXECUTABLE));
