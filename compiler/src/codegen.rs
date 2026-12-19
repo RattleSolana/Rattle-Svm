@@ -2600,41 +2600,59 @@ impl Gen {
         if !self.checks() {
             return;
         }
+        // Only what outlives a look at the loop is carried round it: the
+        // stand-ins for its own `let`s start again each time.
+        let outer = self.scopes.len();
+        while self.carry_loop(cond, body) < outer {}
+    }
+
+    /// One look at a loop: its inner loops looked at until what they
+    /// carry settles. The lowest scope that grew, or `usize::MAX`.
+    fn carry_loop(&mut self, cond: Option<&Expr>, body: &Block) -> usize {
+        let mut grew = usize::MAX;
+        if let Some(c) = cond {
+            grew = grew.min(self.carry_expr(c));
+        }
+        grew.min(self.carry_block(body))
+    }
+
+    /// An inner loop, looked at until it settles.
+    fn carry_inner(&mut self, cond: Option<&Expr>, body: &Block) -> usize {
+        let inside = self.scopes.len();
+        let mut grew = usize::MAX;
         loop {
-            let mut grew = false;
-            if let Some(c) = cond {
-                grew |= self.carry_expr(c);
-            }
-            grew |= self.carry_block(body);
-            if !grew {
-                break;
+            let g = self.carry_loop(cond, body);
+            grew = grew.min(g);
+            if g >= inside {
+                return grew;
             }
         }
     }
 
-    fn carry_block(&mut self, b: &Block) -> bool {
+    fn carry_block(&mut self, b: &Block) -> usize {
         self.scopes.push(HashMap::new());
-        let mut grew = false;
+        let mut grew = usize::MAX;
         for s in &b.stmts {
             match s {
                 Stmt::Let { name, mutable, ty, init, .. } => {
-                    grew |= self.carry_expr(init);
+                    grew = grew.min(self.carry_expr(init));
                     let t = ty.or_else(|| self.type_of(init)).unwrap_or(Type::U64);
                     let origins = if has_ref(t) || ty.is_none() { self.origins(init) } else { Vec::new() };
                     // Standing in for the local while this looks; no code.
                     self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot: 0, ty: t, mutable: *mutable, array: None, origins });
                 }
-                Stmt::Expr(e) => grew |= self.carry_expr(e),
+                Stmt::Expr(e) => grew = grew.min(self.carry_expr(e)),
             }
         }
         if let Some(e) = &b.tail {
-            grew |= self.carry_expr(e);
+            grew = grew.min(self.carry_expr(e));
             let o = self.origins(e);
             let have = self.tails.entry(b as *const Block as usize).or_default();
             for x in o {
                 if !have.contains(&x) {
                     have.push(x);
-                    grew = true;
+                    // Kept by the block, so outlives every loop.
+                    grew = 0;
                 }
             }
         }
@@ -2642,13 +2660,13 @@ impl Gen {
         grew
     }
 
-    /// Follows the assignments in `e`; whether any variable now points
-    /// into more.
-    fn carry_expr(&mut self, e: &Expr) -> bool {
-        let mut grew = false;
+    /// Follows the assignments in `e`: the lowest scope holding a variable
+    /// that now points into more, or `usize::MAX`.
+    fn carry_expr(&mut self, e: &Expr) -> usize {
+        let mut grew = usize::MAX;
         match &e.kind {
             ExprKind::Assign(place, None, v) => {
-                grew |= self.carry_expr(v);
+                grew = grew.min(self.carry_expr(v));
                 let name = match &place.kind {
                     ExprKind::Path(p) if p.len() == 1 => Some(p[0].clone()),
                     // A tuple's element.
@@ -2660,51 +2678,49 @@ impl Gen {
                 };
                 if let Some(n) = name {
                     let o = self.origins(v);
-                    if let Some(l) = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(&n)) {
+                    if let Some((i, l)) = self.scopes.iter_mut().enumerate().rev().find_map(|(i, s)| s.get_mut(&n).map(|l| (i, l))) {
                         for x in o {
                             if !l.origins.contains(&x) {
                                 l.origins.push(x);
-                                grew = true;
+                                grew = grew.min(i);
                             }
                         }
                     }
                 }
-                grew |= self.carry_expr(place);
+                grew = grew.min(self.carry_expr(place));
             }
-            ExprKind::Block(b) | ExprKind::Loop(b) => grew |= self.carry_block(b),
-            ExprKind::While(c, b) => {
-                grew |= self.carry_expr(c);
-                grew |= self.carry_block(b);
-            }
+            ExprKind::Block(b) => grew = grew.min(self.carry_block(b)),
+            ExprKind::Loop(b) => grew = grew.min(self.carry_inner(None, b)),
+            ExprKind::While(c, b) => grew = grew.min(self.carry_inner(Some(c), b)),
             ExprKind::If(c, then, els) => {
-                grew |= self.carry_expr(c);
-                grew |= self.carry_block(then);
+                grew = grew.min(self.carry_expr(c));
+                grew = grew.min(self.carry_block(then));
                 if let Some(x) = els {
-                    grew |= self.carry_expr(x);
+                    grew = grew.min(self.carry_expr(x));
                 }
             }
-            ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => grew |= self.carry_expr(x),
+            ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => grew = grew.min(self.carry_expr(x)),
             ExprKind::Binary(_, a, b) | ExprKind::Assign(a, Some(_), b) | ExprKind::Index(a, b) | ExprKind::Repeat(a, b) => {
-                grew |= self.carry_expr(a);
-                grew |= self.carry_expr(b);
+                grew = grew.min(self.carry_expr(a));
+                grew = grew.min(self.carry_expr(b));
             }
             ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => {
                 for a in args {
-                    grew |= self.carry_expr(a);
+                    grew = grew.min(self.carry_expr(a));
                 }
             }
             ExprKind::MethodCall(r, _, args) => {
-                grew |= self.carry_expr(r);
+                grew = grew.min(self.carry_expr(r));
                 for a in args {
-                    grew |= self.carry_expr(a);
+                    grew = grew.min(self.carry_expr(a));
                 }
             }
             ExprKind::StructLit(_, fields) => {
                 for (_, a) in fields {
-                    grew |= self.carry_expr(a);
+                    grew = grew.min(self.carry_expr(a));
                 }
             }
-            ExprKind::Return(Some(x)) => grew |= self.carry_expr(x),
+            ExprKind::Return(Some(x)) => grew = grew.min(self.carry_expr(x)),
             _ => {}
         }
         grew

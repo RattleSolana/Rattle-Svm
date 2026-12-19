@@ -65,6 +65,18 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   (the rent and clock sysvars, `sha256`'s slice) is checked, when it is
   compiled, to reach no more bytes than the region made for it; a test
   holds those sizes to the runtime's `Rent` and `Clock`.
+- Following assignments round a loop didn't always end, as the entry above
+  said it would: a variable declared inside the loop starts again each
+  time it is looked at, so assigning it anything that points into the
+  frame (`let mut w = P { .. }; w = same(w);`) counted as growing every
+  time, and the compiler never finished. Only what outlives a look at the
+  loop now counts: its variables from before the loop, and what its
+  blocks give. A loop inside it is looked at until it settles, counting
+  what outlives one look at that inner loop, so a reference carried
+  round an inner loop through an outer loop's own variable is still
+  followed. Found by the differential generator's new generic calls;
+  tested failing first, with programs that must still be refused through
+  one and two inner loops.
 
 ### Optimizer
 - Slots are private one by one, not a whole frame at a time. A function

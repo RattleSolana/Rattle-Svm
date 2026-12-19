@@ -1232,3 +1232,37 @@ fn long_loop_carried_chains_are_refused() {
     let took = start.elapsed();
     assert!(took < std::time::Duration::from_secs(5), "200 links took {took:?}");
 }
+
+/// A variable declared inside a loop and then assigned settles: what it
+/// points into is kept between the looks at the loop, not started again.
+#[test]
+fn loop_local_assignments_settle() {
+    let types = "use sol::*;\n#[repr(C)]\nstruct P { x: u64, y: u64 }\nfn same(a: P) -> P { a }\n";
+    let within = |src: &str| -> Result<(), String> {
+        let src = src.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(rattlec::compile(&src).map(|_| ()).map_err(|e| e.render()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("still compiling after 10s"))
+    };
+    let fine = [
+        "fn entrypoint() -> u64 { let mut i = 0u64; loop { if i >= 2 { break; } i += 1; let mut w = P { x: 1, y: 2 }; w = same(w); } i }",
+        "fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; let mut q = P { x: 3, y: 4 }; let mut s = 0u64; for k in 0..2 { let mut r = &mut p; r = &mut q; s += r.x + k; } s }",
+        "fn entrypoint() -> u64 { let mut s = 0u64; while s < 9 { let mut r = P::at(0x3_0000_0000); for k in 0..3 { let mut w = P { x: k, y: 0 }; w = same(w); r = P::at(0x3_0000_0010); s += w.x + r.y; } s += 1; } s }",
+    ];
+    for src in fine {
+        within(&format!("{types}{src}")).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+    // `r` starts again each time round, so `o` never holds `&mut p`.
+    let fresh = "fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let mut o = P::at(0x3_0000_0000); let mut i = 0u64; while i < 2 { let mut r = P::at(0x3_0000_0000); o = r; r = &mut p; r.x = i; i += 1; } o }\nfn entrypoint() -> u64 { f().x }";
+    within(&format!("{types}{fresh}")).unwrap_or_else(|e| panic!("{e}"));
+    // Round an inner loop it doesn't start again: then it does.
+    let inner = "fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let mut o = P::at(0x3_0000_0000); let mut i = 0u64; while i < 2 { let mut r = P::at(0x3_0000_0000); let mut j = 0u64; while j < 2 { o = r; r = &mut p; j += 1; } i += 1; } o }\nfn entrypoint() -> u64 { f().x }";
+    let e = within(&format!("{types}{inner}")).expect_err("compiles");
+    assert!(e.contains("returns a reference into `p`"), "{e}");
+    // And one more loop out, through two of them.
+    let deeper = "fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let mut o = P::at(0x3_0000_0000); for a in 0..2 { let mut r = P::at(0x3_0000_0000); for b in 0..2 { let mut q = P::at(0x3_0000_0000); for c in 0..2 { o = r; r = q; q = &mut p; } } } o }\nfn entrypoint() -> u64 { f().x }";
+    let e = within(&format!("{types}{deeper}")).expect_err("compiles");
+    assert!(e.contains("returns a reference into `p`"), "{e}");
+}
