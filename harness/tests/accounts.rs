@@ -679,3 +679,47 @@ fn apply(a: &Apply, delta: i64, small: i8, wide: i128) -> u64 {
     let e = send(&mut s, vec![AccountMeta::new(ledger, false)], ix(i64::MIN, -1, 0)).unwrap_err().0;
     assert!(!e.contains("Custom("), "{e}");
 }
+
+/// Two `#[accounts]` structs of one name in different modules: each
+/// instruction gets its own struct's checks and seeds, and the IDL its
+/// accounts.
+#[test]
+fn same_named_account_structs_stay_apart() {
+    let src = r#"use sol::*;
+mod a {
+    #[accounts]
+    pub struct Ctx {
+        #[signer] user: Account,
+    }
+}
+mod b {
+    #[accounts]
+    pub struct Ctx {
+        #[signer] user: Account,
+        #[seeds("vault", user, args.seed)] #[writable] vault: Account,
+    }
+}
+#[instruction(0)]
+fn take(x: &b::Ctx, seed: u64) -> u64 { 0 }
+#[instruction(1)]
+fn other(x: &a::Ctx) -> u64 { 0 }
+"#;
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let user = s.user.pubkey();
+    let seed = 77u64;
+    let (right, _) = Address::find_program_address(&[b"vault", user.as_ref(), &seed.to_le_bytes()], &s.id);
+    // The address the seeds give when the argument reads as empty.
+    let (empty, _) = Address::find_program_address(&[b"vault", user.as_ref(), b""], &s.id);
+    for k in [right, empty] {
+        s.svm.set_account(k, Account { lamports: 1_000_000_000, data: vec![], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    }
+    let data = [vec![0u8], seed.to_le_bytes().to_vec()].concat();
+    let e = send(&mut s, vec![AccountMeta::new(user, true), AccountMeta::new(empty, false)], data.clone()).unwrap_err().0;
+    assert!(e.contains("Custom(2008)"), "{e}");
+    send(&mut s, vec![AccountMeta::new(user, true), AccountMeta::new(right, false)], data).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let take = &json[json.find("\"take\"").unwrap()..json.find("\"other\"").unwrap()];
+    assert!(take.contains("\"vault\"") && take.contains(r#"{ "arg": "seed" }"#), "{json}");
+}

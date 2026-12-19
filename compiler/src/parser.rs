@@ -50,7 +50,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
         if !p.top_helpers {
             src.push_str(&accounts::helpers(false));
         }
-        src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.structs, &p.interface.errors)?);
+        src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors)?);
         items.extend(p.generated(&src, pos)?);
     }
     Ok(Program { items, interface: p.interface, files: Vec::new() })
@@ -79,12 +79,14 @@ struct Parser {
     matches: usize,
     /// Errors in items already skipped, to report with any later ones.
     errors: Vec<Error>,
+    /// The inline modules the parser is in, outermost first.
+    mod_path: Vec<String>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
         let enums = scan_enums(&tokens);
-        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new() }
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new() }
     }
 
     fn is_enum(&self, name: &str) -> bool {
@@ -372,7 +374,10 @@ impl Parser {
                 return Ok(Some(Item::Mod(ModDef { name, items: None, path, public, pos })));
             }
             self.expect_punct("{")?;
-            let items = self.items(true)?;
+            self.mod_path.push(name.clone());
+            let items = self.items(true);
+            self.mod_path.pop();
+            let items = items?;
             self.expect_punct("}")?;
             return Ok(Some(Item::Mod(ModDef { name, items: Some(items), path, public, pos })));
         }
@@ -721,7 +726,9 @@ impl Parser {
             }
         }
         src.push_str(&accounts::expand(&name, public, &fields, pos)?);
-        self.interface.structs.push(accounts::AccStruct { name, fields });
+        // Known by its path in the file: `b::Ctx` in `mod b { .. }`.
+        let full = self.mod_path.iter().chain([&name]).cloned().collect::<Vec<_>>().join("::");
+        self.interface.structs.push(accounts::AccStruct { name: full, fields });
         let mut items = self.generated(&src, pos)?;
         let first = items.remove(0);
         self.pending.extend(items);

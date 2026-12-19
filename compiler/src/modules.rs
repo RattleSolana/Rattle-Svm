@@ -91,6 +91,17 @@ fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> R
     collect(&mut modules, files, read, root.items, Vec::new(), None, &root_dir)?;
     let mut program = resolve(modules)?;
     program.interface = files.interface.clone();
+    crate::accounts::check(&program)?;
+    // The dispatcher lists the instruction arguments for seeds only when
+    // some struct's seeds use them.
+    let arg_seeds = program.interface.structs.iter().any(|s| !crate::accounts::arg_seeds(&s.fields).is_empty());
+    for item in &mut program.items {
+        if let crate::ast::Item::Const(c) = item {
+            if c.name == "__RATTLE_ARG_SEEDS" {
+                c.value.kind = crate::ast::ExprKind::Int(arg_seeds as u128, Some(crate::ast::Type::U64));
+            }
+        }
+    }
     // Relative to the root file's directory, so that a panic message
     // never carries where the files were on the machine that built them.
     let dir = match files.names[0].rfind('/') {
@@ -159,7 +170,11 @@ fn collect(
                         let file = load_file(files, read, m, dir)?;
                         let dir = dir_of(&files.names[file as usize]);
                         let tokens = crate::lexer::lex_file(&files.sources[file as usize], file)?;
-                        let parsed = crate::parser::parse(tokens)?;
+                        let mut parsed = crate::parser::parse(tokens)?;
+                        // Its structs by their paths from the root.
+                        for s in &mut parsed.interface.structs {
+                            s.name = format!("{}::{}", child_path.join("::"), s.name);
+                        }
                         files.interface.extend(parsed.interface);
                         (parsed.items, dir)
                     }

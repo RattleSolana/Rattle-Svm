@@ -103,13 +103,28 @@ pub fn arg_seeds(fields: &[AccField]) -> Vec<String> {
 }
 
 /// Where a struct's address derivations work, just past the loaded struct:
-/// the seeds' (pointer, length) pairs, the derived address and bump, and
-/// the table of instruction arguments used as seeds.
-fn seed_scratch(fields: &[AccField]) -> (u64, u64, u64) {
+/// the seeds' (pointer, length) pairs, then the derived address and bump.
+fn seed_scratch(fields: &[AccField]) -> (u64, u64) {
     let (_, program_id) = layout(fields);
     let scratch = (STRUCT_AT + program_id + 8).div_ceil(8) * 8;
-    let out_at = scratch + 16 * 16;
-    (scratch, out_at, out_at + 40)
+    (scratch, scratch + 16 * 16)
+}
+
+/// At most this many of an instruction's arguments can be seeds: the
+/// dispatcher lists the first ones at `ARG_DIR`.
+pub const MAX_ARG_SEEDS: u64 = 16;
+
+/// The instruction's arguments, for seeds: a count, then for each its
+/// name's `arg_hash`, where it is in the instruction data and its size.
+pub const ARG_DIR: u64 = WALK_TABLE - 8 - 24 * MAX_ARG_SEEDS;
+
+/// An argument's name as the dispatcher lists it: 31 bits of FNV-1a.
+pub fn arg_hash(name: &str) -> u64 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.bytes() {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    (h & 0x7fff_ffff) as u64
 }
 
 /// Who must own an account.
@@ -384,9 +399,9 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         format!("({})", (0..4).map(|i| format!("sol::load_u64({at} + {}) == {:#x}", i * 8, w[i])).collect::<Vec<_>>().join(" && "))
     };
     // Seeds and the derived address go just past the struct.
-    let (scratch, out_at, arg_table) = seed_scratch(fields);
+    let (scratch, out_at) = seed_scratch(fields);
     let args = arg_seeds(fields);
-    if fields.iter().any(|f| f.seeds.is_some()) && arg_table + 16 * args.len() as u64 > WALK_TABLE {
+    if fields.iter().any(|f| f.seeds.is_some()) && out_at + 40 > ARG_DIR {
         return Err(Error::at(pos, format!("`{name}` has too many accounts to also derive addresses")));
     }
     let mut second = String::new();
@@ -443,8 +458,14 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
                     Seed::Str(text) => (format!("\"{text}\".as_ptr()"), text.len().to_string()),
                     Seed::Account(n) => (format!("a{} + 8", index(n, "`#[seeds(..)]`")?), "32".to_string()),
                     Seed::Arg(n) => {
-                        let j = args.iter().position(|a| a == n).unwrap() as u64;
-                        (format!("sol::load_u64({:#x})", arg_table + 16 * j), format!("sol::load_u64({:#x})", arg_table + 16 * j + 8))
+                        // Found by name among the arguments the dispatcher
+                        // listed for this instruction.
+                        let e = format!("e{k}_{i}");
+                        second.push_str(&format!(
+                            "    let mut {e}: u64 = 0;\n    let mut j{e}: u64 = 0;\n    while j{e} < sol::load_u64({ARG_DIR:#x}) && j{e} < {MAX_ARG_SEEDS} {{\n        if sol::load_u64({ARG_DIR:#x} + 8 + j{e} * 24) == {:#x} {{\n            {e} = {ARG_DIR:#x} + 8 + j{e} * 24;\n        }}\n        j{e} = j{e} + 1;\n    }}\n    if {e} == 0 {{\n        sol::log(\"{who}: the instruction has no argument `{n}` for its seeds\");\n        return 2008;\n    }}\n",
+                            arg_hash(n)
+                        ));
+                        (format!("sol::load_u64({e} + 8)"), format!("sol::load_u64({e} + 16)"))
                     }
                 };
                 second.push_str(&format!("    sol::store_u64({:#x}, {ptr});\n    sol::store_u64({:#x}, {len});\n", scratch + 16 * i as u64, scratch + 16 * i as u64 + 8));
@@ -520,14 +541,18 @@ fn arg(t: Type, at: &str) -> Option<(u64, String)> {
 }
 
 /// The entry point that dispatches to the `#[instruction(N)]` functions.
-pub fn dispatcher(instrs: &[Instr], structs: &[AccStruct], errors: &[(String, u64)]) -> Result<String, Error> {
+pub fn dispatcher(instrs: &[Instr], errors: &[(String, u64)]) -> Result<String, Error> {
     for (i, a) in instrs.iter().enumerate() {
         if let Some(b) = instrs[..i].iter().find(|b| b.tag == a.tag) {
             return Err(Error::at(a.pos, format!("`{}` and `{}` are both instruction {}", b.name, a.name, a.tag)));
         }
     }
     let mut s = String::from(
-        "#[repr(C)]
+        "/// Set when some `#[accounts]` struct's seeds use instruction
+/// arguments: the dispatcher then lists them at `ARG_DIR`.
+const __RATTLE_ARG_SEEDS: u64 = 0;
+
+#[repr(C)]
 struct __RattleKey {
     key: [u8; 32],
 }
@@ -565,17 +590,20 @@ fn entrypoint(input: u64) -> u64 {
             places.push((pname.clone(), size, n));
             size += n;
         }
-        // Where the arguments the accounts' seeds use are.
-        let short = ins.accounts.rsplit("::").next().unwrap_or(&ins.accounts);
-        if let Some(st) = structs.iter().find(|s| s.name == short) {
-            let table = seed_scratch(&st.fields).2;
-            for (j, a) in arg_seeds(&st.fields).iter().enumerate() {
-                let Some((_, off, n)) = places.iter().find(|p| &p.0 == a) else {
-                    return Err(Error::at(ins.pos, format!("`{}`: the seeds of `{short}` use `args.{a}`, which this instruction doesn't take", ins.name)));
-                };
-                checks.push_str(&format!("        sol::store_u64({:#x}, data + {off});\n        sol::store_u64({:#x}, {n});\n", table + 16 * j as u64, table + 16 * j as u64 + 8));
-            }
+        // The arguments, by name, for seeds that use them (`check` makes
+        // sure each one a struct's seeds use is listed).
+        let listed: Vec<&(String, u64, u64)> = places.iter().take(MAX_ARG_SEEDS as usize).collect();
+        checks.push_str(&format!("        if __RATTLE_ARG_SEEDS != 0 {{\n            sol::store_u64({ARG_DIR:#x}, {});\n", listed.len()));
+        for (j, (pname, off, n)) in listed.iter().enumerate() {
+            let at = ARG_DIR + 8 + 24 * j as u64;
+            checks.push_str(&format!(
+                "            sol::store_u64({at:#x}, {:#x});\n            sol::store_u64({:#x}, data + {off});\n            sol::store_u64({:#x}, {n});\n",
+                arg_hash(pname),
+                at + 8,
+                at + 16
+            ));
         }
+        checks.push_str("        }\n");
         let call_args = if reads.is_empty() { String::new() } else { format!(", {}", reads.join(", ")) };
         s.push_str(&format!(
             "    if tag == {} {{
@@ -633,6 +661,57 @@ fn json_type(t: crate::ast::FieldTy) -> String {
     }
 }
 
+/// An instruction's `#[accounts]` struct: the one its first parameter's
+/// type resolves to, by its path from the root.
+pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> Option<&'a AccStruct> {
+    let f = program.items.iter().find_map(|i| match i {
+        crate::ast::Item::Fn(f) if f.name == ins.name => Some(f),
+        _ => None,
+    })?;
+    let Type::Struct(full, _) = f.params.first()?.ty else { return None };
+    program.interface.structs.iter().find(|s| s.name == full)
+}
+
+/// The checks of the interface that need the whole program, its modules
+/// resolved.
+pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
+    let iface = &program.interface;
+    // Each argument a struct's seeds use, with its type: one per struct.
+    let mut arg_types: Vec<(String, String, Type)> = Vec::new();
+    for ins in &iface.instructions {
+        let Some(st) = instruction_struct(program, ins) else { continue };
+        let used = arg_seeds(&st.fields);
+        for a in &used {
+            let Some(k) = ins.args.iter().position(|p| &p.0 == a) else {
+                return Err(Error::at(ins.pos, format!("`{}`: the seeds of `{}` use `args.{a}`, which this instruction doesn't take", ins.name, st.name)));
+            };
+            if k as u64 >= MAX_ARG_SEEDS {
+                return Err(Error::at(ins.pos, format!("`{}`: `{a}` is a seed, and only the first {MAX_ARG_SEEDS} arguments can be", ins.name)));
+            }
+            let t = ins.args[k].1;
+            match arg_types.iter().find(|x| x.0 == st.name && &x.1 == a) {
+                Some((_, _, t0)) if *t0 != t => {
+                    return Err(Error::at(
+                        ins.pos,
+                        format!("`{}`: `args.{a}` in the seeds of `{}` is a `{}` here and a `{}` in another instruction; give it one type", ins.name, st.name, t.name(), t0.name()),
+                    ));
+                }
+                Some(_) => {}
+                None => arg_types.push((st.name.clone(), a.clone(), t)),
+            }
+        }
+        if !used.is_empty() {
+            let listed = &ins.args[..ins.args.len().min(MAX_ARG_SEEDS as usize)];
+            for (i, a) in listed.iter().enumerate() {
+                if let Some(b) = listed[..i].iter().find(|b| arg_hash(&b.0) == arg_hash(&a.0)) {
+                    return Err(Error::at(ins.pos, format!("`{}`: rename `{}` or `{}`: their names hash alike", ins.name, a.0, b.0)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The IDL of a program, as docs/IDL.md describes it.
 pub fn idl(program: &crate::ast::Program, name: &str) -> String {
     use crate::ast::Item;
@@ -647,8 +726,7 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
     let mut out = format!("{{\n  \"idl\": \"rattle/0.1\",\n  \"name\": {},\n  \"instructions\": [", json_str(name));
     let mut data_types: Vec<String> = Vec::new();
     for (k, ins) in iface.instructions.iter().enumerate() {
-        let short = ins.accounts.rsplit("::").next().unwrap_or(&ins.accounts);
-        let fields = iface.structs.iter().find(|s| s.name == short).map(|s| s.fields.clone()).unwrap_or_default();
+        let fields = instruction_struct(program, ins).map(|s| s.fields.clone()).unwrap_or_default();
         out.push_str(if k == 0 { "\n" } else { ",\n" });
         out.push_str(&format!("    {{\n      \"name\": {},\n      \"discriminator\": {},\n      \"accounts\": [", json_str(&ins.name), ins.tag));
         for (j, f) in fields.iter().enumerate() {

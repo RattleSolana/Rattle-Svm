@@ -50,6 +50,17 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   refuses Token-2022 accounts with extensions, which the checks don't
   inspect (a permanent delegate, transfer fees and hooks,
   non-transferable mints); the language reference now says so.
+- With two `#[accounts]` structs of one name in different modules
+  (`a::Ctx`, `b::Ctx`), the dispatcher and the IDL found a struct by its
+  short name, so an instruction taking `&b::Ctx` could get `a::Ctx`'s
+  table of seed arguments: an `args.x` seed then read as empty and
+  `#[seeds("vault", user, args.seed)]` accepted one address for every
+  `seed`, and the IDL listed `a::Ctx`'s accounts. Structs are now known
+  by their full module path; the dispatcher lists an instruction's
+  arguments by name (only in programs whose seeds use arguments) and a
+  struct's checks find each one there; a compile-time check makes sure
+  every instruction using the struct takes each such argument, with one
+  type for each across instructions.
 
 ### Compiler
 - Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with
