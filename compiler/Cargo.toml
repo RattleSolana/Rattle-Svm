@@ -1,0 +1,16 @@
+[package]
+name = "rattle-svm"
+version = "0.1.0"
+edition = "2021"
+description = "A compiler from Rattle to Solana sBPF v3 programs"
+license = "Apache-2.0"
+
+[lib]
+name = "rattle_svm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rattle-svm"
+path = "src/main.rs"
+
+[dependencies]
