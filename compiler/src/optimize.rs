@@ -21,7 +21,11 @@
 //!    knows about its stack slots across calls and stores elsewhere.
 //! 3. **Constant folding**: an operation on known values becomes a load of
 //!    the result, and a conditional jump on known values becomes a jump or
-//!    nothing, so checks that can't fail disappear; and a jump to a
+//!    nothing, so checks that can't fail disappear. Ranges count too: a
+//!    value loaded as a byte is below 256, and after a load or store
+//!    through an address succeeds that address is below 2^36 (every mapped
+//!    region ends below 2^35), so adding a small constant to it can't
+//!    overflow and its check goes. A jump to a
 //!    conditional jump whose outcome is already known goes straight on.
 //! 4. **Stack slots in straight-line code**: a load of a slot just stored
 //!    becomes a move of what was stored.
@@ -41,7 +45,8 @@
 //!    normalized only to be tested is tested directly; and a value loaded
 //!    into one register only to be copied to another is loaded into the
 //!    other; a conditional jump over an unconditional one becomes the
-//!    opposite conditional jump.
+//!    opposite conditional jump; and an address computed only for the next
+//!    load or store, `add a, K`, moves into its offset.
 //! 7. **Functions no call reaches** from the entry point go, such as those
 //!    whose every call the code generator inlined.
 //!
@@ -249,6 +254,36 @@ fn removable(n: &Node) -> bool {
     }
 }
 
+/// After a load or store at `base + off` that didn't fail, the address is
+/// in a mapped region, and every region ends below 2^35 (the input region,
+/// the highest, starts at 2^34 and holds at most a few GiB). With `off <= 0`
+/// the address can't have wrapped around past zero into the read-only
+/// region there, so `base` is below 2^35 + 2^15 < 2^36. (With `off > 0` it
+/// could have, so nothing is learned.)
+fn accessed(st: &mut State, base: Reg, off: i16) {
+    if base != R10 && off <= 0 {
+        st.narrow(base, (0, 36));
+    }
+}
+
+/// Whether a comparison of a value in `a` with the constant `b` always
+/// goes one way, from the value's range.
+fn by_range(op: u8, a: Range, b: u64) -> Option<bool> {
+    let max = if a.1 >= 64 { u64::MAX } else { (1u64 << a.1) - 1 };
+    match op {
+        0x30 if a.0 >= b => Some(true),   // jge
+        0x30 if max < b => Some(false),
+        0xa0 if a.0 >= b => Some(false),  // jlt
+        0xa0 if max < b => Some(true),
+        0x20 if a.0 > b => Some(true),    // jgt
+        0x20 if max <= b => Some(false),
+        0xb0 if a.0 > b => Some(false),   // jle
+        0xb0 if max <= b => Some(true),
+        0x10 | 0x50 if b < a.0 || b > max => Some(op == 0x50), // jeq, jne
+        _ => None,
+    }
+}
+
 /// A memory access at a constant address `base + off`, where another
 /// register holds a constant close enough, goes through that register with
 /// an adjusted offset, so the base's own constant may become unused. The
@@ -426,25 +461,92 @@ enum Val {
     Copy(Reg),
 }
 
+/// What is known of a value's size: at least `.0`, and below 2^`.1`.
+type Range = (u64, u8);
+const ANY: Range = (0, 64);
+
+fn bitlen(v: u64) -> u8 {
+    64 - v.leading_zeros() as u8
+}
+
+/// The range of an ALU result from those of its operands (`b` and, for an
+/// immediate operand, its value), or `ANY`. Only operations that can't wrap
+/// within the given sizes narrow it.
+fn alu_range(op: u8, a: Range, b: Range, imm: Option<u64>) -> Range {
+    match op {
+        OP_ADD if a.1 < 63 && b.1 < 63 => (a.0 + b.0, a.1.max(b.1) + 1),
+        // A mask with the top bit clear bounds the result; one that only
+        // clears low bits (-2^k) rounds down, keeping the size.
+        OP_AND => match imm {
+            Some(m) if m >> 63 == 0 => (0, a.1.min(bitlen(m))),
+            Some(m) if (!m).wrapping_add(1).is_power_of_two() => (a.0 & m, a.1),
+            Some(_) => (0, a.1),
+            None => (0, a.1.min(b.1)),
+        },
+        OP_OR | OP_XOR => (0, a.1.max(b.1)),
+        OP_RSH => match imm {
+            Some(k) if k < 64 => (a.0 >> k, a.1.saturating_sub(k as u8)),
+            _ => (0, a.1),
+        },
+        OP_LSH => match imm {
+            Some(k) if (a.1 as u64) + k <= 64 => (a.0 << k, a.1 + k as u8),
+            _ => ANY,
+        },
+        _ => ANY,
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct State {
     regs: [Val; 11],
+    /// Each register's range, when it isn't a known constant.
+    ranges: [Range; 11],
     /// Stack slots, by offset from r10, whose contents are known.
     slots: Vec<(i16, Val)>,
 }
 
 impl State {
     fn new() -> State {
-        State { regs: [Val::Unknown; 11], slots: Vec::new() }
+        State { regs: [Val::Unknown; 11], ranges: [ANY; 11], slots: Vec::new() }
+    }
+
+    /// What is known of `r`'s size.
+    fn range(&self, r: Reg) -> Range {
+        match self.constant(r) {
+            Some(c) => (c, bitlen(c)),
+            None => match self.regs[r as usize] {
+                Val::Copy(s) => self.ranges[s as usize],
+                _ => self.ranges[r as usize],
+            },
+        }
+    }
+
+    /// `r` and every register holding the same value are within `range`.
+    fn narrow(&mut self, r: Reg, range: Range) {
+        let o = self.original(r);
+        for x in 0..11u8 {
+            if x == o || self.regs[x as usize] == Val::Copy(o) {
+                let old = self.ranges[x as usize];
+                self.ranges[x as usize] = (old.0.max(range.0), old.1.min(range.1));
+            }
+        }
     }
 
     /// `r` gets a new value: forget it, and every copy of it.
     fn write(&mut self, r: Reg, v: Val) {
-        for x in self.regs.iter_mut() {
-            if *x == Val::Copy(r) {
-                *x = Val::Unknown;
+        // Copies of r keep its old value, and so its range.
+        let old = self.range(r);
+        for x in 0..11 {
+            if self.regs[x] == Val::Copy(r) {
+                self.regs[x] = Val::Unknown;
+                self.ranges[x] = old;
             }
         }
+        self.ranges[r as usize] = match v {
+            Val::Const(c) => (c, bitlen(c)),
+            Val::Copy(s) => self.range(s),
+            Val::Unknown => ANY,
+        };
         self.slots.retain(|(_, x)| *x != Val::Copy(r));
         self.regs[r as usize] = match v {
             Val::Copy(s) if s == r => Val::Unknown,
@@ -491,7 +593,12 @@ impl State {
             }
         }
         let slots = self.slots.iter().filter(|s| other.slots.contains(s)).copied().collect();
-        State { regs, slots }
+        let mut ranges = [ANY; 11];
+        for (r, range) in ranges.iter_mut().enumerate() {
+            let (a, b) = (self.range(r as Reg), other.range(r as Reg));
+            *range = (a.0.min(b.0), a.1.max(b.1));
+        }
+        State { regs, ranges, slots }
     }
 
     fn slot(&self, off: i16) -> Option<Val> {
@@ -829,7 +936,11 @@ impl Optimizer {
                     return;
                 }
                 n.insn = i;
+                let b = if is_reg_form(i.opc) { st.range(i.src) } else { (imm64(i.imm), bitlen(imm64(i.imm))) };
+                let imm = (!is_reg_form(i.opc)).then(|| imm64(i.imm));
+                let range = alu_range(op, st.range(i.dst), b, imm);
                 st.write(i.dst, Val::Unknown);
+                st.ranges[i.dst as usize] = range;
             }
             _ if i.opc == sbpf::LDDW => {
                 let v = (i.imm as u32 as u64) | ((n.hi.unwrap().imm as u32 as u64) << 32);
@@ -868,13 +979,16 @@ impl Optimizer {
                 i.src = st.original(i.src);
                 rebase(st, &mut i.src, &mut i.off);
                 n.insn = i;
+                accessed(st, i.src, i.off);
                 st.write(i.dst, Val::Unknown);
+                st.ranges[i.dst as usize] = (0, [32, 16, 8, 64][((i.opc & 0x18) >> 3) as usize]);
             }
             STX => {
                 i.src = st.original(i.src);
                 i.dst = st.original(i.dst);
                 rebase(st, &mut i.dst, &mut i.off);
                 n.insn = i;
+                accessed(st, i.dst, i.off);
                 if i.opc == sbpf::STXDW && i.dst == R10 {
                     st.store_slot(i.off, i.src);
                 } else if !private {
@@ -908,10 +1022,14 @@ impl Optimizer {
                             n.dead = true;
                         }
                     }
-                    _ => {
-                        i.dst = st.original(i.dst);
-                        n.insn = i;
-                    }
+                    _ => match (!is_reg_form(i.opc)).then(|| by_range(op, st.range(i.dst), imm64(i.imm))).flatten() {
+                        Some(true) => n.insn = Insn::new(sbpf::JA, 0, 0, 0, 0),
+                        Some(false) => n.dead = true,
+                        None => {
+                            i.dst = st.original(i.dst);
+                            n.insn = i;
+                        }
+                    },
                 }
             }
             _ => {}
@@ -1262,6 +1380,34 @@ impl Optimizer {
                     self.nodes[k + 2].dead = true;
                     changed = true;
                     k += 3;
+                    continue;
+                }
+            }
+            // An address computed only for the next load or store,
+            // `add a, K; ldx d, [a+off]`, goes in its offset,
+            // `ldx d, [a+off+K]`: the same address.
+            if k + 1 < e {
+                let (n0, n1) = (self.nodes[k], self.nodes[k + 1]);
+                let a = n0.insn.dst;
+                let base = match class(n1.insn.opc) {
+                    LDX => Some(n1.insn.src),
+                    STX if n1.insn.src != a => Some(n1.insn.dst),
+                    _ => None,
+                };
+                let off = n1.insn.off as i64 + n0.insn.imm as i64;
+                let a_dead = (class(n1.insn.opc) == LDX && n1.insn.dst == a)
+                    || self.live_out(k + 1, s, e, &live_in) & (1u128 << a) == 0;
+                if n0.insn.opc == sbpf::ADD64_K
+                    && a != R10
+                    && base == Some(a)
+                    && i16::try_from(off).is_ok()
+                    && into[k + 1] == 0
+                    && a_dead
+                {
+                    self.nodes[k + 1].insn.off = off as i16;
+                    self.nodes[k].dead = true;
+                    changed = true;
+                    k += 2;
                     continue;
                 }
             }
