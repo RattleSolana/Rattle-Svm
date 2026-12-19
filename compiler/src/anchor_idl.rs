@@ -200,10 +200,12 @@ pub fn from_idl(own: &str, address: &str, version: &str) -> Result<String, Strin
             .iter()
             .map(|f| obj(vec![("name", f.get("name").clone()), ("type", anchor_type(f.get("type")))]))
             .collect();
-        types.push(obj(vec![
-            ("name", s(&ev_name)),
-            ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))])),
-        ]));
+        let ty = obj(vec![("name", s(&ev_name)), ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))]))]);
+        // An event that is also an argument is already there, as the same
+        // Borsh struct.
+        if !types.iter().any(|x| x.text() == ty.text()) {
+            types.push(ty);
+        }
     }
 
     let errors: Vec<Json> = own

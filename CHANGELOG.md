@@ -31,6 +31,8 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 - Audit I3: the arguments `check` counted for seeds, and checked for name
   hash collisions, were the first 16 arguments, where the dispatcher lists
   the first 16 that can be seeds; both now use the dispatcher's list.
+- Audit I2: a struct that is both an `#[event]` and an argument was listed
+  twice in the Anchor IDL's `types`; it is listed once.
 
 ### Language
 - Instruction arguments beyond integers and `bool`, in Borsh's layout:

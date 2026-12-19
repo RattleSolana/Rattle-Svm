@@ -117,3 +117,12 @@ fn argument_types() {
         assert!(compact.contains(want), "{want}\n{text}");
     }
 }
+
+/// Audit I2: a struct that is an `#[event]` and an argument is one type.
+#[test]
+fn an_event_that_is_an_argument_is_one_type() {
+    let src = "use sol::*;\n#[accounts]\nstruct A {}\n#[event]\nstruct Moved { amount: u64 }\n#[instruction(0)]\nfn f(a: &A, m: &Moved) -> u64 { emit!(Moved { amount: m.amount }); 0 }\n";
+    let text = rattlec::anchor_idl_files("p.rt", src, &mut |_| None, "p", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin").unwrap();
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(compact.matches(r#""name":"Moved","type":"#).count(), 1, "{text}");
+}
