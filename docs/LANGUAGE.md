@@ -1,0 +1,499 @@
+# The language rattle-svm compiles
+
+rattle-svm compiles a subset of [Rattle](https://github.com/anthropics/rattle)'s
+Rust dialect to Solana sBPF v3. This page says exactly what that subset is.
+Anything not described here is not supported yet.
+
+Every example in a `rust` block on this page is compiled by the test suite
+(`compiler/tests/language_doc.rs`), and every `rust,compile_fail` block must
+fail with the error its first line names. So the examples can't drift from
+the compiler.
+
+- [A program](#a-program)
+- [Lexical structure](#lexical-structure)
+- [Items](#items)
+- [Types](#types)
+- [Expressions](#expressions)
+- [Statements and blocks](#statements-and-blocks)
+- [Checked arithmetic](#checked-arithmetic)
+- [Builtins](#builtins)
+- [Cross-program calls](#cross-program-calls)
+- [What the prover reads and rattle-svm sets aside](#what-the-prover-reads-and-rattle-svm-sets-aside)
+- [Limits](#limits)
+- [What isn't supported yet](#what-isnt-supported-yet)
+
+## A program
+
+A program is one `.rt` file. It needs an entry point: a function marked
+`#[entrypoint]`, or else a function named `entrypoint`. The entry point takes
+the address of Solana's input region, or nothing, and returns a `u64`: `0` for
+success, anything else for a custom program error with that code.
+
+```rust
+#![dialect(Rust)]
+use sol::log;
+
+#[entrypoint]
+fn main(input: u64) -> u64 {
+    log("hello from Rattle");
+    0
+}
+```
+
+```rust,compile_fail
+// error: the entry point must be
+#[entrypoint]
+fn main(input: u64) -> u8 {
+    0
+}
+```
+
+## Lexical structure
+
+**Comments**: `// line` and `/* block */`; block comments nest.
+
+**Names**: ASCII letters, digits and `_`, not starting with a digit.
+
+**Integer literals**: decimal, `0x` hex, `0o` octal or `0b` binary, with `_`
+separators, and an optional type suffix: `255u8`, `0xffff_u16`, `1_000u64`.
+A literal without a suffix takes its type from its context, and is a `u64`
+when the context doesn't say.
+
+**Character literals**: `'a'`, `'\n'`, `'\0'`, `'\\'`, `'\''`, each the
+character's code as an integer.
+
+**String literals**: `"text"` and byte strings `b"text"`, with the escapes
+`\n`, `\t`, `\0`, `\\`, `\"`, `\'` and `\xNN` (one byte). Strings are UTF-8 as
+written; `\xNN` can make any byte.
+
+```rust
+use sol::{log, log_u64};
+
+fn entrypoint() -> u64 {
+    let a = 0xff_u8;
+    let b = 0b1010u64;
+    let c = 1_000_000u64;
+    let d = 'A' as u64;
+    log("tabs\tand\nnew lines");
+    log(b"raw \xff bytes");
+    log_u64(a as u64, b, c, d, 0);
+    0
+}
+```
+
+## Items
+
+A file holds functions, constants and `use` declarations. `pub` is accepted
+and ignored, since a program is one file.
+
+**Functions** take up to five words of arguments (see [Types](#types) for
+how many words each type takes) and return at most one word. Functions may be
+declared in any order and may call themselves.
+
+```rust
+fn square(x: u64) -> u64 {
+    x * x
+}
+
+fn sum_of_squares(a: u64, b: u64) -> u64 {
+    square(a) + square(b)
+}
+
+fn entrypoint() -> u64 {
+    if sum_of_squares(3, 4) == 25 { 0 } else { 1 }
+}
+```
+
+**Constants** are integer expressions evaluated at compile time, from
+literals, other constants, casts and `+ - * / % & | ^ << >>`. They must fit
+their type.
+
+```rust
+const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
+const FEE: u64 = LAMPORTS_PER_SOL / 100 * 3;
+const MASK: u8 = 0xf0 | 0x0f;
+
+fn entrypoint() -> u64 {
+    if FEE == 30_000_000 && MASK == 255 { 0 } else { 1 }
+}
+```
+
+```rust,compile_fail
+// error: doesn't fit
+const TOO_BIG: u8 = 256;
+
+fn entrypoint() -> u64 {
+    0
+}
+```
+
+**`use`** brings builtins from the `sol` module into scope, singly, as a
+group, or all of them: `use sol::log;`, `use sol::{log, log_u64};`,
+`use sol::*;`. Without `use`, call them by path: `sol::log("hi")`. A function
+of the program with the same name as a builtin takes precedence.
+
+## Types
+
+| Type | Words | Values |
+|---|---|---|
+| `u8`, `u16`, `u32`, `u64` | 1 | unsigned integers of that width |
+| `usize` | 1 | another name for `u64` |
+| `bool` | 1 | `true`, `false` |
+| `&str` | 2 | a UTF-8 string: an address and a length |
+| `&[u8]` | 2 | a byte slice: an address and a length |
+| `()` | 0 | no value |
+
+There are no signed integers, `u128`, structs, arrays, tuples or references
+other than `&str` and `&[u8]` yet.
+
+`&str` and `&[u8]` values come from string literals. A literal is a `&[u8]`
+where one is expected, and a `&str` otherwise.
+
+```rust
+use sol::log;
+
+fn first_byte(bytes: &[u8]) -> u8 {
+    bytes[0]
+}
+
+fn entrypoint() -> u64 {
+    let greeting: &str = "hi";
+    log(greeting);
+    if first_byte(b"Rattle") == 'R' as u8 && greeting.len() == 2 { 0 } else { 1 }
+}
+```
+
+## Expressions
+
+From lowest to highest precedence, as in Rust:
+
+| Operators | Associativity |
+|---|---|
+| `=` `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | right |
+| `\|\|` | left |
+| `&&` | left |
+| `==` `!=` `<` `<=` `>` `>=` | don't chain |
+| `\|` | left |
+| `^` | left |
+| `&` | left |
+| `<<` `>>` | left |
+| `+` `-` | left |
+| `*` `/` `%` | left |
+| `as` | left |
+| unary `!`, `&` | prefix |
+| calls, method calls, indexing | postfix |
+
+**Arithmetic** (`+ - * / %`) takes two integers of the same type and gives
+that type, [checked](#checked-arithmetic). **Bitwise** `& | ^` take two
+integers, or two `bool`s, of the same type. **Shifts** `<< >>` take an
+integer of any width on the right; `<<` drops the bits shifted past the
+type's width, as in Rust.
+
+**Comparisons** take two integers or two `bool`s of the same type and give a
+`bool`. `&&` and `||` short-circuit: the right side runs only when it decides
+the result.
+
+**`!`** negates a `bool`, or flips every bit of an integer. **Unary `-`** is
+an error: every integer is unsigned. **`&expr`** is accepted and is the value
+itself, since the only references are `&str` and `&[u8]`.
+
+**`as`** converts between integer widths and from `bool` to integers.
+Narrowing keeps the low bits, as in Rust.
+
+```rust
+use sol::log_u64;
+
+fn entrypoint() -> u64 {
+    let big: u64 = 0x1234_5678;
+    let low = big as u8;            // 0x78
+    let flags = 0b1100u8 ^ 0b1010;  // 0b0110
+    let shifted = 0xffu8 << 4;      // 0xf0: bits past 8 are dropped
+    let yes = true as u64;          // 1
+    let all = !0u16;                // 0xffff
+    log_u64(low as u64, flags as u64, shifted as u64, yes, all as u64);
+    0
+}
+```
+
+**Methods** on integers: `a.wrapping_add(b)`, `a.wrapping_sub(b)` and
+`a.wrapping_mul(b)` wrap at the type's width instead of aborting, and
+`a.min(b)` and `a.max(b)` give the smaller or larger. Both operands have the
+same type. On `&str` and `&[u8]`: `s.len()` is the length in bytes, and
+`s.as_ptr()` is the address of the first byte.
+
+**Indexing** `s[i]` reads byte `i` of a `&str` or `&[u8]` as a `u8`; `i` is a
+`usize`, and an index past the end aborts.
+
+```rust
+use sol::log_u64;
+
+fn entrypoint() -> u64 {
+    let a = 250u8;
+    let wrapped = a.wrapping_add(10);    // 4
+    let under = 3u8.wrapping_sub(5);     // 254
+    let smaller = 7u64.min(3);           // 3
+    let word = b"sol";
+    log_u64(wrapped as u64, under as u64, smaller, word.len(), word[2] as u64);
+    0
+}
+```
+
+**`if`** is an expression: with an `else`, both branches give the same type.
+**`while cond { }`** and **`loop { }`** are statements; `break` and `continue`
+apply to the innermost loop. A `{ }` block is an expression whose value is
+its last expression without a `;`.
+
+```rust
+fn collatz_steps(start: u64) -> u64 {
+    let mut n = start;
+    let mut steps: u64 = 0;
+    while n != 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+        steps += 1;
+    }
+    steps
+}
+
+fn first_power_of_two_above(limit: u64) -> u64 {
+    let mut p: u64 = 1;
+    loop {
+        if p > limit {
+            break;
+        }
+        p *= 2;
+    }
+    p
+}
+
+fn entrypoint() -> u64 {
+    let ok = collatz_steps(27) == 111 && first_power_of_two_above(1000) == 1024;
+    if ok { 0 } else { 1 }
+}
+```
+
+**`return`** leaves the function early, with a value if it returns one.
+
+## Statements and blocks
+
+`let name = expr;`, `let name: Type = expr;`, `let mut name = expr;`. A
+variable can be assigned only if it is `mut`. Names follow block scope, and
+an inner `let` may shadow an outer one.
+
+An expression statement ends with `;`, except `if`, `while`, `loop` and
+block expressions used as statements, which don't need one, as in Rust.
+
+```rust
+fn entrypoint() -> u64 {
+    let x = 5u64;
+    let mut total = 0u64;
+    {
+        let x = x * 2; // shadows the outer x inside this block
+        total += x;
+    }
+    total += x;
+    if total == 15 { 0 } else { 1 }
+}
+```
+
+```rust,compile_fail
+// error: is not `mut`
+fn entrypoint() -> u64 {
+    let x = 1u64;
+    x = 2;
+    0
+}
+```
+
+## Checked arithmetic
+
+As in Rattle's Rust dialect, arithmetic never silently wraps. When an
+operation's result doesn't fit its type, the program logs where it happened
+and aborts, and the transaction fails with no changes. In plain Rattle these
+are proof obligations, so a proved program never reaches them.
+
+| Operation | Aborts when | Logs |
+|---|---|---|
+| `a + b` | the sum exceeds the type's maximum | `panicked at L:C: attempt to add with overflow` |
+| `a - b` | `b > a` | `panicked at L:C: attempt to subtract with overflow` |
+| `a * b` | the product exceeds the type's maximum | `panicked at L:C: attempt to multiply with overflow` |
+| `a / b` | `b == 0` | `panicked at L:C: attempt to divide by zero` |
+| `a % b` | `b == 0` | `panicked at L:C: attempt to calculate the remainder with a divisor of zero` |
+| `a << b` | `b` ≥ the type's width | `panicked at L:C: attempt to shift left with overflow` |
+| `a >> b` | `b` ≥ the type's width | `panicked at L:C: attempt to shift right with overflow` |
+| `s[i]` | `i ≥ s.len()` | `panicked at L:C: index out of bounds` |
+
+`L:C` is the line and column of the operator (or of `[`). Compound
+assignments check the same way. Casts, bitwise operators and `wrapping_*`
+never abort.
+
+```rust
+use sol::log_u64;
+
+fn entrypoint() -> u64 {
+    let a = 200u8;
+    let b = a.wrapping_add(100); // 44, no abort
+    log_u64(b as u64, 0, 0, 0, 0);
+    // let c = a + 100;          // would log "panicked at ...: attempt to add with overflow"
+    0
+}
+```
+
+## Builtins
+
+Builtins live in the `sol` module. Each maps to an sBPF instruction or to one
+of the runtime's syscalls.
+
+| Builtin | Does | Maps to |
+|---|---|---|
+| `log(s: &str or &[u8])` | logs `Program log: s` | `sol_log_` |
+| `log_u64(a, b, c, d, e: u64)` | logs the five values in hex | `sol_log_64_` |
+| `log_pubkey(addr: u64)` | logs the 32-byte key at `addr` in base 58 | `sol_log_pubkey` |
+| `abort()` | stops the program; the transaction fails | `abort` |
+| `load_u8/u16/u32/u64(addr: u64) -> uN` | reads memory, little-endian | `ldxb/h/w/dw` |
+| `store_u8/u16/u32/u64(addr: u64, value: uN)` | writes memory, little-endian | `stxb/h/w/dw` |
+| `slot() -> u64` | the current slot, from the clock sysvar | `sol_get_clock_sysvar` |
+| `memcpy(to, from, len: u64)` | copies `len` bytes | `sol_memcpy_` |
+| `memcmp(a, b, len, out: u64)` | compares `len` bytes; writes 0 as an `i32` at `out` when equal | `sol_memcmp_` |
+| `invoke_signed(ix, infos, n_infos, seeds, n_seeds: u64) -> u64` | calls another program | `sol_invoke_signed_c` |
+| `create_program_address(seeds, n, program, out: u64) -> u64` | derives a program address | `sol_create_program_address` |
+| `try_find_program_address(seeds, n, program, out, bump_out: u64) -> u64` | finds a program address and its bump | `sol_try_find_program_address` |
+
+Builtins returning `u64` from syscalls return the runtime's status: `0` for
+success. Memory is checked by the VM: a load or store outside a mapped region,
+or a store to read-only memory, fails the transaction.
+
+The memory a program can reach:
+
+| Region | Address | Access |
+|---|---|---|
+| Read-only data (string literals) | `0x0` | read |
+| The program's code | `0x1_0000_0000` | none |
+| The stack | `0x2_0000_0000` | the compiler's own |
+| The heap, 32 KiB | `0x3_0000_0000` | read and write |
+| The input: accounts and instruction data | `0x4_0000_0000` (the entry point's `input`) | read; write to writable accounts |
+
+```rust
+use sol::{load_u64, store_u64, log_u64};
+
+const HEAP: u64 = 0x3_0000_0000;
+
+fn entrypoint(input: u64) -> u64 {
+    let accounts = load_u64(input);
+    store_u64(HEAP, accounts + 1);
+    log_u64(load_u64(HEAP), 0, 0, 0, 0);
+    0
+}
+```
+
+## Cross-program calls
+
+[`lib/cpi.rt`](../lib/cpi.rt) is a block of helpers to copy into a program
+(rattle-svm compiles one file at a time, so there are no modules yet). It
+lays out the C-ABI structures that `invoke_signed` takes in the heap, and
+provides:
+
+| Helper | Does |
+|---|---|
+| `accounts_ok(input, count) -> bool` | exactly `count` accounts, none duplicated |
+| `program_id_at(input) -> u64` | the address of the program's own id |
+| `ix_data_at(input) -> u64` | the address of the instruction data |
+| `key_eq(a, b) -> bool` | two 32-byte keys are equal |
+| `cpi_info(slot, acc)` | fills account info `slot` from the account at `acc` |
+| `cpi_meta(slot, key, writable, signer)` | fills account meta `slot` |
+| `cpi_seed(slot, addr, len)` | fills signer seed `slot` |
+| `cpi_call(program, n_metas, data_len, n_infos, n_seeds) -> u64` | calls the program, signing with the seeds if any |
+| `cpi_find_address(n_seeds, program)` | finds a program address and appends its bump as a seed |
+
+[`examples/cpi.rt`](../examples/cpi.rt) transfers SOL and creates an account
+at a program address; [`examples/token.rt`](../examples/token.rt) creates an
+SPL token mint and mints and transfers tokens.
+
+## What the prover reads and rattle-svm sets aside
+
+rattle-svm reads the same file that Rattle's prover reads. It accepts and
+ignores what only the prover needs:
+
+- inner attributes, such as `#![dialect(Rust)]` and `#![targets("x86_64-linux")]`;
+- outer attributes other than `#[entrypoint]`, such as `#[total]` and
+  `#[never_panics]`;
+- `requires { .. }` and `ensures [name] { .. }` clauses, which are written in
+  AnTT and may use its symbols (`≡`, `→`, `ℕ`, `x'`, ...);
+- `ghost { .. };` items and statements, and `prove! { .. };` statements.
+
+```rust
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+#[total]
+#[never_panics]
+fn add(x: u64, y: u64) -> u64
+    requires { x + y < 2 ^ 64 }
+    ensures sum { result ≡ x + y }
+{
+    prove! { x ≤ x + y };
+    x + y
+}
+
+fn entrypoint() -> u64 {
+    if add(2, 3) == 5 { 0 } else { 1 }
+}
+```
+
+rattle-svm doesn't check these clauses: they say what the prover would
+check, and a program compiled by rattle-svm alone has only its tests behind
+it.
+
+## Limits
+
+- At most five words of arguments per function and per call.
+- A function returns at most one word, so not a `&str` or `&[u8]`.
+- Each function's locals and temporaries fit in its 4 KiB stack frame.
+- A function's code spans at most 32,767 instructions, the reach of a jump.
+- A program is at most 65,536 instructions, sBPF's limit.
+
+```rust,compile_fail
+// error: at most five words
+fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    a + b + c + d + e + f
+}
+
+fn entrypoint() -> u64 {
+    0
+}
+```
+
+## What isn't supported yet
+
+Each of these is refused with an error that says so:
+
+| Feature | Error |
+|---|---|
+| `for` loops | `` `for` loops are not supported yet; use `while` `` |
+| `match` | `` `match` is not supported yet; use `if` `` |
+| macros such as `println!` | ``macro `println!` is not supported`` |
+| references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |
+| other types | ``type `T` is not supported yet`` |
+| unary minus | `unsigned integers can't be negated` |
+| other methods | ``method `m` is not supported yet`` |
+
+```rust,compile_fail
+// error: `for` loops are not supported yet
+fn entrypoint() -> u64 {
+    for i in 0..3 {
+    }
+    0
+}
+```
+
+```rust,compile_fail
+// error: type `i64` is not supported yet
+fn entrypoint() -> u64 {
+    let x: i64 = 1;
+    0
+}
+```
+
+Also not supported yet: signed integers, `u128`, structs, enums, arrays,
+tuples, closures, traits, generics, modules across files, and `unsafe`.
+[ROADMAP.md](../ROADMAP.md) says what comes next.

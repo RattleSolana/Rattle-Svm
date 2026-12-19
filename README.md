@@ -231,6 +231,10 @@ unchanged when it would overflow.
 
 ## What it compiles today
 
+The full reference, with an example of every feature, is
+[docs/LANGUAGE.md](docs/LANGUAGE.md). In short:
+
+
 * Functions, calls between them, recursion; `const` items.
 * `u8`, `u16`, `u32`, `u64`, `bool`, `&str`, `&[u8]`.
 * `let`, `let mut`, assignment and compound assignment, `if`/`else`,
