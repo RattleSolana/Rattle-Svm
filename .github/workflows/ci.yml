@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  compiler:
+    name: Compiler tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - name: Compile every example
+        run: for f in examples/*.rt; do cargo run -q -- build "$f" -o "/tmp/$(basename "$f" .rt).so"; done
+
+  vm:
+    name: Programs in Solana's VM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the VM harness
+        working-directory: harness
+        run: cargo test --release --locked
+
+  wasm:
+    name: WebAssembly build matches native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node playground/test.mjs
