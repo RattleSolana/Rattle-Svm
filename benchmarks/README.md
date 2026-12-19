@@ -77,6 +77,7 @@ the counter are in [`results.json`](results.json) at each commit.
 | Before `u128`: the division in Rattle, one bit per iteration | 7,056 | 14,712 |
 | `u128` in the compiler | 987 | 13,368 |
 | Optimizer: stack slots in registers, dead code | 987 | 13,360 |
+| Optimizer: copy and constant propagation, constant folding | 777 | 11,216 |
 
 ## Same behaviour, checked
 

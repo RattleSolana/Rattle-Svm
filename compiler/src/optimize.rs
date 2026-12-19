@@ -10,11 +10,20 @@
 //!    calls. A load or store of such a slot becomes a register move. A
 //!    function whose stack address escapes (`slot()`, long argument lists)
 //!    or that uses r6..r9 itself keeps its slots.
-//! 2. **Dead code**: instructions whose results are never used.
+//! 2. **Copy and constant propagation**, within straight-line code: a use of
+//!    a register that holds a copy of another uses the original, and one
+//!    that holds a known constant uses an immediate operand.
+//! 3. **Constant folding**: an operation on known values becomes a load of
+//!    the result, and a conditional jump on known values becomes a jump or
+//!    nothing, so checks that can't fail are skipped.
+//! 4. **Dead code**: instructions whose results are never used, and moves
+//!    of a register to itself.
 //!
-//! Dead code goes until none is left. Nothing here reorders memory
+//! Steps 2 to 4 repeat until nothing changes. Nothing here reorders memory
 //! accesses, removes a store, a call, or an instruction that can fail (a
 //! division by a register, a load or store outside the stack).
+
+use std::collections::HashSet;
 
 use crate::codegen::Output;
 use crate::sbpf::{self, Insn, Reg};
@@ -42,9 +51,21 @@ const JMP: u8 = 0x05;
 const LDX: u8 = 0x01;
 const STX: u8 = 0x03;
 
+const OP_ADD: u8 = 0x00;
+const OP_SUB: u8 = 0x10;
+const OP_MUL: u8 = 0x20;
 const OP_DIV: u8 = 0x30;
+const OP_OR: u8 = 0x40;
+const OP_AND: u8 = 0x50;
+const OP_LSH: u8 = 0x60;
+const OP_RSH: u8 = 0x70;
 const OP_MOD: u8 = 0x90;
+const OP_XOR: u8 = 0xa0;
 const OP_MOV: u8 = 0xb0;
+
+const J_JA: u8 = 0x00;
+const J_CALL: u8 = 0x80;
+const J_EXIT: u8 = 0x90;
 
 fn is_reg_form(opc: u8) -> bool {
     opc & 0x08 != 0
@@ -60,6 +81,63 @@ fn is_exit(i: &Insn) -> bool {
 
 fn is_ja(i: &Insn) -> bool {
     i.opc == sbpf::JA
+}
+
+/// A conditional jump.
+fn is_cond(i: &Insn) -> bool {
+    class(i.opc) == JMP && !matches!(i.opc & 0xf0, J_JA | J_CALL | J_EXIT)
+}
+
+/// The value an immediate operand stands for: it is sign-extended.
+fn imm64(imm: i32) -> u64 {
+    imm as i64 as u64
+}
+
+/// The immediate for `v`, if one can say it.
+fn as_imm(v: u64) -> Option<i32> {
+    let i = v as i64;
+    (i >= i32::MIN as i64 && i <= i32::MAX as i64).then_some(i as i32)
+}
+
+/// The result of an ALU operation, or `None` if it would fail.
+fn alu(op: u8, a: u64, b: u64) -> Option<u64> {
+    Some(match op {
+        OP_ADD => a.wrapping_add(b),
+        OP_SUB => a.wrapping_sub(b),
+        OP_MUL => a.wrapping_mul(b),
+        OP_DIV => a.checked_div(b)?,
+        OP_MOD => a.checked_rem(b)?,
+        OP_OR => a | b,
+        OP_AND => a & b,
+        OP_LSH => a.wrapping_shl(b as u32),
+        OP_RSH => a.wrapping_shr(b as u32),
+        OP_XOR => a ^ b,
+        OP_MOV => b,
+        _ => return None,
+    })
+}
+
+/// Whether a conditional jump is taken.
+fn taken(op: u8, a: u64, b: u64) -> Option<bool> {
+    Some(match op {
+        0x10 => a == b,
+        0x20 => a > b,
+        0x30 => a >= b,
+        0x50 => a != b,
+        0xa0 => a < b,
+        0xb0 => a <= b,
+        _ => return None,
+    })
+}
+
+/// Whether an ALU operation with immediate `v` is valid and means the same.
+fn imm_ok(op: u8, v: u64) -> bool {
+    match op {
+        OP_LSH | OP_RSH => v < 64,
+        OP_DIV | OP_MOD => v != 0 && as_imm(v).is_some(),
+        OP_ADD | OP_SUB | OP_MUL | OP_OR | OP_AND | OP_XOR | OP_MOV => as_imm(v).is_some(),
+        _ => false,
+    }
 }
 
 fn bit(r: Reg) -> u16 {
@@ -115,6 +193,17 @@ fn removable(n: &Node) -> bool {
     }
 }
 
+/// A load of the constant `v` into `dst`.
+fn load_const(dst: Reg, v: u64) -> (Insn, Option<Insn>) {
+    match as_imm(v) {
+        Some(imm) => (Insn::new(sbpf::MOV64_K, dst, 0, 0, imm), None),
+        None => (
+            Insn::new(sbpf::LDDW, dst, 0, 0, v as u32 as i32),
+            Some(Insn::new(0, 0, 0, 0, (v >> 32) as u32 as i32)),
+        ),
+    }
+}
+
 pub fn optimize(out: &mut Output) {
     let mut nodes = Vec::new();
     let mut node_at = vec![usize::MAX; out.text.len() + 1];
@@ -150,6 +239,10 @@ pub fn optimize(out: &mut Output) {
     }
     for _ in 0..20 {
         let mut changed = false;
+        for (s, e) in opt.ranges(&starts) {
+            changed |= opt.propagate(s, e);
+        }
+        changed |= opt.compact(&mut starts, &mut entry);
         for (s, e) in opt.ranges(&starts) {
             changed |= opt.dead_code(s, e);
         }
@@ -192,6 +285,56 @@ pub fn optimize(out: &mut Output) {
 
 struct Optimizer {
     nodes: Vec<Node>,
+}
+
+/// What a register is known to hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Val {
+    Unknown,
+    Const(u64),
+    /// The same value as another register.
+    Copy(Reg),
+}
+
+struct State([Val; 11]);
+
+impl State {
+    fn new() -> State {
+        State([Val::Unknown; 11])
+    }
+
+    /// `r` gets a new value: forget it, and every copy of it.
+    fn write(&mut self, r: Reg, v: Val) {
+        for x in self.0.iter_mut() {
+            if *x == Val::Copy(r) {
+                *x = Val::Unknown;
+            }
+        }
+        self.0[r as usize] = match v {
+            Val::Copy(s) if s == r => Val::Unknown,
+            v => v,
+        };
+    }
+
+    /// The constant a register holds, if known.
+    fn constant(&self, r: Reg) -> Option<u64> {
+        match self.0[r as usize] {
+            Val::Const(c) => Some(c),
+            Val::Copy(s) => match self.0[s as usize] {
+                Val::Const(c) => Some(c),
+                _ => None,
+            },
+            Val::Unknown => None,
+        }
+    }
+
+    /// The register holding the same value as `r` that has held it longest.
+    fn original(&self, r: Reg) -> Reg {
+        match self.0[r as usize] {
+            Val::Copy(s) => s,
+            _ => r,
+        }
+    }
 }
 
 impl Optimizer {
@@ -267,6 +410,146 @@ impl Optimizer {
                 }
                 _ => {}
             }
+        }
+    }
+
+    // ------------------------------------------------------ propagation
+
+    /// Nodes that start straight-line code: function starts, jump targets,
+    /// and whatever follows an unconditional jump or an exit.
+    fn leaders(&self, s: usize, e: usize) -> HashSet<usize> {
+        let mut set = HashSet::new();
+        set.insert(s);
+        for k in 0..self.nodes.len() {
+            let n = &self.nodes[k];
+            if n.dead {
+                continue;
+            }
+            if let Some(t) = n.target {
+                set.insert(t);
+            }
+            if k >= s && k < e && (is_ja(&n.insn) || is_exit(&n.insn)) {
+                set.insert(k + 1);
+            }
+        }
+        set
+    }
+
+    fn propagate(&mut self, s: usize, e: usize) -> bool {
+        let leaders = self.leaders(s, e);
+        let mut st = State::new();
+        let mut changed = false;
+        for k in s..e {
+            if self.nodes[k].dead {
+                continue;
+            }
+            if leaders.contains(&k) {
+                st = State::new();
+            }
+            let before = (self.nodes[k].insn, self.nodes[k].hi);
+            self.propagate_one(k, &mut st);
+            let n = &self.nodes[k];
+            if n.dead || (n.insn, n.hi) != before {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn propagate_one(&mut self, k: usize, st: &mut State) {
+        let n = &mut self.nodes[k];
+        let mut i = n.insn;
+        match class(i.opc) {
+            ALU64 => {
+                let op = i.opc & 0xf0;
+                if is_reg_form(i.opc) {
+                    match st.constant(i.src) {
+                        Some(c) if imm_ok(op, c) => {
+                            i = Insn::new((i.opc & !0x08) | 0x07, i.dst, 0, 0, as_imm(c).unwrap());
+                        }
+                        _ => i.src = st.original(i.src),
+                    }
+                }
+                // What the result is, if known.
+                let b = if is_reg_form(i.opc) { st.constant(i.src) } else { Some(imm64(i.imm)) };
+                let a = if op == OP_MOV { Some(0) } else { st.constant(i.dst) };
+                let folded = match (a, b) {
+                    (Some(a), Some(b)) => alu(op, a, b),
+                    _ => None,
+                };
+                if let Some(v) = folded {
+                    if st.constant(i.dst) == Some(v) && st.0[i.dst as usize] == Val::Const(v) {
+                        n.dead = true;
+                        return;
+                    }
+                    let (insn, hi) = load_const(i.dst, v);
+                    n.insn = insn;
+                    n.hi = hi;
+                    st.write(i.dst, Val::Const(v));
+                    return;
+                }
+                if op == OP_MOV && is_reg_form(i.opc) {
+                    if i.src == i.dst || st.0[i.dst as usize] == Val::Copy(i.src) {
+                        n.dead = true;
+                        return;
+                    }
+                    n.insn = i;
+                    st.write(i.dst, Val::Copy(i.src));
+                    return;
+                }
+                n.insn = i;
+                st.write(i.dst, Val::Unknown);
+            }
+            _ if i.opc == sbpf::LDDW => {
+                let v = (i.imm as u32 as u64) | ((n.hi.unwrap().imm as u32 as u64) << 32);
+                if st.0[i.dst as usize] == Val::Const(v) {
+                    n.dead = true;
+                    return;
+                }
+                let (insn, hi) = load_const(i.dst, v);
+                n.insn = insn;
+                n.hi = hi;
+                st.write(i.dst, Val::Const(v));
+            }
+            LDX => {
+                i.src = st.original(i.src);
+                n.insn = i;
+                st.write(i.dst, Val::Unknown);
+            }
+            STX => {
+                i.src = st.original(i.src);
+                i.dst = st.original(i.dst);
+                n.insn = i;
+            }
+            JMP if is_call(&i) => {
+                for r in 0..=5 {
+                    st.write(r, Val::Unknown);
+                }
+            }
+            JMP if is_cond(&i) => {
+                let op = i.opc & 0xf0;
+                if is_reg_form(i.opc) {
+                    match st.constant(i.src).and_then(as_imm) {
+                        Some(imm) => i = Insn::new(i.opc & !0x08, i.dst, 0, i.off, imm),
+                        None => i.src = st.original(i.src),
+                    }
+                }
+                let b = if is_reg_form(i.opc) { st.constant(i.src) } else { Some(imm64(i.imm)) };
+                match (st.constant(i.dst), b) {
+                    (Some(a), Some(b)) if taken(op, a, b).is_some() => {
+                        if taken(op, a, b).unwrap() {
+                            n.insn = Insn::new(sbpf::JA, 0, 0, 0, 0);
+                        } else {
+                            n.dead = true;
+                        }
+                    }
+                    _ => {
+                        i.dst = st.original(i.dst);
+                        n.insn = i;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
