@@ -13,6 +13,9 @@ use crate::ast::*;
 use crate::error::{Error, Pos};
 use crate::lexer::{Tok, Token};
 
+/// Keywords a statement can start with, for suggestions on misspellings.
+const KEYWORDS: [&str; 12] = ["return", "let", "mut", "if", "else", "while", "loop", "break", "continue", "const", "struct", "match"];
+
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
     let mut p = Parser { tokens, i: 0 };
     let items = p.items(false)?;
@@ -109,6 +112,11 @@ impl Parser {
                 e.help(format!("Rattle has no `{q}{q}`; write `x {q}= 1`"))
             }
             (Tok::Eof, _) => e.help("a closing `}` or `)` may be missing"),
+            // A misspelt keyword reads as a name followed by something a
+            // name can't be followed by: `retrn 0`, `whlie x < 3 {`.
+            (_, Some(Tok::Ident(w))) if crate::error::closest(w, KEYWORDS).is_some() => {
+                e.help(format!("`{w}` isn't a keyword; did you mean `{}`?", crate::error::closest(w, KEYWORDS).unwrap()))
+            }
             _ if wanted == "`;`" => e.help("end the previous statement with `;`"),
             _ => e,
         }

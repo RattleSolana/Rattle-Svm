@@ -168,6 +168,8 @@ fn errors_show_the_line_and_suggest() {
         ("fn entrypoint() -> u64 {\n    println!(\"hi\");\n    0\n}", "sol::log"),
         ("#[repr(C)] struct C { count: u64 }\nfn entrypoint() -> u64 {\n    C::at(0).cuont\n}", "did you mean `count`?"),
         ("mod m { pub fn helper() -> u64 { 1 } }\nfn entrypoint() -> u64 {\n    m::helpr()\n}", "did you mean `helper`?"),
+        ("fn entrypoint() -> u64 {\n    retrn 0\n}", "did you mean `return`?"),
+        ("fn entrypoint() -> u64 {\n    let mut i: u64 = 0;\n    whlie i < 3 { i += 1; }\n    i\n}", "did you mean `while`?"),
     ];
     for (src, want) in cases {
         let e = render(src);
