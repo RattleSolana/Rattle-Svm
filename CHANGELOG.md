@@ -4,6 +4,8 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
 ### Security
 - `#[mint]` accepted any token-program account of at least 82 bytes, so a
   165-byte token account passed, its owner field (chosen by whoever
