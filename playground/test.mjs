@@ -63,6 +63,13 @@ const modOk = !modErr.ok && /^src\/util\.rt:3:1: /.test(modErr.error);
 console.log(`${modOk ? "ok  " : "FAIL"} errors in a module name its file: ${modErr.error}`);
 if (!modOk) failed++;
 
+// Deep nesting: an error past the limit, a program within it, never a trap.
+const deepErr = compiler.compile(`fn entrypoint() -> u64 { ${"(".repeat(100000)}1${")".repeat(100000)} }`);
+const deepOk = compiler.compile(`fn entrypoint() -> u64 { ${"(".repeat(250)}1${")".repeat(250)} }`);
+const nestOk = !deepErr.ok && /nested too deeply/.test(deepErr.error) && deepOk.ok;
+console.log(`${nestOk ? "ok  " : "FAIL"} deep nesting: an error past the limit, compiles within it`);
+if (!nestOk) failed++;
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

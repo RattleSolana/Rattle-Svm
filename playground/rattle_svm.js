@@ -17,12 +17,24 @@
 // "lib/cpi.rt:12:5: message".
 
 export async function loadCompiler(wasmBytes) {
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-  const x = instance.exports;
+  // Compiled once; instantiated again if the compiler ever traps, because a
+  // trap leaves an instance's memory in an unknown state.
+  const module = await WebAssembly.compile(wasmBytes);
+  let x = new WebAssembly.Instance(module, {}).exports;
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   // Runs `entry` over `input`, copied into wasm memory, and decodes the result.
-  function run(entry, input) {
+  function run(name, input) {
+    try {
+      return runOnce(x[name], input);
+    } catch (e) {
+      if (!(e instanceof WebAssembly.RuntimeError)) throw e;
+      x = new WebAssembly.Instance(module, {}).exports;
+      return { ok: false, error: `the compiler stopped unexpectedly (${e.message}); please report this program` };
+    }
+  }
+
+  function runOnce(entry, input) {
     const ptr = x.alloc(input.length);
     new Uint8Array(x.memory.buffer, ptr, input.length).set(input);
     const at = entry(ptr, input.length);
@@ -41,7 +53,7 @@ export async function loadCompiler(wasmBytes) {
 
   return {
     compile(source) {
-      return run(x.compile, enc.encode(source));
+      return run("compile", enc.encode(source));
     },
     compileFiles(rootName, files) {
       const names = [rootName, ...Object.keys(files).filter((n) => n !== rootName)];
@@ -57,7 +69,7 @@ export async function loadCompiler(wasmBytes) {
         input.set(p, o);
         o += p.length;
       }
-      return run(x.compile_files, input);
+      return run("compile_files", input);
     },
   };
 }

@@ -13,11 +13,14 @@ use crate::ast::*;
 use crate::error::{Error, Pos};
 use crate::lexer::{Tok, Token};
 
+/// The deepest the syntax tree may be. Real programs stay far below it.
+const MAX_DEPTH: usize = 256;
+
 /// Keywords a statement can start with, for suggestions on misspellings.
 const KEYWORDS: [&str; 12] = ["return", "let", "mut", "if", "else", "while", "loop", "break", "continue", "const", "struct", "match"];
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
-    let mut p = Parser { tokens, i: 0 };
+    let mut p = Parser { tokens, i: 0, depth: 0 };
     let items = p.items(false)?;
     Ok(Program { items })
 }
@@ -25,9 +28,24 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
 struct Parser {
     tokens: Vec<Token>,
     i: usize,
+    /// How deep the tree being built is, roughly: nesting plus operator
+    /// chains. Capped, because every later pass walks the tree recursively
+    /// and a too-deep tree would overflow the stack (and crash the
+    /// playground's browser tab) instead of giving an error.
+    depth: usize,
 }
 
 impl Parser {
+    /// One level deeper; an error past the limit.
+    fn deeper(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(Error::at(self.pos(), format!("this is nested too deeply (more than {MAX_DEPTH} levels)"))
+                .help("split it up with `let` bindings or helper functions"));
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> &Tok {
         &self.tokens[self.i].tok
     }
@@ -183,6 +201,14 @@ impl Parser {
 
     /// Items up to the end of the file, or to a `}` when `inner`.
     fn items(&mut self, inner: bool) -> Result<Vec<Item>, Error> {
+        let base = self.depth;
+        self.deeper()?;
+        let r = self.items_inner(inner);
+        self.depth = base;
+        r
+    }
+
+    fn items_inner(&mut self, inner: bool) -> Result<Vec<Item>, Error> {
         let mut items = Vec::new();
         while !self.at_eof() && !(inner && self.is_punct("}")) {
             if let Some(item) = self.item()? {
@@ -389,6 +415,14 @@ impl Parser {
     }
 
     fn block(&mut self) -> Result<Block, Error> {
+        let base = self.depth;
+        self.deeper()?;
+        let r = self.block_inner();
+        self.depth = base;
+        r
+    }
+
+    fn block_inner(&mut self) -> Result<Block, Error> {
         let pos = self.pos();
         self.expect_punct("{")?;
         let mut stmts = Vec::new();
@@ -441,10 +475,25 @@ impl Parser {
     }
 
     fn expr(&mut self) -> Result<Expr, Error> {
+        let base = self.depth;
+        self.deeper()?;
+        let r = self.expr_inner();
+        self.depth = base;
+        r
+    }
+
+    fn expr_inner(&mut self) -> Result<Expr, Error> {
         self.assignment()
     }
 
     fn assignment(&mut self) -> Result<Expr, Error> {
+        let base = self.depth;
+        let r = self.assignment_inner();
+        self.depth = base;
+        r
+    }
+
+    fn assignment_inner(&mut self) -> Result<Expr, Error> {
         let lhs = self.binary(0)?;
         let pos = self.pos();
         let op = match self.peek() {
@@ -462,12 +511,20 @@ impl Parser {
             _ => return Ok(lhs),
         };
         self.bump();
+        self.deeper()?;
         let rhs = self.assignment()?;
         Ok(Expr { kind: ExprKind::Assign(Box::new(lhs), op, Box::new(rhs)), pos })
     }
 
     /// Binary operators by precedence climbing, lowest level first.
     fn binary(&mut self, level: usize) -> Result<Expr, Error> {
+        let base = self.depth;
+        let r = self.binary_inner(level);
+        self.depth = base;
+        r
+    }
+
+    fn binary_inner(&mut self, level: usize) -> Result<Expr, Error> {
         const LEVELS: [&[(&str, BinOp)]; 9] = [
             &[("||", BinOp::Or)],
             &[("&&", BinOp::And)],
@@ -493,6 +550,7 @@ impl Parser {
         loop {
             let found = LEVELS[level].iter().find(|(p, _)| self.is_punct(p));
             let Some(&(_, op)) = found else { break };
+            self.deeper()?;
             let pos = self.pos();
             self.bump();
             let rhs = self.binary(level + 1)?;
@@ -506,8 +564,16 @@ impl Parser {
     }
 
     fn cast(&mut self) -> Result<Expr, Error> {
+        let base = self.depth;
+        let r = self.cast_inner();
+        self.depth = base;
+        r
+    }
+
+    fn cast_inner(&mut self) -> Result<Expr, Error> {
         let mut e = self.unary()?;
         while self.is_ident("as") {
+            self.deeper()?;
             let pos = self.pos();
             self.bump();
             let ty = self.ty()?;
@@ -517,26 +583,49 @@ impl Parser {
     }
 
     fn unary(&mut self) -> Result<Expr, Error> {
+        let base = self.depth;
+        let r = self.unary_inner();
+        self.depth = base;
+        r
+    }
+
+    fn unary_inner(&mut self) -> Result<Expr, Error> {
         let pos = self.pos();
         if self.eat_punct("!") {
+            self.deeper()?;
             let e = self.unary()?;
             return Ok(Expr { kind: ExprKind::Unary(UnOp::Not, Box::new(e)), pos });
         }
         if self.eat_punct("-") {
+            self.deeper()?;
             let e = self.unary()?;
             return Ok(Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(e)), pos });
         }
         if self.is_punct("&") {
             // `&expr` borrows; slices and string literals are already references.
             self.bump();
+            self.deeper()?;
             return self.unary();
         }
         self.postfix()
     }
 
     fn postfix(&mut self) -> Result<Expr, Error> {
+        let base = self.depth;
+        let r = self.postfix_inner();
+        self.depth = base;
+        r
+    }
+
+    fn postfix_inner(&mut self) -> Result<Expr, Error> {
         let mut e = self.primary()?;
+        let mut first = true;
         loop {
+            // Each `.f`, `(..)` or `[..]` after the first wraps the tree once more.
+            if !first {
+                self.deeper()?;
+            }
+            first = false;
             let pos = self.pos();
             if self.eat_punct(".") {
                 let name = self.ident()?;

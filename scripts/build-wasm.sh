@@ -7,7 +7,9 @@ set -eu
 cd "$(dirname "$0")/.."
 # Built for size, in its own target folder so the native release build keeps
 # its speed settings: about half the size, and compiles still take ~2 ms.
-RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(pwd)=." \
+# A 16 MB stack (the default is 1 MB): the compiler walks the syntax tree
+# recursively, and the parser allows nesting up to 256 levels deep.
+RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(pwd)=. -C link-arg=-zstack-size=16777216" \
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_LTO=true \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort \
 CARGO_PROFILE_RELEASE_STRIP=true CARGO_TARGET_DIR=target/wasm-size \

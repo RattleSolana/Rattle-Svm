@@ -177,3 +177,29 @@ fn errors_show_the_line_and_suggest() {
         assert!(e.contains('^') || !e.contains(" | "), "{e}");
     }
 }
+
+/// Deep nesting gives an error, never a stack overflow (which would crash
+/// the compiler, and the playground's browser tab with it).
+#[test]
+fn deep_nesting_is_an_error_not_a_crash() {
+    let rep = |s: &str, n: usize| s.repeat(n);
+    let deep = [
+        format!("fn entrypoint() -> u64 {{ {}1{} }}", rep("(", 100_000), rep(")", 100_000)),
+        format!("fn entrypoint() -> u64 {{ {}1 }}", rep("1 + ", 100_000)),
+        format!("fn entrypoint() -> u64 {{ {}1{} }}", rep("if true { ", 100_000), rep(" } else { 0 }", 100_000)),
+        format!("fn entrypoint() -> u64 {{ {}true as u64 }}", rep("!", 100_000)),
+        format!("{}{} fn entrypoint() -> u64 {{ 0 }}", rep("mod m { ", 100_000), rep("}", 100_000)),
+    ];
+    for src in &deep {
+        let e = rattle_svm::compile(src).unwrap_err().to_string();
+        assert!(e.contains("nested too deeply"), "{e}");
+    }
+    // Deep but within the limit still compiles.
+    for src in [
+        format!("fn entrypoint() -> u64 {{ {}1{} }}", rep("(", 200), rep(")", 200)),
+        format!("fn entrypoint() -> u64 {{ {}1 }}", rep("1 + ", 200)),
+        format!("fn entrypoint() -> u64 {{ {}1{} }}", rep("if true { ", 60), rep(" } else { 0 }", 60)),
+    ] {
+        rattle_svm::compile(&src).unwrap();
+    }
+}
