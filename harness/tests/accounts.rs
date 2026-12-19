@@ -690,6 +690,17 @@ fn make(a: &Make, name: &str, salt: [u8; 4], amount: u64) -> u64 {
     let bad = src.replace("name: &str", "name: Option<u64>");
     let e = rattlec::compile(&bad).err().expect("an Option seed").to_string();
     assert!(e.contains("which can't be a seed"), "{e}");
+    // Audit L3: a seed longer than 32 bytes is refused with 2008 and a log,
+    // not a failed derivation.
+    let long = [vec![0u8], 33u32.to_le_bytes().to_vec(), vec![b'a'; 33], vec![1, 2, 3, 4], 9u64.to_le_bytes().to_vec()].concat();
+    let (e, logs) = send(&mut s, metas(k), long).unwrap_err();
+    assert!(e.contains("Custom(2008)"), "{e}");
+    assert!(logs.iter().any(|l| l.contains("account `profile` (1): seed `name` is longer than 32 bytes")), "{logs:#?}");
+    // Two variable-length seeds side by side are ambiguous ("ab", "c" and
+    // "a", "bc" make the same address): refused.
+    let two = src.replace("salt: [u8; 4]", "salt: &[u8]");
+    let e = rattlec::compile(&two).err().expect("adjacent variable-length seeds").to_string();
+    assert!(e.contains("`name` and `salt` are seeds of varying length side by side"), "{e}");
 }
 
 /// Signed instruction arguments: little-endian two's complement, in the IDL

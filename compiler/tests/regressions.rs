@@ -711,3 +711,17 @@ fn zero_size_elements_are_refused() {
     let e = rattlec::compile(slice).unwrap_err().render();
     assert!(e.contains("`Empty` has no fields"), "{e}");
 }
+
+/// Audit I3: the arguments listed for seeds are the first 16 that can be
+/// seeds, which can reach past the 16th argument; `check` uses the same
+/// list as the dispatcher.
+#[test]
+fn seed_arguments_are_counted_as_the_dispatcher_lists_them() {
+    let skipped: String = (0..16).map(|i| format!("o{i}: &P, ")).collect();
+    let src = format!("#[repr(C)]\nstruct P {{ x: u64 }}\n#[accounts]\nstruct A {{ #[seeds(\"p\", args.key)] p: Account<P> }}\n#[instruction(0)]\nfn f(a: &A, {skipped}key: u64) -> u64 {{ 0 }}\n");
+    rattlec::compile(&src).unwrap_or_else(|e| panic!("{}", e.render()));
+    let many: String = (0..16).map(|i| format!("n{i}: u8, ")).collect();
+    let src = src.replace(&skipped, &many);
+    let e = rattlec::compile(&src).unwrap_err().render();
+    assert!(e.contains("only the first 16 arguments that can be seeds"), "{e}");
+}

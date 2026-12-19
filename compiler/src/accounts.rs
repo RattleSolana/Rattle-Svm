@@ -191,6 +191,17 @@ fn seed_scratch(fields: &[AccField]) -> (u64, u64) {
 /// dispatcher lists the first ones at `ARG_DIR`.
 pub const MAX_ARG_SEEDS: u64 = 16;
 
+/// Whether an argument of this shape can be a seed: its bytes as they are.
+fn seedable(s: &ArgShape) -> bool {
+    matches!(s, ArgShape::Int(_) | ArgShape::Pubkey | ArgShape::ByteArray(_) | ArgShape::Bytes | ArgShape::Str)
+}
+
+/// The arguments the dispatcher lists at `ARG_DIR` for seeds, by index:
+/// the first `MAX_ARG_SEEDS` that can be seeds.
+fn listed_seed_args(ins: &Instr) -> Vec<usize> {
+    (0..ins.args.len()).filter(|&k| ins.shapes.get(k).is_some_and(seedable)).take(MAX_ARG_SEEDS as usize).collect()
+}
+
 /// The instruction's arguments, for seeds: a count, then for each its
 /// name's `arg_hash`, where it is in the instruction data and its size.
 pub const ARG_DIR: u64 = WALK_TABLE - 8 - 24 * MAX_ARG_SEEDS;
@@ -621,6 +632,10 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
                         second.push_str(&format!(
                             "    let mut {e}: u64 = 0;\n    let mut j{e}: u64 = 0;\n    while j{e} < sol::load_u64({ARG_DIR:#x}) && j{e} < {MAX_ARG_SEEDS} {{\n        if sol::load_u64({ARG_DIR:#x} + 8 + j{e} * 24) == {:#x} {{\n            {e} = {ARG_DIR:#x} + 8 + j{e} * 24;\n        }}\n        j{e} = j{e} + 1;\n    }}\n    if {e} == 0 {{\n        sol::log(\"{who}: the instruction has no argument `{n}` for its seeds\");\n        return 2008;\n    }}\n",
                             arg_hash(n)
+                        ));
+                        // The runtime takes seeds of at most 32 bytes.
+                        second.push_str(&format!(
+                            "    if sol::load_u64({e} + 16) > 32 {{\n        sol::log(\"{who}: seed `{n}` is longer than 32 bytes\");\n        return 2008;\n    }}\n"
                         ));
                         (format!("sol::load_u64({e} + 8)"), format!("sol::load_u64({e} + 16)"))
                     }
@@ -1729,13 +1744,13 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
             let Some(k) = ins.args.iter().position(|p| &p.0 == a) else {
                 return Err(Error::at(ins.pos, format!("`{}`: the seeds of `{}` use `args.{a}`, which this instruction doesn't take", ins.name, st.name)));
             };
-            if k as u64 >= MAX_ARG_SEEDS {
-                return Err(Error::at(ins.pos, format!("`{}`: `{a}` is a seed, and only the first {MAX_ARG_SEEDS} arguments can be", ins.name)));
-            }
             let t = ins.args[k].1;
-            if matches!(ins.shapes.get(k), Some(ArgShape::Option(_) | ArgShape::Struct(_) | ArgShape::Vec(_))) {
+            if !ins.shapes.get(k).is_some_and(seedable) {
                 return Err(Error::at(ins.pos, format!("`{}`: `{a}` is a `{}`, which can't be a seed", ins.name, t.name()))
                     .help("a seed is an integer, a `Pubkey`, `[u8; N]`, `&[u8]` or `&str`"));
+            }
+            if !listed_seed_args(ins).contains(&k) {
+                return Err(Error::at(ins.pos, format!("`{}`: `{a}` is a seed, and only the first {MAX_ARG_SEEDS} arguments that can be seeds can be", ins.name)));
             }
             match arg_types.iter().find(|x| x.0 == st.name && &x.1 == a) {
                 Some((_, _, t0)) if *t0 != t => {
@@ -1749,10 +1764,27 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
             }
         }
         if !used.is_empty() {
-            let listed = &ins.args[..ins.args.len().min(MAX_ARG_SEEDS as usize)];
+            // The same arguments the dispatcher lists, found by name hash.
+            let listed: Vec<&(String, Type)> = listed_seed_args(ins).into_iter().map(|k| &ins.args[k]).collect();
             for (i, a) in listed.iter().enumerate() {
                 if let Some(b) = listed[..i].iter().find(|b| arg_hash(&b.0) == arg_hash(&a.0)) {
                     return Err(Error::at(ins.pos, format!("`{}`: rename `{}` or `{}`: their names hash alike", ins.name, a.0, b.0)));
+                }
+            }
+            // Two seeds of varying length side by side are ambiguous: "ab"
+            // then "c" make the address "a" then "bc" make.
+            let varying = |s: &Seed| match s {
+                Seed::Arg(n) => ins.args.iter().position(|p| &p.0 == n).is_some_and(|k| matches!(ins.shapes.get(k), Some(ArgShape::Bytes | ArgShape::Str))),
+                _ => false,
+            };
+            for f in &st.fields {
+                for w in f.seeds.as_deref().unwrap_or(&[]).windows(2) {
+                    if let (Seed::Arg(x), Seed::Arg(y)) = (&w[0], &w[1]) {
+                        if varying(&w[0]) && varying(&w[1]) {
+                            return Err(Error::at(ins.pos, format!("`{}`: `{x}` and `{y}` are seeds of varying length side by side in the seeds of `{}`, so two pairs of values can make one address", ins.name, f.name))
+                                .help("put a seed of fixed size between them, or make one of them a fixed size (`[u8; N]`)"));
+                        }
+                    }
                 }
             }
         }

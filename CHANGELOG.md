@@ -24,6 +24,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   It, and `S::slice_at` of one, no longer compile. (I4: an element of 2^31
   bytes or more, which indexing's 32-bit multiply can't take, doesn't
   either.)
+- Audit L3: two `&str`/`&[u8]` seeds side by side were ambiguous ("ab",
+  "c" and "a", "bc" made one address); they no longer compile. A seed
+  argument longer than 32 bytes made the derivation abort; it now fails
+  the check with 2008 and a log saying so.
+- Audit I3: the arguments `check` counted for seeds, and checked for name
+  hash collisions, were the first 16 arguments, where the dispatcher lists
+  the first 16 that can be seeds; both now use the dispatcher's list.
 
 ### Language
 - Instruction arguments beyond integers and `bool`, in Borsh's layout:
