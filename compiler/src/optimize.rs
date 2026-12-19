@@ -31,9 +31,15 @@
 //!    to itself, code no path reaches, jumps to the next
 //!    instruction; a jump to a jump goes straight to the end of the chain,
 //!    and a jump to an `exit` becomes one.
+//!    Arguments set for a call that the callee never reads go too: a call
+//!    reads only what the callee reads (and the constant arguments it was
+//!    seeded with), a syscall only its own arguments.
 //! 6. **Peepholes**: a comparison made into a `bool` only to be tested
-//!    becomes one conditional jump, and a value loaded into one register
-//!    only to be copied to another is loaded into the other.
+//!    becomes one conditional jump (or, when the `bool` is still needed,
+//!    costs one instruction less on the way through); a `bool` negated or
+//!    normalized only to be tested is tested directly; and a value loaded
+//!    into one register only to be copied to another is loaded into the
+//!    other.
 //!
 //! Steps 2 to 6 repeat until nothing changes. Nothing here reorders memory
 //! accesses, or removes a call, a store other than to a private stack slot,
@@ -172,6 +178,7 @@ fn uses(n: &Node) -> u16 {
         ALU64 => bit(i.dst) | if is_reg_form(i.opc) { bit(i.src) } else { 0 },
         LDX => bit(i.src),
         STX => bit(i.dst) | bit(i.src),
+        JMP if is_call(i) && i.src == 0 => syscall_args(i.imm),
         JMP if is_call(i) => ARGS,
         // A function returns up to two words; a helper up to four. Assume
         // the caller may read any of r0..r5.
@@ -181,6 +188,28 @@ fn uses(n: &Node) -> u16 {
         _ if i.opc == sbpf::LDDW => 0,
         // Anything else: assume it reads everything.
         _ => 0xffff,
+    }
+}
+
+/// The registers a syscall reads: its arguments, for the ones rattle-svm
+/// emits; r1..r5 for any other.
+fn syscall_args(id: i32) -> u16 {
+    const KNOWN: [(&str, u16); 11] = [
+        ("abort", 0),
+        ("sol_log_", 2),
+        ("sol_log_64_", 5),
+        ("sol_panic_", 4),
+        ("sol_log_pubkey", 1),
+        ("sol_memcpy_", 3),
+        ("sol_memcmp_", 4),
+        ("sol_get_clock_sysvar", 1),
+        ("sol_invoke_signed_c", 5),
+        ("sol_create_program_address", 4),
+        ("sol_try_find_program_address", 5),
+    ];
+    match KNOWN.iter().find(|(name, _)| sbpf::syscall_id(name) == id) {
+        Some(&(_, n)) => ((1u16 << (n + 1)) - 1) & !1,
+        None => ARGS,
     }
 }
 
@@ -275,7 +304,7 @@ pub fn optimize(out: &mut Output) {
     let mut starts: Vec<usize> = out.functions.iter().map(|(_, pc)| node_at[*pc]).collect();
     let mut entry = node_at[out.entry];
 
-    let mut opt = Optimizer { nodes, exit_uses: Default::default(), seeds: Default::default() };
+    let mut opt = Optimizer { nodes, exit_uses: Default::default(), entry_uses: Default::default(), seeds: Default::default() };
     let ranges = opt.ranges(&starts);
     for &(s, e) in &ranges {
         opt.promote(s, e);
@@ -340,6 +369,9 @@ struct Optimizer {
     /// For each function, by its first node: the registers its callers can
     /// read when it returns. Missing means r0..r5.
     exit_uses: std::collections::HashMap<usize, u16>,
+    /// For each function, by its first node: the argument registers it
+    /// reads. Missing means r1..r5.
+    entry_uses: std::collections::HashMap<usize, u16>,
     /// For each function, by its first node: argument registers that hold
     /// the same constant at every call (for the entry point, r1 holds the
     /// input region's address).
@@ -527,61 +559,58 @@ impl Optimizer {
     }
 
     /// Constant arguments: for each function, the registers among r1..r5
-    /// set to the same constant (`mov` or `lddw`, in the same straight-line
-    /// code) before every call to it. The runtime starts the entry point
-    /// with r1 holding the input region's address, 0x4_0000_0000: the VM
-    /// sets `registers[1] = MM_INPUT_START` before the first instruction.
+    /// that hold the same constant before every call to it, by propagation
+    /// through each caller (which may itself start from constant arguments
+    /// found before). The runtime starts the entry point with r1 holding the
+    /// input region's address, 0x4_0000_0000: the VM sets
+    /// `registers[1] = MM_INPUT_START` before the first instruction.
+    ///
+    /// While a function has seeds, calls to it count those registers as
+    /// read (see `call_uses`), so the instructions that set them stay.
     fn find_seeds(&mut self, starts: &[usize], entry: usize) {
-        self.seeds.clear();
         let ranges = self.ranges(starts);
         let is_start = |t: usize| ranges.iter().any(|&(s, _)| s == t);
         // An indirect call (`callx`) could go anywhere: no seeds at all.
-        if self.nodes.iter().any(|n| !n.dead && n.insn.opc == sbpf::CALLX) {
+        if self.nodes.iter().any(|n| !n.dead && (n.insn.opc == sbpf::CALLX || (is_call(&n.insn) && n.insn.src == 1 && !n.target.is_some_and(is_start)))) {
+            self.seeds.clear();
             return;
-        }
-        let mut leaders = HashSet::new();
-        for &(s, e) in &ranges {
-            leaders.extend(self.leaders(s, e));
         }
         let mut found: std::collections::HashMap<usize, [Option<u64>; 6]> = Default::default();
         let mut entry_args = [None; 6];
         entry_args[1] = Some(sbpf::MM_INPUT_START);
         found.insert(entry, entry_args);
-        for (k, n) in self.nodes.iter().enumerate() {
-            if n.dead || !is_call(&n.insn) {
-                continue;
-            }
-            let Some(t) = n.target else { continue };
-            if !is_start(t) {
-                return;
-            }
-            let mut args = [None; 6];
-            for (r, arg) in args.iter_mut().enumerate().skip(1) {
-                // The last write to r before the call, in the same block.
-                let mut j = k;
-                while j > 0 && !leaders.contains(&j) {
-                    j -= 1;
-                    let m = &self.nodes[j];
-                    if m.dead {
+        for &(s, e) in &ranges {
+            let private = self.private_slots(s, e).is_some();
+            let (blocks, ins) = self.block_states(s, e);
+            for (bi, &b) in blocks.iter().enumerate() {
+                let end = blocks.get(bi + 1).copied().unwrap_or(e);
+                // A block no path reaches: its calls never happen.
+                let Some(mut st) = ins.get(&b).cloned() else { continue };
+                for k in b..end {
+                    let n = self.nodes[k];
+                    if n.dead {
                         continue;
                     }
-                    if defs(m) & bit(r as Reg) != 0 {
-                        *arg = match m.insn.opc {
-                            sbpf::MOV64_K => Some(imm64(m.insn.imm)),
-                            sbpf::LDDW => Some((m.insn.imm as u32 as u64) | ((m.hi.unwrap().imm as u32 as u64) << 32)),
-                            _ => None,
-                        };
-                        break;
+                    if is_call(&n.insn) && n.insn.src == 1 {
+                        let t = n.target.unwrap();
+                        let mut args = [None; 6];
+                        for (r, a) in args.iter_mut().enumerate().skip(1) {
+                            *a = st.constant(r as Reg);
+                        }
+                        let slot = found.entry(t).or_insert(args);
+                        for r in 1..6 {
+                            if slot[r] != args[r] {
+                                slot[r] = None;
+                            }
+                        }
                     }
-                }
-            }
-            let slot = found.entry(t).or_insert(args);
-            for r in 1..6 {
-                if slot[r] != args[r] {
-                    slot[r] = None;
+                    let mut copy = n;
+                    Self::step(&mut copy, &mut st, private);
                 }
             }
         }
+        // A function no reachable call reaches keeps no seeds.
+        self.seeds.clear();
         for (t, args) in found {
             let v: Vec<(Reg, u64)> = (1..6).filter_map(|r| args[r].map(|c| (r as Reg, c))).collect();
             if !v.is_empty() {
@@ -590,11 +619,20 @@ impl Optimizer {
         }
     }
 
+    /// The registers a call within the program reads: what the callee
+    /// reads, and the arguments it is seeded with.
+    fn call_uses(&self, target: usize) -> u16 {
+        let seeded = self.seeds.get(&target).map_or(0, |v| v.iter().fold(0, |m, &(r, _)| m | bit(r)));
+        self.entry_mask(target) | seeded
+    }
+
     /// Copy and constant propagation over the function's control flow: what
     /// is known at the start of each block is what every path into it
     /// agrees on, found by iterating until nothing changes; then each
     /// instruction is rewritten with what is known just before it.
-    fn propagate(&mut self, s: usize, e: usize) -> bool {
+    /// The start of each block of s..e (`blocks`, sorted) and what is known
+    /// on entry to it, for blocks some path reaches.
+    fn block_states(&self, s: usize, e: usize) -> (Vec<usize>, std::collections::HashMap<usize, State>) {
         let leaders = self.leaders(s, e);
         let private = self.private_slots(s, e).is_some();
         let mut blocks: Vec<usize> = leaders.iter().copied().filter(|&k| k >= s && k < e).collect();
@@ -622,7 +660,8 @@ impl Optimizer {
                 }
             }
         };
-        for _ in 0..1000 {
+        // Each state only ever loses facts, so this ends.
+        loop {
             let mut changed = false;
             for (bi, &b) in blocks.iter().enumerate() {
                 let Some(mut st) = ins.get(&b).cloned() else { continue };
@@ -653,6 +692,12 @@ impl Optimizer {
                 break;
             }
         }
+        (blocks, ins)
+    }
+
+    fn propagate(&mut self, s: usize, e: usize) -> bool {
+        let private = self.private_slots(s, e).is_some();
+        let (blocks, ins) = self.block_states(s, e);
         let mut changed = false;
         for (bi, &b) in blocks.iter().enumerate() {
             // No path reaches a block without a state; leave it to the
@@ -884,6 +929,10 @@ impl Optimizer {
         self.exit_uses.get(&start).copied().unwrap_or(CLOBBERED)
     }
 
+    fn entry_mask(&self, start: usize) -> u16 {
+        self.entry_uses.get(&start).copied().unwrap_or(ARGS)
+    }
+
     /// Which of r0..r5 each function's callers read after it returns: the
     /// union, over its call sites, of what is live after the call. The entry
     /// point's caller, the runtime, reads only r0. Starting from "all of
@@ -893,6 +942,7 @@ impl Optimizer {
     /// but a function's start.
     fn find_exit_uses(&mut self, starts: &[usize], entry: usize) {
         self.exit_uses.clear();
+        self.entry_uses.clear();
         let ranges = self.ranges(starts);
         let is_start = |t: usize| ranges.iter().any(|&(s, _)| s == t);
         if self.nodes.iter().any(|n| !n.dead && is_call(&n.insn) && n.target.is_some_and(|t| !is_start(t))) {
@@ -900,10 +950,14 @@ impl Optimizer {
         }
         for _ in 0..8 {
             let mut next: std::collections::HashMap<usize, u16> = Default::default();
+            let mut next_entry: std::collections::HashMap<usize, u16> = Default::default();
             next.insert(entry, bit(0));
             for &(s, e) in &ranges {
                 let slots = self.private_slots(s, e).unwrap_or_default();
                 let live_in = self.liveness(s, e, &slots);
+                if e > s {
+                    next_entry.insert(s, (live_in[0] as u16) & ARGS);
+                }
                 for k in s..e {
                     let n = &self.nodes[k];
                     if n.dead || !is_call(&n.insn) {
@@ -919,10 +973,11 @@ impl Optimizer {
             for &(s, _) in &ranges {
                 next.entry(s).or_insert_with(|| self.exit_mask(s));
             }
-            if next == self.exit_uses {
+            if next == self.exit_uses && next_entry == self.entry_uses {
                 return;
             }
             self.exit_uses = next;
+            self.entry_uses = next_entry;
         }
     }
 
@@ -963,7 +1018,13 @@ impl Optimizer {
                 let out = self.live_out(k, s, e, &live_in);
                 let n = &self.nodes[k];
                 let i = n.insn;
-                let mut u = if is_exit(&i) { self.exit_mask(s) as u128 } else { uses(n) as u128 };
+                let mut u = if is_exit(&i) {
+                    self.exit_mask(s) as u128
+                } else if is_call(&i) && i.src == 1 {
+                    n.target.map_or(ARGS, |t| self.call_uses(t)) as u128
+                } else {
+                    uses(n) as u128
+                };
                 let mut d = defs(n) as u128;
                 if i.opc == sbpf::LDXDW && i.src == R10 {
                     u |= slot_bit(i.off);
@@ -1065,6 +1126,21 @@ impl Optimizer {
                     && into[k + 2] == 0
                     && into[k + 3] == 1;
                 let cc = inverse(n1.insn.opc & 0xf0);
+                // The same, when the bool is still read where the test
+                // jumps to (where it is 0): set it to 0 first and to 1 only
+                // on the way through, `mov x, 0; jNOT-CC a, b, L; mov x, 1`.
+                if shape && cc.is_some() && n3.insn.opc == sbpf::JEQ_K && self.live_out(k + 3, s, e, &live_in) & (1u128 << x) != 0 {
+                    let mut j = n1;
+                    j.insn.opc = (n1.insn.opc & 0x0f) | cc.unwrap();
+                    j.target = n3.target;
+                    self.nodes[k].insn.imm = 0;
+                    self.nodes[k + 1] = j;
+                    self.nodes[k + 2].insn.imm = 1;
+                    self.nodes[k + 3].dead = true;
+                    changed = true;
+                    k += 4;
+                    continue;
+                }
                 if shape && cc.is_some() && self.live_out(k + 3, s, e, &live_in) & (1u128 << x) == 0 {
                     let op = if n3.insn.opc == sbpf::JEQ_K { cc.unwrap() } else { n1.insn.opc & 0xf0 };
                     let mut j = n1;
@@ -1076,6 +1152,53 @@ impl Optimizer {
                     }
                     changed = true;
                     k += 4;
+                    continue;
+                }
+            }
+            // A bool made 0 or 1 and then tested against 1,
+            // `jeq x, 0, +1; mov x, 1; jeq x, 1, L`, is `jne x, 0, L` when
+            // nothing reads x afterwards.
+            if k + 2 < e {
+                let [n0, n1, n2] = [self.nodes[k], self.nodes[k + 1], self.nodes[k + 2]];
+                let x = n0.insn.dst;
+                if n0.insn == Insn::new(sbpf::JEQ_K, x, 0, n0.insn.off, 0)
+                    && n0.target == Some(k + 2)
+                    && n1.insn == Insn::new(sbpf::MOV64_K, x, 0, 0, 1)
+                    && n2.insn.opc == sbpf::JEQ_K
+                    && n2.insn.dst == x
+                    && n2.insn.imm == 1
+                    && into[k + 1] == 0
+                    && into[k + 2] == 1
+                    && self.live_out(k + 2, s, e, &live_in) & (1u128 << x) == 0
+                {
+                    let mut j = n2;
+                    j.insn.opc = sbpf::JNE_K;
+                    j.insn.imm = 0;
+                    self.nodes[k] = j;
+                    self.nodes[k + 1].dead = true;
+                    self.nodes[k + 2].dead = true;
+                    changed = true;
+                    k += 3;
+                    continue;
+                }
+            }
+            if k + 1 < e {
+                let (n0, n1) = (self.nodes[k], self.nodes[k + 1]);
+                // `xor x, 1; jeq x, 0, L` is `jeq x, 1, L` (and `jne`
+                // likewise) when nothing reads x afterwards: x ^ 1 is 0
+                // exactly when x is 1.
+                let x = n0.insn.dst;
+                if n0.insn == Insn::new(sbpf::XOR64_K, x, 0, 0, 1)
+                    && matches!(n1.insn.opc, sbpf::JEQ_K | sbpf::JNE_K)
+                    && n1.insn.dst == x
+                    && n1.insn.imm == 0
+                    && into[k + 1] == 0
+                    && self.live_out(k + 1, s, e, &live_in) & (1u128 << x) == 0
+                {
+                    self.nodes[k + 1].insn.imm = 1;
+                    self.nodes[k].dead = true;
+                    changed = true;
+                    k += 2;
                     continue;
                 }
             }
@@ -1130,6 +1253,10 @@ impl Optimizer {
         for s in starts.iter_mut() {
             *s = map[*s];
         }
+        // What is kept per function is keyed by its first node.
+        self.seeds = std::mem::take(&mut self.seeds).into_iter().map(|(k, v)| (map[k], v)).collect();
+        self.exit_uses = std::mem::take(&mut self.exit_uses).into_iter().map(|(k, v)| (map[k], v)).collect();
+        self.entry_uses = std::mem::take(&mut self.entry_uses).into_iter().map(|(k, v)| (map[k], v)).collect();
         *entry = map[*entry];
         true
     }
