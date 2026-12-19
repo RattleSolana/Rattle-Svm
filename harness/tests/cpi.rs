@@ -97,3 +97,138 @@ fn creates_an_account_at_a_program_address() {
     let err = send(&mut svm, ix(other), &[&payer]).unwrap_err();
     assert!(err.contains("Custom(3)"), "{err}");
 }
+
+mod token {
+    use super::*;
+
+    pub fn token_program() -> Address {
+        Address::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap()
+    }
+
+    struct T {
+        svm: LiteSVM,
+        id: Address,
+        payer: Keypair,
+        mint: Address,
+        authority: Address,
+    }
+
+    fn create_mint() -> T {
+        let (mut svm, id, payer) = setup("token");
+        let (mint, _) = Address::find_program_address(&[b"mint"], &id);
+        let (authority, _) = Address::find_program_address(&[b"authority"], &id);
+        let rent = svm.minimum_balance_for_rent_exemption(82);
+        let ix = Instruction {
+            program_id: id,
+            accounts: vec![
+                AccountMeta::new(payer.pubkey(), true),
+                AccountMeta::new(mint, false),
+                AccountMeta::new_readonly(authority, false),
+                AccountMeta::new_readonly(system(), false),
+                AccountMeta::new_readonly(token_program(), false),
+            ],
+            data: words(&[0, rent, 6]),
+        };
+        send(&mut svm, ix, &[&payer]).unwrap();
+        T { svm, id, payer, mint, authority }
+    }
+
+    /// A token account for `owner`, made the way a client would.
+    fn token_account(t: &mut T, owner: &Address) -> Address {
+        let account = Keypair::new();
+        let rent = t.svm.minimum_balance_for_rent_exemption(165);
+        let mut create = 0u32.to_le_bytes().to_vec();
+        create.extend_from_slice(&rent.to_le_bytes());
+        create.extend_from_slice(&165u64.to_le_bytes());
+        create.extend_from_slice(token_program().as_ref());
+        let mut init = vec![18u8];
+        init.extend_from_slice(owner.as_ref());
+        let ixs = [
+            Instruction { program_id: system(), accounts: vec![AccountMeta::new(t.payer.pubkey(), true), AccountMeta::new(account.pubkey(), true)], data: create },
+            Instruction { program_id: token_program(), accounts: vec![AccountMeta::new(account.pubkey(), false), AccountMeta::new_readonly(t.mint, false)], data: init },
+        ];
+        t.svm.expire_blockhash();
+        let tx = Transaction::new(&[&t.payer, &account], Message::new(&ixs, Some(&t.payer.pubkey())), t.svm.latest_blockhash());
+        t.svm.send_transaction(tx).unwrap();
+        account.pubkey()
+    }
+
+    fn balance(t: &T, account: &Address) -> u64 {
+        let d = t.svm.get_account(account).unwrap().data;
+        u64::from_le_bytes(d[64..72].try_into().unwrap())
+    }
+
+    fn mint_to(t: &mut T, to: &Address, authority: Address, token: Address, amount: u64) -> Result<Vec<String>, String> {
+        let ix = Instruction {
+            program_id: t.id,
+            accounts: vec![
+                AccountMeta::new(t.mint, false),
+                AccountMeta::new(*to, false),
+                AccountMeta::new_readonly(authority, false),
+                AccountMeta::new_readonly(token, false),
+            ],
+            data: words(&[1, amount]),
+        };
+        let payer = t.payer.insecure_clone();
+        send(&mut t.svm, ix, &[&payer])
+    }
+
+    #[test]
+    fn creates_a_mint_whose_authority_is_a_program_address() {
+        let t = create_mint();
+        let m = t.svm.get_account(&t.mint).unwrap();
+        assert_eq!(m.owner, token_program());
+        assert_eq!(&m.data[0..4], &[1, 0, 0, 0], "a mint authority is set");
+        assert_eq!(&m.data[4..36], t.authority.as_ref());
+        assert_eq!(m.data[44], 6, "decimals");
+        assert_eq!(m.data[45], 1, "initialized");
+    }
+
+    #[test]
+    fn mints_and_transfers_real_tokens() {
+        let mut t = create_mint();
+        let alice = Keypair::new();
+        let bob = Address::new_unique();
+        let a = token_account(&mut t, &alice.pubkey());
+        let b = token_account(&mut t, &bob);
+        let (authority, token) = (t.authority, token_program());
+        mint_to(&mut t, &a, authority, token, 1_000_000).unwrap();
+        assert_eq!(balance(&t, &a), 1_000_000);
+        let supply = u64::from_le_bytes(t.svm.get_account(&t.mint).unwrap().data[36..44].try_into().unwrap());
+        assert_eq!(supply, 1_000_000);
+
+        let ix = Instruction {
+            program_id: t.id,
+            accounts: vec![
+                AccountMeta::new(a, false),
+                AccountMeta::new(b, false),
+                AccountMeta::new_readonly(alice.pubkey(), true),
+                AccountMeta::new_readonly(token_program(), false),
+            ],
+            data: words(&[2, 300_000]),
+        };
+        let payer = t.payer.insecure_clone();
+        send(&mut t.svm, ix.clone(), &[&payer, &alice]).unwrap();
+        assert_eq!((balance(&t, &a), balance(&t, &b)), (700_000, 300_000));
+
+        // Without the owner's signature the program refuses.
+        let mut unsigned = ix;
+        unsigned.accounts[2].is_signer = false;
+        let err = send(&mut t.svm, unsigned, &[&payer]).unwrap_err();
+        assert!(err.contains("Custom(5)"), "{err}");
+    }
+
+    #[test]
+    fn nobody_else_can_mint() {
+        let mut t = create_mint();
+        let a = token_account(&mut t, &Address::new_unique());
+        // An attacker's own key as the authority.
+        let err = mint_to(&mut t, &a, Address::new_unique(), token_program(), 5).unwrap_err();
+        assert!(err.contains("Custom(3)"), "{err}");
+        // A fake token program.
+        let authority = t.authority;
+        let err = mint_to(&mut t, &a, authority, Address::new_unique(), 5).unwrap_err();
+        assert!(err.contains("Custom(4)"), "{err}");
+        assert_eq!(balance(&t, &a), 0);
+    }
+}

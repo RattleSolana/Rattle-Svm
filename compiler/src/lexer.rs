@@ -201,7 +201,8 @@ fn lex_string(
     // Skip the opening quote.
     *i += 1;
     *col += 1;
-    let mut out = String::new();
+    let mut out = Vec::new();
+    let mut utf8 = [0u8; 4];
     loop {
         let Some(&c) = chars.get(*i) else {
             return Err(Error::at(pos, "unterminated string literal"));
@@ -217,24 +218,33 @@ fn lex_string(
                 *i += 1;
                 *col += 1;
                 match e {
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    '0' => out.push('\0'),
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    '\'' => out.push('\''),
+                    'n' => out.push(b'\n'),
+                    't' => out.push(b'\t'),
+                    '0' => out.push(0),
+                    '\\' => out.push(b'\\'),
+                    '"' => out.push(b'"'),
+                    '\'' => out.push(b'\''),
+                    // `\xNN`: one raw byte, so byte strings can hold any value.
+                    'x' => {
+                        let hex: String = chars.get(*i..*i + 2).map(|h| h.iter().collect()).unwrap_or_default();
+                        let byte = u8::from_str_radix(&hex, 16)
+                            .map_err(|_| Error::at(pos, "`\\x` needs two hex digits"))?;
+                        out.push(byte);
+                        *i += 2;
+                        *col += 2;
+                    }
                     _ => return Err(Error::at(pos, "unsupported escape in string literal")),
                 }
             }
             '\n' => {
                 *line += 1;
                 *col = 1;
-                out.push('\n');
+                out.push(b'\n');
             }
-            _ => out.push(c),
+            _ => out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes()),
         }
     }
-    Ok(out.into_bytes())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -268,8 +278,8 @@ mod tests {
     #[test]
     fn strings_and_nested_comments() {
         assert_eq!(
-            toks("/* a /* b */ c */ \"hi\\n\" b\"ok\""),
-            vec![Tok::Str(b"hi\n".to_vec()), Tok::Str(b"ok".to_vec()), Tok::Eof]
+            toks("/* a /* b */ c */ \"hi\\n\" b\"ok\\xff\\x00\" \"é\""),
+            vec![Tok::Str(b"hi\n".to_vec()), Tok::Str(b"ok\xff\x00".to_vec()), Tok::Str("é".as_bytes().to_vec()), Tok::Eof]
         );
     }
 }
