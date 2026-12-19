@@ -48,7 +48,7 @@ enum Builtin {
 }
 
 /// Every builtin's name, for `use sol::*`.
-const BUILTIN_NAMES: [&str; 20] = [
+pub const BUILTIN_NAMES: [&str; 20] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp",
@@ -166,6 +166,9 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
     let mut entry_name = None;
     for item in &program.items {
         match item {
+            Item::Mod(m) => {
+                return Err(Error::at(m.pos, "modules must be resolved first (rattle_svm::modules::load)"));
+            }
             Item::Fn(f) => {
                 if g.fns.contains_key(&f.name) {
                     return Err(Error::at(f.pos, format!("function `{}` is defined twice", f.name)));

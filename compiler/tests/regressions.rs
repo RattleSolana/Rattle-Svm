@@ -9,7 +9,7 @@ fn compile_and_interpret(src: &str) -> interp::Outcome {
     if let Err(e) = rattle_svm::compile(src) {
         panic!("doesn't compile: {e}\n{src}");
     }
-    let program = rattle_svm::parser::parse(rattle_svm::lexer::lex(src).unwrap()).unwrap();
+    let program = rattle_svm::parse_program(src).unwrap();
     interp::run(&program, Config::default())
 }
 
@@ -94,4 +94,58 @@ fn struct_layouts() {
          }",
     );
     assert_eq!(o.result, Ok(0), "{:?}", o.logs);
+}
+
+fn compile_tree(root: &str, files: &[(&str, &str)]) -> Result<Vec<u8>, rattle_svm::Error> {
+    let mut read = |name: &str| files.iter().find(|f| f.0 == name).map(|f| f.1.to_string());
+    let src = files.iter().find(|f| f.0 == root).unwrap().1;
+    rattle_svm::compile_files(root, src, &mut read, rattle_svm::Options::default()).map(|o| rattle_svm::elf::write(&o))
+}
+
+/// Modules: files found next to the declaring file or by `#[path]`, inline
+/// modules, `use` (globs, lists, `super`, `crate`), qualified paths,
+/// structs across modules, and locals that shadow items.
+#[test]
+fn modules_resolve_like_rust() {
+    let o = compile_and_interpret(
+        "use sol::*;\n\
+         const K: u64 = 3;\n\
+         mod a {\n\
+             use super::*;\n\
+             pub const TWICE: u64 = K * 2;\n\
+             pub fn f(x: u64) -> u64 { x + TWICE + inner::g() }\n\
+             mod inner { pub fn g() -> u64 { super::super::K } }\n\
+             #[repr(C)] pub struct P { pub v: u32 }\n\
+         }\n\
+         mod b { pub fn f(x: u64) -> u64 { crate::a::f(x) * 10 } }\n\
+         use a::{f, P};\n\
+         fn entrypoint() -> u64 {\n\
+             let p: &mut a::P = P::at(0x3_0000_0000);\n\
+             p.v = 7;\n\
+             let f = f(1) + b::f(0) + a::TWICE + P::SIZE;\n\
+             if f == 1 + 6 + 3 + 90 + 6 + 4 && p.v == 7 { 0 } else { f }\n\
+         }",
+    );
+    assert_eq!(o.result, Ok(0), "{:?}", o.logs);
+
+    // Files: `mod name;` next to the declaring file, and `#[path]`.
+    let files = [
+        ("src/main.rt", "#[path = \"../lib/util.rt\"]\nmod util;\nmod deep;\nfn entrypoint() -> u64 { util::one() + deep::two() }\n"),
+        ("lib/util.rt", "pub fn one() -> u64 { 1 }\n"),
+        ("src/deep/mod.rt", "mod more;\npub fn two() -> u64 { more::two() }\n"),
+        ("src/deep/more.rt", "pub fn two() -> u64 { 2 }\n"),
+    ];
+    compile_tree("src/main.rt", &files).unwrap();
+
+    let err = |root: &str, files: &[(&str, &str)]| compile_tree(root, files).unwrap_err().to_string();
+    let e = err("m.rt", &[("m.rt", "mod a { fn hidden() -> u64 { 1 } }\nfn entrypoint() -> u64 { a::hidden() }")]);
+    assert!(e.contains("`hidden` is private to module `a`"), "{e}");
+    let e = err("m.rt", &[("m.rt", "mod gone;\nfn entrypoint() -> u64 { 0 }")]);
+    assert!(e.contains("can't find module `gone`: no file `gone.rt` or `gone/mod.rt`"), "{e}");
+    let e = err("m.rt", &[("m.rt", "mod a;\nfn entrypoint() -> u64 { 0 }"), ("a.rt", "pub fn f() -> u64 {\n    log(\"x\");\n    0\n}")]);
+    assert!(e.starts_with("a.rt:2:5: unknown name `log`"), "{e}");
+    let e = err("m.rt", &[("m.rt", "mod a { #[entrypoint] pub fn go() -> u64 { 0 } }\nfn entrypoint() -> u64 { 0 }")]);
+    assert!(e.contains("belongs in the root file"), "{e}");
+    let e = err("m.rt", &[("m.rt", "mod a { pub fn f() -> u64 { 0 } }\nfn f() -> u64 { 1 }\nuse a::f;\nfn entrypoint() -> u64 { 0 }")]);
+    assert!(e.contains("`f` is defined twice"), "{e}");
 }

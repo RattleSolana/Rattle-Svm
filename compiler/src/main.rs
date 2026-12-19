@@ -1,4 +1,7 @@
 //! `rattle-svm build program.rt -o program.so [--emit-asm] [--no-opt]`
+//!
+//! Files that `program.rt` loads with `mod` are read from disk, relative to
+//! the file that declares them.
 
 use std::process::ExitCode;
 
@@ -40,8 +43,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = match rattle_svm::compile_with(&src, options) {
+    let mut read = |name: &str| std::fs::read_to_string(name).ok();
+    let out = match rattle_svm::compile_files(input, &src, &mut read, options) {
         Ok(o) => o,
+        Err(e) if e.file.is_some() => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
             eprintln!("{input}:{e}");
             return ExitCode::FAILURE;

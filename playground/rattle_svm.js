@@ -4,29 +4,66 @@
 //   const compiler = await loadCompiler(wasmBytes);
 //   const r = compiler.compile(source);
 //   r.ok ? r.so /* Uint8Array */ : r.error /* "line:col: message" */
+//
+// A program of several files (`mod cpi;`) compiles with compileFiles: the
+// root file's name, and every file by name, the root included.
+//
+//   compiler.compileFiles("examples/cpi.rt", {
+//     "examples/cpi.rt": source,
+//     "lib/cpi.rt": library,
+//   });
+//
+// An error in a file other than the root starts with its name:
+// "lib/cpi.rt:12:5: message".
 
 export async function loadCompiler(wasmBytes) {
   const { instance } = await WebAssembly.instantiate(wasmBytes, {});
   const x = instance.exports;
   const enc = new TextEncoder();
   const dec = new TextDecoder();
+  // Runs `entry` over `input`, copied into wasm memory, and decodes the result.
+  function run(entry, input) {
+    const ptr = x.alloc(input.length);
+    new Uint8Array(x.memory.buffer, ptr, input.length).set(input);
+    const at = entry(ptr, input.length);
+    const len = x.result_len();
+    x.dealloc(ptr, input.length);
+    // Copy out: the result lives in wasm memory until the next compile.
+    const buf = new Uint8Array(x.memory.buffer, at, len).slice();
+    const view = new DataView(buf.buffer);
+    const [status, soLen, asmLen, errLen, instructions] = [0, 4, 8, 12, 16].map((o) => view.getUint32(o, true));
+    let o = 20;
+    const so = buf.slice(o, (o += soLen));
+    const asm = dec.decode(buf.slice(o, (o += asmLen)));
+    const error = dec.decode(buf.slice(o, (o += errLen)));
+    return status === 0 ? { ok: true, so, asm, instructions } : { ok: false, error };
+  }
+
   return {
     compile(source) {
-      const src = enc.encode(source);
-      const ptr = x.alloc(src.length);
-      new Uint8Array(x.memory.buffer, ptr, src.length).set(src);
-      const at = x.compile(ptr, src.length);
-      const len = x.result_len();
-      x.dealloc(ptr, src.length);
-      // Copy out: the result lives in wasm memory until the next compile.
-      const buf = new Uint8Array(x.memory.buffer, at, len).slice();
-      const view = new DataView(buf.buffer);
-      const [status, soLen, asmLen, errLen, instructions] = [0, 4, 8, 12, 16].map((o) => view.getUint32(o, true));
-      let o = 20;
-      const so = buf.slice(o, (o += soLen));
-      const asm = dec.decode(buf.slice(o, (o += asmLen)));
-      const error = dec.decode(buf.slice(o, (o += errLen)));
-      return status === 0 ? { ok: true, so, asm, instructions } : { ok: false, error };
+      return run(x.compile, enc.encode(source));
+    },
+    compileFiles(rootName, files) {
+      const names = [rootName, ...Object.keys(files).filter((n) => n !== rootName)];
+      const parts = [u32(names.length)];
+      for (const name of names) {
+        const n = enc.encode(name);
+        const s = enc.encode(files[name] ?? "");
+        parts.push(u32(n.length), n, u32(s.length), s);
+      }
+      const input = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+      let o = 0;
+      for (const p of parts) {
+        input.set(p, o);
+        o += p.length;
+      }
+      return run(x.compile_files, input);
     },
   };
+}
+
+function u32(n) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n, true);
+  return b;
 }

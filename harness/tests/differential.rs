@@ -9,7 +9,8 @@
 //! `while` and `loop`s with `break` and `continue`, calls between functions,
 //! shadowing, byte strings and indexing, heap loads and stores, `u128`
 //! arithmetic, `T::MAX`, calls with more than five words of arguments, and
-//! structs (packed or not) over the heap, read and written by field.
+//! structs (packed or not) over the heap, read and written by field, and
+//! helpers inside a module.
 //!
 //! `RATTLE_DIFF_CASES` sets how many cases run (500 by default) and
 //! `RATTLE_DIFF_SEED` the first case. A failing case is written to
@@ -174,6 +175,10 @@ struct Gen {
     danger: u64,
     /// The structs, each a list of fields named f0, f1, ...
     structs: Vec<Vec<Fld>>,
+    /// Whether the helpers are in `mod helpers`, so `pub`.
+    in_module: bool,
+    /// What calls to helpers start with: "" or "helpers::".
+    call_prefix: &'static str,
 }
 
 impl Gen {
@@ -423,7 +428,7 @@ impl Gen {
                 let i = *self.rng.pick(&callable);
                 let params = self.funcs[i].params.clone();
                 let args: Vec<String> = params.iter().map(|&p| self.expr(p, d, true)).collect();
-                format!("{}({})", self.funcs[i].name, args.join(", "))
+                format!("{}{}({})", self.call_prefix, self.funcs[i].name, args.join(", "))
             }
             14 => {
                 // Bytes of a string, or its length.
@@ -498,7 +503,7 @@ impl Gen {
                 let i = *self.rng.pick(&callable);
                 let params = self.funcs[i].params.clone();
                 let args: Vec<String> = params.iter().map(|&p| self.expr(p, d, true)).collect();
-                format!("{}({})", self.funcs[i].name, args.join(", "))
+                format!("{}{}({})", self.call_prefix, self.funcs[i].name, args.join(", "))
             }
             _ => format!("(if {} {{ {} }} else {{ {} }})", self.bool_expr(d), self.bool_expr(d), self.bool_expr(d)),
         }
@@ -645,7 +650,7 @@ impl Gen {
                 let i = *self.rng.pick(&callable);
                 let params = self.funcs[i].params.clone();
                 let args: Vec<String> = params.iter().map(|&p| self.expr(p, 2, true)).collect();
-                let call = format!("{}({})", self.funcs[i].name, args.join(", "));
+                let call = format!("{}{}({})", self.call_prefix, self.funcs[i].name, args.join(", "));
                 if self.rng.chance(50) {
                     self.line(&format!("{call};"));
                 } else {
@@ -708,7 +713,8 @@ impl Gen {
             // A string parameter's length is unknown; indexes run past 16.
             self.declare(Var { name: n, ty: p, assignable: false, len: 16 });
         }
-        self.line(&format!("fn {name}({}) -> {} {{", ps.join(", "), ret.name()));
+        let vis = if self.in_module { "pub " } else { "" };
+        self.line(&format!("{vis}fn {name}({}) -> {} {{", ps.join(", "), ret.name()));
         self.indent += 1;
         while self.fuel > 0 {
             self.stmt();
@@ -788,6 +794,8 @@ fn generate(seed: u64) -> String {
         max_depth: 3,
         danger: 0,
         structs: Vec::new(),
+        in_module: false,
+        call_prefix: "",
     };
     let _ = writeln!(g.out, "// differential case {seed}");
     g.qualified = g.rng.chance(30);
@@ -830,6 +838,17 @@ fn generate(seed: u64) -> String {
         g.structs.push(fields);
     }
     let helpers = g.rng.below(4);
+    // Sometimes the helpers live in a module, which sees the root's items
+    // through `use super::*`.
+    g.in_module = helpers > 0 && g.rng.chance(30);
+    if g.in_module {
+        g.out.push_str("mod helpers {\n    use super::*;\n");
+        if !g.qualified && g.rng.chance(50) {
+            g.out.push_str("    use sol::*;\n");
+        }
+        g.out.push('\n');
+        g.indent = 1;
+    }
     for i in 0..helpers {
         // Up to nine words of parameters; strings and u128s take two.
         // Past five, the last words travel through the caller's frame.
@@ -854,6 +873,16 @@ fn generate(seed: u64) -> String {
         // Declared after its body, so functions only call earlier ones and
         // no call recurses.
         g.funcs.push(Func { name, params, ret });
+    }
+    if g.in_module {
+        g.indent = 0;
+        g.out.push_str("}\n\n");
+        if g.rng.chance(50) {
+            g.out.push_str("use helpers::*;\n\n");
+        } else {
+            g.call_prefix = "helpers::";
+        }
+        g.in_module = false;
     }
     let fuel = 4 + g.rng.below(14) as usize;
     g.entry = true;
@@ -912,7 +941,7 @@ fn check(src: &str) -> Verdict {
         Ok(p) => p,
         Err(e) => return Verdict::Differ(format!("doesn't compile: {e}")),
     };
-    let ast = rattle_svm::parser::parse(rattle_svm::lexer::lex(src).unwrap()).unwrap();
+    let ast = rattle_svm::parse_program(src).unwrap();
     let want = interp::run(&ast, interp::Config::default());
     let got = run_vm(&program);
     if got.logs.iter().any(|l| l.contains("exceeded CUs")) || got.err.contains("ComputationalBudgetExceeded") {
@@ -954,6 +983,29 @@ fn env_u64(name: &str, default: u64) -> u64 {
 fn the_generator_is_deterministic() {
     assert_eq!(generate(7), generate(7));
     assert_ne!(generate(7), generate(8));
+}
+
+/// The generator reaches every construct it is meant to: within the first
+/// few hundred programs, each of these appears.
+#[test]
+fn the_generator_covers_its_constructs() {
+    let programs: Vec<String> = (0..300).map(generate).collect();
+    for needle in [
+        "u128",
+        "::MAX",
+        "#[repr(C)]",
+        "#[repr(C, packed)]",
+        "::at(",
+        "::SIZE",
+        ": [u8;",
+        "mod helpers {",
+        "use super::*;",
+        "use helpers::*;",
+        "helpers::f0(",
+        "pub fn f0(",
+    ] {
+        assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
+    }
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub mod elf;
 pub mod interp;
 pub mod error;
 pub mod lexer;
+pub mod modules;
 pub mod optimize;
 pub mod parser;
 pub mod sbpf;
@@ -20,6 +21,17 @@ pub use error::Error;
 /// Compiles Rattle source to the bytes of a Solana program (`.so`).
 pub fn compile(src: &str) -> Result<Vec<u8>, Error> {
     let out = compile_to_output(src)?;
+    Ok(elf::write(&out))
+}
+
+/// Compiles the program in the file at `path`, reading the files it loads
+/// with `mod` from disk, to the bytes of a Solana program.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn compile_file(path: &str) -> Result<Vec<u8>, Error> {
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| Error { file: Some(path.to_string()), ..Error::at(error::Pos::default(), format!("can't read it: {e}")) })?;
+    let mut read = |name: &str| std::fs::read_to_string(name).ok();
+    let out = compile_files(path, &src, &mut read, Options::default())?;
     Ok(elf::write(&out))
 }
 
@@ -42,12 +54,37 @@ impl Default for Options {
 }
 
 /// Compiles Rattle source to instructions and read-only data, with options.
+/// The source is the whole program: a `mod name;` in it finds no file.
 pub fn compile_with(src: &str, options: Options) -> Result<codegen::Output, Error> {
-    let tokens = lexer::lex(src)?;
-    let program = parser::parse(tokens)?;
-    let mut out = codegen::compile(&program)?;
+    compile_files("main.rt", src, &mut |_| None, options)
+}
+
+/// Compiles the program whose root file `root_name` holds `root`; `read`
+/// gives the source of any other file it loads with `mod`, by its name
+/// relative to the same directory as `root_name` (`lib/cpi.rt`), or `None`.
+pub fn compile_files(
+    root_name: &str,
+    root: &str,
+    read: &mut dyn FnMut(&str) -> Option<String>,
+    options: Options,
+) -> Result<codegen::Output, Error> {
+    let (program, files) = modules::load(root_name, root, read);
+    let name_file = |mut e: Error| {
+        if e.pos.file != 0 && e.file.is_none() {
+            e.file = files.names.get(e.pos.file as usize).cloned();
+        }
+        e
+    };
+    let program = program?;
+    let mut out = codegen::compile(&program).map_err(name_file)?;
     if options.optimize {
         optimize::optimize(&mut out);
     }
     Ok(out)
+}
+
+/// Parses a single-file program and resolves its inline modules, as the
+/// code generator and the interpreter take it.
+pub fn parse_program(src: &str) -> Result<ast::Program, Error> {
+    modules::load("main.rt", src, &mut |_| None).0
 }

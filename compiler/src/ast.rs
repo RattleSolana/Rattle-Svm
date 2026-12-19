@@ -120,6 +120,20 @@ pub enum Item {
     /// `use a::b;` or `use a::{b, c};`, as one path per name, with `*` for a glob.
     Use(Vec<Vec<String>>, Pos),
     Struct(StructDef),
+    /// `mod name;` or `mod name { .. }`; the modules pass replaces these.
+    Mod(ModDef),
+}
+
+#[derive(Clone, Debug)]
+pub struct ModDef {
+    pub name: String,
+    /// The items of `mod name { .. }`; `None` for `mod name;`, whose items
+    /// are in a file.
+    pub items: Option<Vec<Item>>,
+    /// The file named by `#[path = "file.rt"]`.
+    pub path: Option<String>,
+    pub public: bool,
+    pub pos: Pos,
 }
 
 /// `struct Name { field: Type, .. }`, laid out as `#[repr(C)]` or, with
@@ -129,6 +143,7 @@ pub struct StructDef {
     pub name: String,
     pub fields: Vec<FieldDef>,
     pub packed: bool,
+    pub public: bool,
     pub pos: Pos,
 }
 
@@ -210,6 +225,8 @@ pub struct FnDef {
     pub attrs: Vec<String>,
     /// The text of its `requires` and `ensures` clauses, for the prover.
     pub contracts: Vec<String>,
+    /// Marked `pub`: usable from outside its module.
+    pub public: bool,
     pub pos: Pos,
 }
 
@@ -225,6 +242,7 @@ pub struct ConstDef {
     pub name: String,
     pub ty: Type,
     pub value: Expr,
+    pub public: bool,
     pub pos: Pos,
 }
 

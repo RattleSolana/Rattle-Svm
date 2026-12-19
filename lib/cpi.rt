@@ -1,8 +1,13 @@
 // ---------------------------------------------------------------------------
 // Cross-program invocation helpers for rattle-svm programs.
 //
-// Copy this block into a program (rattle-svm compiles one file at a time).
-// It builds the C-ABI structs that `sol::invoke_signed` takes in the heap,
+// A module: import it with
+//
+//   #[path = "../lib/cpi.rt"]
+//   mod cpi;
+//   use cpi::*;
+//
+// (or copy it into a program). It builds the C-ABI structs that `sol::invoke_signed` takes in the heap,
 // which the runtime gives every program at 0x3_0000_0000 (32 KiB):
 //
 //   HEAP +    0  SolInstruction   { program_id, metas, n_metas, data, data_len }
@@ -19,35 +24,37 @@
 // the runtime checks that.
 // ---------------------------------------------------------------------------
 
-const HEAP: u64 = 0x3_0000_0000;
-const CPI_IX: u64 = HEAP;
-const CPI_METAS: u64 = HEAP + 64;
-const CPI_INFOS: u64 = HEAP + 256;
-const CPI_DATA: u64 = HEAP + 768;
-const CPI_SEEDS: u64 = HEAP + 1024;
-const CPI_SIGNERS: u64 = HEAP + 1280;
-const CPI_ADDRESS: u64 = HEAP + 1344;
-const CPI_BUMP: u64 = HEAP + 1376;
+use sol::*;
+
+pub const HEAP: u64 = 0x3_0000_0000;
+pub const CPI_IX: u64 = HEAP;
+pub const CPI_METAS: u64 = HEAP + 64;
+pub const CPI_INFOS: u64 = HEAP + 256;
+pub const CPI_DATA: u64 = HEAP + 768;
+pub const CPI_SEEDS: u64 = HEAP + 1024;
+pub const CPI_SIGNERS: u64 = HEAP + 1280;
+pub const CPI_ADDRESS: u64 = HEAP + 1344;
+pub const CPI_BUMP: u64 = HEAP + 1376;
 
 // An account in the input region, from the address of its header.
-const ACC_IS_SIGNER: u64 = 1;
-const ACC_IS_WRITABLE: u64 = 2;
-const ACC_EXECUTABLE: u64 = 3;
-const ACC_KEY: u64 = 8;
-const ACC_OWNER: u64 = 40;
-const ACC_LAMPORTS: u64 = 72;
-const ACC_DATA_LEN: u64 = 80;
-const ACC_DATA: u64 = 88;
-const ACC_GROWTH_ROOM: u64 = 10240;
+pub const ACC_IS_SIGNER: u64 = 1;
+pub const ACC_IS_WRITABLE: u64 = 2;
+pub const ACC_EXECUTABLE: u64 = 3;
+pub const ACC_KEY: u64 = 8;
+pub const ACC_OWNER: u64 = 40;
+pub const ACC_LAMPORTS: u64 = 72;
+pub const ACC_DATA_LEN: u64 = 80;
+pub const ACC_DATA: u64 = 88;
+pub const ACC_GROWTH_ROOM: u64 = 10240;
 
 // The 4 bytes after a header's flags: `accounts_ok` keeps each account's
 // data length there as the program starts, as Solana's Rust entrypoint
 // does. A CPI that resizes an account changes its `data_len` but moves
 // nothing in the input, so walking the accounts uses this length instead.
-const ACC_ORIGINAL_LEN: u64 = 4;
+pub const ACC_ORIGINAL_LEN: u64 = 4;
 
 /// The header of the account after the one at `at`.
-fn next_account(at: u64) -> u64 {
+pub fn next_account(at: u64) -> u64 {
     let end = at + ACC_DATA + load_u32(at + ACC_ORIGINAL_LEN) as u64 + ACC_GROWTH_ROOM;
     ((end + 7) & !7) + 8
 }
@@ -55,7 +62,7 @@ fn next_account(at: u64) -> u64 {
 /// The header of account `index`. Callers must first call `accounts_ok`,
 /// which checks there are no duplicate accounts (they have a short header)
 /// and records the lengths this walk uses.
-fn account(input: u64, index: u64) -> u64 {
+pub fn account(input: u64, index: u64) -> u64 {
     let mut at = input + 8;
     let mut i: u64 = 0;
     while i < index {
@@ -66,7 +73,7 @@ fn account(input: u64, index: u64) -> u64 {
 }
 
 /// Whether there are exactly `count` accounts and none is a duplicate.
-fn accounts_ok(input: u64, count: u64) -> bool {
+pub fn accounts_ok(input: u64, count: u64) -> bool {
     if load_u64(input) != count {
         return false;
     }
@@ -84,18 +91,18 @@ fn accounts_ok(input: u64, count: u64) -> bool {
 }
 
 /// The address of the program id, which follows the instruction data.
-fn program_id_at(input: u64) -> u64 {
+pub fn program_id_at(input: u64) -> u64 {
     let len_at = account(input, load_u64(input));
     len_at + 8 + load_u64(len_at)
 }
 
 /// The instruction data's address; its length is the u64 just before it.
-fn ix_data_at(input: u64) -> u64 {
+pub fn ix_data_at(input: u64) -> u64 {
     account(input, load_u64(input)) + 8
 }
 
 /// Whether the 32 bytes at `a` and at `b` are equal.
-fn key_eq(a: u64, b: u64) -> bool {
+pub fn key_eq(a: u64, b: u64) -> bool {
     load_u64(a) == load_u64(b)
         && load_u64(a + 8) == load_u64(b + 8)
         && load_u64(a + 16) == load_u64(b + 16)
@@ -103,7 +110,7 @@ fn key_eq(a: u64, b: u64) -> bool {
 }
 
 /// Fills account info `slot` from the account whose header is at `acc`.
-fn cpi_info(slot: u64, acc: u64) {
+pub fn cpi_info(slot: u64, acc: u64) {
     let at = CPI_INFOS + slot * 56;
     store_u64(at, acc + ACC_KEY);
     store_u64(at + 8, acc + ACC_LAMPORTS);
@@ -117,7 +124,7 @@ fn cpi_info(slot: u64, acc: u64) {
 }
 
 /// Fills account meta `slot`: the key at `key`, and its flags.
-fn cpi_meta(slot: u64, key: u64, writable: bool, signer: bool) {
+pub fn cpi_meta(slot: u64, key: u64, writable: bool, signer: bool) {
     let at = CPI_METAS + slot * 16;
     store_u64(at, key);
     store_u8(at + 8, writable as u8);
@@ -125,7 +132,7 @@ fn cpi_meta(slot: u64, key: u64, writable: bool, signer: bool) {
 }
 
 /// Fills seed `slot` with `len` bytes at `addr`.
-fn cpi_seed(slot: u64, addr: u64, len: u64) {
+pub fn cpi_seed(slot: u64, addr: u64, len: u64) {
     let at = CPI_SEEDS + slot * 16;
     store_u64(at, addr);
     store_u64(at + 8, len);
@@ -134,7 +141,7 @@ fn cpi_seed(slot: u64, addr: u64, len: u64) {
 /// Calls the program whose id is at `program`, with `n_metas` metas, the
 /// instruction data at CPI_DATA (`data_len` bytes) and `n_infos` infos. With
 /// `n_seeds` > 0, this program signs for the address of seeds 0..n_seeds.
-fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {
+pub fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {
     store_u64(CPI_IX, program);
     store_u64(CPI_IX + 8, CPI_METAS);
     store_u64(CPI_IX + 16, n_metas);
@@ -150,7 +157,7 @@ fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u6
 
 /// Finds the address and bump for seeds 0..n_seeds under `program`, into
 /// CPI_ADDRESS and CPI_BUMP; then adds the bump as seed n_seeds.
-fn cpi_find_address(n_seeds: u64, program: u64) {
+pub fn cpi_find_address(n_seeds: u64, program: u64) {
     if try_find_program_address(CPI_SEEDS, n_seeds, program, CPI_ADDRESS, CPI_BUMP) != 0 {
         log("no program address for these seeds");
         sol::abort();

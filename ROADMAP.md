@@ -31,8 +31,9 @@ of work from here. Each step lands with tests, in small commits.
 6. **Structs and typed accounts.** Done: `#[repr(C)]` structs over account
    data, read and written by field name (`S::at`, `S::SIZE`);
    `examples/counter.rt` uses them.
-7. **Modules.** `mod` and `use` across files, so shared code such as the
-   cross-program-call helpers becomes a library.
+7. **Modules.** Done: `mod name;`, `#[path]`, inline modules and `use`
+   with Rust's paths and visibility; `lib/cpi.rt` is a library the examples
+   import; the playground's compiler takes several files.
 8. **Better errors.** The offending source line with the error underlined,
    and suggestions; the same in the playground.
 9. **Releases.** Tagged versions with notes and prebuilt binaries.

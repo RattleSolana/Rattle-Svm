@@ -77,6 +77,7 @@ pub fn run(program: &Program, config: Config) -> Outcome {
     let mut entry = None;
     for item in &program.items {
         match item {
+            Item::Mod(_) => {}
             Item::Fn(f) => {
                 if f.attrs.iter().any(|a| a == "entrypoint") {
                     entry = Some(f.name.clone());

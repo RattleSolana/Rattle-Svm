@@ -15,12 +15,7 @@ use crate::lexer::{Tok, Token};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
     let mut p = Parser { tokens, i: 0 };
-    let mut items = Vec::new();
-    while !p.at_eof() {
-        if let Some(item) = p.item()? {
-            items.push(item);
-        }
-    }
+    let items = p.items(false)?;
     Ok(Program { items })
 }
 
@@ -155,10 +150,29 @@ impl Parser {
                 if name == "repr" && text.contains("packed") {
                     names.push("repr_packed".to_string());
                 }
+                // `#[path = "file.rt"]`, kept as `path=file.rt`.
+                if name == "path" {
+                    if let (Some(a), Some(b)) = (text.find('"'), text.rfind('"')) {
+                        if b > a {
+                            names.push(format!("path={}", &text[a + 1..b]));
+                        }
+                    }
+                }
                 names.push(name.to_string());
             }
         }
         Ok(names)
+    }
+
+    /// Items up to the end of the file, or to a `}` when `inner`.
+    fn items(&mut self, inner: bool) -> Result<Vec<Item>, Error> {
+        let mut items = Vec::new();
+        while !self.at_eof() && !(inner && self.is_punct("}")) {
+            if let Some(item) = self.item()? {
+                items.push(item);
+            }
+        }
+        Ok(items)
     }
 
     fn item(&mut self) -> Result<Option<Item>, Error> {
@@ -173,8 +187,19 @@ impl Parser {
             self.eat_punct(";");
             return Ok(None);
         }
-        self.eat_ident("pub");
+        let public = self.eat_ident("pub");
         let pos = self.pos();
+        if self.eat_ident("mod") {
+            let name = self.ident()?;
+            let path = attrs.iter().find_map(|a| a.strip_prefix("path=").map(str::to_string));
+            if self.eat_punct(";") {
+                return Ok(Some(Item::Mod(ModDef { name, items: None, path, public, pos })));
+            }
+            self.expect_punct("{")?;
+            let items = self.items(true)?;
+            self.expect_punct("}")?;
+            return Ok(Some(Item::Mod(ModDef { name, items: Some(items), path, public, pos })));
+        }
         if self.eat_ident("use") {
             let mut path = vec![self.ident()?];
             while self.eat_punct("::") {
@@ -215,10 +240,12 @@ impl Parser {
             self.expect_punct("=")?;
             let value = self.expr()?;
             self.expect_punct(";")?;
-            return Ok(Some(Item::Const(ConstDef { name, ty, value, pos })));
+            return Ok(Some(Item::Const(ConstDef { name, ty, value, public, pos })));
         }
         if self.eat_ident("fn") {
-            return Ok(Some(Item::Fn(self.function(attrs, pos)?)));
+            let mut f = self.function(attrs, pos)?;
+            f.public = public;
+            return Ok(Some(Item::Fn(f)));
         }
         if self.eat_ident("struct") {
             let name = self.ident()?;
@@ -237,9 +264,9 @@ impl Parser {
                 }
             }
             let packed = attrs.iter().any(|a| a == "repr_packed");
-            return Ok(Some(Item::Struct(StructDef { name, fields, packed, pos })));
+            return Ok(Some(Item::Struct(StructDef { name, fields, packed, public, pos })));
         }
-        Err(self.unexpected("`fn`, `const`, `struct`, `use` or `ghost`"))
+        Err(self.unexpected("`fn`, `const`, `struct`, `mod`, `use` or `ghost`"))
     }
 
     fn function(&mut self, attrs: Vec<String>, pos: Pos) -> Result<FnDef, Error> {
@@ -273,7 +300,7 @@ impl Parser {
             contracts.push(format!("{kind}{label} {text}"));
         }
         let body = self.block()?;
-        Ok(FnDef { name, params, ret, body, attrs, contracts, pos })
+        Ok(FnDef { name, params, ret, body, attrs, contracts, public: false, pos })
     }
 
     /// A struct field's type: an integer, `bool`, or `[u8; N]`.
@@ -318,7 +345,10 @@ impl Parser {
                 return Err(Error::at(pos, format!("`&[{inner}]` is not supported yet; use `&[u8]`")));
             }
             let mutable = self.eat_ident("mut");
-            let inner = self.ident()?;
+            let mut inner = self.ident()?;
+            while self.eat_punct("::") {
+                inner = format!("{inner}::{}", self.ident()?);
+            }
             if inner == "str" && !mutable {
                 return Ok(Type::Str);
             }

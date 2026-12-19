@@ -154,9 +154,9 @@ Links can load an example and verify a program: `/playground/?example=unlock&ver
 
 rattle-svm programs can call other programs and sign for their own program
 addresses, through `sol::invoke_signed`, `sol::try_find_program_address`
-and `sol::create_program_address`. [`lib/cpi.rt`](lib/cpi.rt) is a helper
-block that builds the runtime's C-ABI structs; programs carry a copy of it,
-and a test checks every copy matches.
+and `sol::create_program_address`. [`lib/cpi.rt`](lib/cpi.rt) is a library
+module that builds the runtime's C-ABI structs; programs import it with
+`#[path = "../lib/cpi.rt"] mod cpi; use cpi::*;`.
 
 [`examples/token.rt`](examples/token.rt) creates an SPL Token mint at one of
 its program addresses, with another program address as the mint authority,

@@ -39,8 +39,19 @@ the first release is tagged.
   memory such as an account's data, `S::SIZE` its size; fields read and
   written by name. `&mut S` passes where `&S` is expected, and writing
   through a `&S` is an error.
+- Modules: `mod name;` (from `name.rt` or `name/mod.rt` beside the
+  declaring file), `#[path = "file.rt"] mod name;`, and inline
+  `mod name { .. }`; `use` with globs, lists, `crate`, `self` and `super`;
+  `pub` controls what other modules see. Errors in a module's file name
+  that file. `rattle_svm::compile_files` and `compile_file` take a program
+  of several files.
+- The WebAssembly build has `compile_files`, and `playground/rattle_svm.js`
+  `compileFiles(root, files)`, for programs of several files; `compile`
+  works as before.
 
 ### Examples
+- `lib/cpi.rt` is a module that `cpi.rt` and `token.rt` import, instead of
+  each carrying a copy of it.
 - `counter.rt` reads Solana's account header and the counter through
   structs (3,192 bytes and 322 compute units, from 3,472 and 327);
   `counter_raw.rt` keeps the raw-offset version, and both pass the same

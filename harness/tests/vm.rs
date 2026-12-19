@@ -11,8 +11,7 @@ use solana_transaction::Transaction;
 
 fn example(name: &str) -> Vec<u8> {
     let path = format!("{}/../examples/{name}.rt", env!("CARGO_MANIFEST_DIR"));
-    let src = std::fs::read_to_string(&path).unwrap();
-    rattle_svm::compile(&src).unwrap_or_else(|e| panic!("{path}:{e}"))
+    rattle_svm::compile_file(&path).unwrap_or_else(|e| panic!("{path}:{e}"))
 }
 
 struct Run {

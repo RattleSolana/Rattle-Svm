@@ -14,6 +14,14 @@
 //!    An error's text starts with `line:col: `.
 //! 3. `dealloc(ptr, len)` frees the source buffer. The result stays valid
 //!    until the next `compile`.
+//!
+//! `compile_files(ptr, len)` compiles a program of several files (for
+//! `mod`). Its input is the files, the root file first, each as
+//! `name_len | name | source_len | source` (little-endian u32s and UTF-8),
+//! after a u32 count. Names are paths such as `examples/cpi.rt` and
+//! `lib/cpi.rt`; a `mod` resolves against the declaring file's directory.
+//! The result is laid out as for `compile`, and an error in a file other
+//! than the root starts with `name:line:col: `.
 
 use std::cell::RefCell;
 
@@ -41,15 +49,62 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn compile(ptr: *const u8, len: usize) -> *const u8 {
     let src = std::slice::from_raw_parts(ptr, len);
-    let (status, so, asm, err, count) = match std::str::from_utf8(src) {
-        Err(_) => (1u32, Vec::new(), String::new(), "1:1: source is not valid UTF-8".to_string(), 0),
-        Ok(src) => match crate::compile_to_output(src) {
-            Ok(out) => {
-                let so = crate::elf::write(&out);
-                (0, so, crate::asm::listing(&out), String::new(), out.text.len())
+    let result = match std::str::from_utf8(src) {
+        Err(_) => Err("1:1: source is not valid UTF-8".to_string()),
+        Ok(src) => crate::compile_to_output(src).map_err(|e| e.to_string()),
+    };
+    finish(result)
+}
+
+/// Splits `compile_files` input into (name, source) pairs.
+fn file_map(mut input: &[u8]) -> Option<Vec<(String, String)>> {
+    let word = |input: &mut &[u8]| -> Option<usize> {
+        let (w, rest) = input.split_first_chunk::<4>()?;
+        *input = rest;
+        Some(u32::from_le_bytes(*w) as usize)
+    };
+    let count = word(&mut input)?;
+    let mut files = Vec::new();
+    for _ in 0..count {
+        let text = |input: &mut &[u8]| -> Option<String> {
+            let n = word(input)?;
+            if input.len() < n {
+                return None;
             }
-            Err(e) => (1, Vec::new(), String::new(), e.to_string(), 0),
-        },
+            let (s, rest) = input.split_at(n);
+            *input = rest;
+            String::from_utf8(s.to_vec()).ok()
+        };
+        let name = text(&mut input)?;
+        let src = text(&mut input)?;
+        files.push((name, src));
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+/// # Safety
+/// `ptr` must point to `len` initialized bytes.
+#[no_mangle]
+pub unsafe extern "C" fn compile_files(ptr: *const u8, len: usize) -> *const u8 {
+    let input = std::slice::from_raw_parts(ptr, len);
+    let result = match file_map(input) {
+        None => Err("1:1: malformed file list (or a file that is not valid UTF-8)".to_string()),
+        Some(files) => {
+            let mut read = |name: &str| files.iter().find(|f| f.0 == name).map(|f| f.1.clone());
+            crate::compile_files(&files[0].0, &files[0].1, &mut read, crate::Options::default()).map_err(|e| e.to_string())
+        }
+    };
+    finish(result)
+}
+
+/// Lays out a compile's result in `RESULT` and returns its address.
+fn finish(result: Result<crate::codegen::Output, String>) -> *const u8 {
+    let (status, so, asm, err, count) = match result {
+        Ok(out) => {
+            let so = crate::elf::write(&out);
+            (0u32, so, crate::asm::listing(&out), String::new(), out.text.len())
+        }
+        Err(e) => (1, Vec::new(), String::new(), e, 0),
     };
     let mut buf = Vec::with_capacity(20 + so.len() + asm.len() + err.len());
     for word in [status, so.len() as u32, asm.len() as u32, err.len() as u32, count as u32] {

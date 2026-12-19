@@ -32,6 +32,11 @@ const PUNCTS: [&str; 47] = [
 ];
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
+    lex_file(src, 0)
+}
+
+/// Splits the source of file number `file` into tokens.
+pub fn lex_file(src: &str, file: u32) -> Result<Vec<Token>, Error> {
     let chars: Vec<char> = src.chars().collect();
     let mut out = Vec::new();
     let (mut i, mut line, mut col) = (0usize, 1u32, 1u32);
@@ -51,7 +56,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
 
     while i < chars.len() {
         let c = chars[i];
-        let pos = Pos { line, col };
+        let pos = Pos { line, col, file };
         if c.is_whitespace() {
             advance(&mut i, &mut line, &mut col, 1);
             continue;
@@ -147,7 +152,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Error> {
         advance(&mut i, &mut line, &mut col, 1);
         out.push(Token { tok: Tok::Other(c), pos });
     }
-    out.push(Token { tok: Tok::Eof, pos: Pos { line, col } });
+    out.push(Token { tok: Tok::Eof, pos: Pos { line, col, file } });
     Ok(out)
 }
 

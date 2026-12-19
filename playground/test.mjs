@@ -14,8 +14,17 @@ const compiler = await loadCompiler(readFileSync(join(root, "playground/rattle_s
 const out = mkdtempSync(join(tmpdir(), "rattle-svm-"));
 let failed = 0;
 
+// Every file an example may load with `mod`: the examples and lib/.
+const files = {};
+for (const dir of ["examples", "lib"]) {
+  for (const f of readdirSync(join(root, dir)).filter((f) => f.endsWith(".rt"))) {
+    files[`${dir}/${f}`] = readFileSync(join(root, dir, f), "utf8");
+  }
+}
+
 for (const file of readdirSync(join(root, "examples")).filter((f) => f.endsWith(".rt")).sort()) {
-  const r = compiler.compile(readFileSync(join(root, "examples", file), "utf8"));
+  const src = files[`examples/${file}`];
+  const r = src.includes("\nmod ") ? compiler.compileFiles(`examples/${file}`, files) : compiler.compile(src);
   if (!r.ok) {
     console.log(`FAIL ${file}: ${r.error}`);
     failed++;
@@ -34,6 +43,21 @@ const bad = compiler.compile("#[entrypoint]\nfn entrypoint() -> u64 {\n    1 +\n
 const errOk = !bad.ok && /^4:1: /.test(bad.error);
 console.log(`${errOk ? "ok  " : "FAIL"} errors carry line:col: ${bad.error}`);
 if (!errOk) failed++;
+
+// The single-file and multi-file entry points agree, and an error in a
+// module names its file.
+const one = compiler.compile(files["examples/hello.rt"]);
+const many = compiler.compileFiles("examples/hello.rt", { "examples/hello.rt": files["examples/hello.rt"] });
+const agree = one.ok && many.ok && one.so.length === many.so.length && one.so.every((b, i) => b === many.so[i]);
+console.log(`${agree ? "ok  " : "FAIL"} compile and compileFiles agree on hello.rt`);
+if (!agree) failed++;
+const modErr = compiler.compileFiles("src/main.rt", {
+  "src/main.rt": "mod util;\nuse util::*;\nfn entrypoint() -> u64 { twice(2) }\n",
+  "src/util.rt": "pub fn twice(x: u64) -> u64 {\n    x * 2 +\n}\n",
+});
+const modOk = !modErr.ok && /^src\/util\.rt:3:1: /.test(modErr.error);
+console.log(`${modOk ? "ok  " : "FAIL"} errors in a module name its file: ${modErr.error}`);
+if (!modOk) failed++;
 
 if (failed) {
   console.log(`${failed} failed`);

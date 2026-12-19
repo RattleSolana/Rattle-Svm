@@ -83,8 +83,9 @@ fn entrypoint() -> u64 {
 
 ## Items
 
-A file holds functions, constants and `use` declarations. `pub` is accepted
-and ignored, since a program is one file.
+A file holds functions, constants, structs, modules and `use`
+declarations. `pub` makes an item usable from other modules (see
+[Modules](#modules)).
 
 **Functions** take up to 32 words of arguments (see [Types](#types) for
 how many words each type takes) and return a value of one word or a `u128`.
@@ -145,7 +146,86 @@ fn entrypoint() -> u64 {
 **`use`** brings builtins from the `sol` module into scope, singly, as a
 group, or all of them: `use sol::log;`, `use sol::{log, log_u64};`,
 `use sol::*;`. Without `use`, call them by path: `sol::log("hi")`. A function
-of the program with the same name as a builtin takes precedence.
+of the program with the same name as a builtin takes precedence. `use` also
+imports from the program's own modules.
+
+## Modules
+
+A program can span files. `mod name;` loads `name.rt` (or `name/mod.rt`)
+from the directory of the file that declares it, and
+`#[path = "file.rt"] mod name;` loads that file, relative to the same
+directory. `mod name { .. }` declares a module inline.
+
+```rust
+mod math {
+    pub const SCALE: u64 = 1_000;
+
+    pub fn scaled(x: u64) -> u64 {
+        x * SCALE + offset()
+    }
+
+    // Private: usable in `math` and modules inside it, not outside.
+    fn offset() -> u64 {
+        7
+    }
+}
+
+use math::scaled;
+
+fn entrypoint() -> u64 {
+    if scaled(2) == 2_007 && math::SCALE == 1_000 { 0 } else { 1 }
+}
+```
+
+Names resolve as in Rust:
+
+- A module sees its own items and what it imports with `use`, nothing
+  else: a module that calls `log` needs its own `use sol::log;` (or
+  `use super::*;` when the parent imports it).
+- Paths start with `crate` (the root file), `self`, `super`, or a name in
+  scope: `crate::math::scaled`, `super::SCALE`, `math::SCALE`.
+- `use a::b;`, `use a::{b, c};` and `use a::*;` import items; a glob
+  brings in everything the importing module could name through `a::`.
+- An item is visible outside its module only if it is `pub`; a module's
+  own items and its ancestors' are always visible to it.
+- Every item has one name per program, so two modules may each have a
+  `HEAP`; a function's symbol in the ELF is its full path (`cpi::account`).
+- The `#[entrypoint]` belongs in the root file.
+
+[`lib/cpi.rt`](../lib/cpi.rt) is a library loaded this way: the examples
+that call other programs start with
+
+```text
+#[path = "../lib/cpi.rt"]
+mod cpi;
+use cpi::*;
+```
+
+The command line reads module files from disk. The playground's compiler
+takes them as a map of file names to sources (`compileFiles` in
+[`playground/rattle_svm.js`](../playground/rattle_svm.js)).
+
+```rust,compile_fail
+// error: `offset` is private to module `math`
+mod math {
+    fn offset() -> u64 {
+        7
+    }
+}
+
+fn entrypoint() -> u64 {
+    math::offset()
+}
+```
+
+```rust,compile_fail
+// error: can't find module `util`
+mod util;
+
+fn entrypoint() -> u64 {
+    0
+}
+```
 
 ## Types
 
@@ -514,9 +594,8 @@ fn entrypoint(input: u64) -> u64 {
 
 ## Cross-program calls
 
-[`lib/cpi.rt`](../lib/cpi.rt) is a block of helpers to copy into a program
-(rattle-svm compiles one file at a time, so there are no modules yet). It
-lays out the C-ABI structures that `invoke_signed` takes in the heap, and
+[`lib/cpi.rt`](../lib/cpi.rt) is a module of helpers (see
+[Modules](#modules)) that lays out the C-ABI structures that `invoke_signed` takes in the heap, and
 provides:
 
 | Helper | Does |
@@ -624,5 +703,6 @@ fn entrypoint() -> u64 {
 
 Also not supported yet: signed integers, structs by value or inside
 structs, enums, arrays outside struct fields,
-tuples, closures, traits, generics, modules across files, and `unsafe`.
+tuples, closures, traits, generics, `pub(crate)` and other restricted
+visibility, re-exports with `pub use`, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

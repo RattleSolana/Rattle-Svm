@@ -12,8 +12,7 @@ use std::str::FromStr;
 
 fn compile(name: &str) -> Vec<u8> {
     let path = format!("{}/../examples/{name}.rt", env!("CARGO_MANIFEST_DIR"));
-    let src = std::fs::read_to_string(&path).unwrap();
-    rattle_svm::compile(&src).unwrap_or_else(|e| panic!("{path}:{e}"))
+    rattle_svm::compile_file(&path).unwrap_or_else(|e| panic!("{path}:{e}"))
 }
 
 pub fn system() -> Address {
@@ -40,14 +39,13 @@ fn setup(name: &str) -> (LiteSVM, Address, Keypair) {
 }
 
 #[test]
-fn every_helper_block_matches_lib() {
-    let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/cpi.rt")).unwrap();
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples")).unwrap() {
-        let path = entry.unwrap().path();
+fn the_examples_import_the_library() {
+    // The examples load lib/cpi.rt as a module rather than keep copies.
+    for name in ["cpi", "token"] {
+        let path = format!("{}/../examples/{name}.rt", env!("CARGO_MANIFEST_DIR"));
         let src = std::fs::read_to_string(&path).unwrap();
-        if src.contains("Cross-program invocation helpers for rattle-svm programs.") {
-            assert!(src.contains(lib.trim()), "{} has an outdated copy of lib/cpi.rt", path.display());
-        }
+        assert!(src.contains("#[path = \"../lib/cpi.rt\"]\nmod cpi;"), "{path} doesn't import lib/cpi.rt");
+        assert!(!src.contains("Cross-program invocation helpers for rattle-svm programs."), "{path} has a copy of lib/cpi.rt");
     }
 }
 
