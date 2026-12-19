@@ -2,6 +2,33 @@
 
 All notable changes to rattle-svm. Versions follow semantic versioning.
 
+## [Unreleased]
+
+### Compiler
+- The optimizer works across branches and calls. It knows which registers a
+  return or a call reads; that the entry point's input is at its fixed
+  address; and constant arguments that every call agrees on. It tracks
+  value ranges: an address that a load or store just used is below 2^36,
+  so adding a small offset to it can't overflow, and that check goes.
+  Jumps whose outcome is known go straight on. Branches are inverted rather
+  than jumped over, `add` folds into the next load's offset, and functions
+  no call reaches are removed. Every check the optimizer can't prove away
+  stays.
+- Small functions (12 expressions or fewer) and functions called once are
+  inlined when optimizing.
+- Same source, against 0.1.0: counter increment 322 to 254 compute units
+  (3,192 to 2,256 bytes), below minimal Rust's 256; AMM swap 697 to 545
+  (10,200 to 7,992 bytes); bonding curve 26,632 to 24,512 bytes.
+
+### Testing
+- Differential testing reads the entry point's input, and pointers stored
+  to memory and read back. 100,000 cases from each of two seeds agree with
+  the reference interpreter after every optimizer change.
+
+### Playground
+- Verify also tries a copy of the 0.1.0 compiler, which built the devnet
+  examples, and says which version matched.
+
 ## [0.1.0] - 2026-12-19
 
 The first release: a compiler from Rattle to Solana sBPF v3 programs, as a

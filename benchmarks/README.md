@@ -19,17 +19,17 @@ The same three programs, written four ways, measured in Solana's VM:
 | hello | Anchor | 50088 | 288 | 0.12942 |
 | hello | Rust (solana-program) | 10552 | 154 | 0.02762 |
 | hello | Rust (pinocchio, no_std) | 3456 | 107 | 0.00934 |
-| counter (increment) | Rattle (rattle-svm) | 3192 | 322 | 0.00866 |
+| counter (increment) | Rattle (rattle-svm) | 2256 | 254 | 0.00625 |
 | counter (increment) | Anchor | 83568 | 1510 | 0.21563 |
 | counter (increment) | Rust (solana-program) | 11000 | 607 | 0.02877 |
 | counter (increment) | Rust (pinocchio, no_std) | 4832 | 256 | 0.01289 |
-| AMM (swap, mean of 100) | Rattle (rattle-svm) | 10200 | 697 | 0.02671 |
+| AMM (swap, mean of 100) | Rattle (rattle-svm) | 7992 | 545 | 0.02102 |
 | AMM (swap, mean of 100) | Anchor | 102616 | 2100 | 0.26468 |
 | AMM (swap, mean of 100) | Rust (solana-program) | 19344 | 1111 | 0.05026 |
 | AMM (swap, mean of 100) | Rust (pinocchio, no_std) | 12104 | 743 | 0.03161 |
 
 Compute units are per call: hello's one call, an increment of the counter,
-and the mean of 100 swaps of random size for the AMM (Rattle 688–710;
+and the mean of 100 swaps of random size for the AMM (Rattle 537–560;
 Anchor 2,030–2,118; solana-program 1,040–1,128; pinocchio 672–760).
 Deploy rent is the rent-exempt minimum of the program's ProgramData account:
 the program plus the loader's 45-byte header. The Solana CLI reserves twice
@@ -41,29 +41,34 @@ the program's length by default, which roughly doubles these figures
 **Where Rattle wins**
 
 * **Size.** hello is 736 bytes: 4.7× smaller than minimal Rust and 68×
-  smaller than Anchor. The counter (3,192 bytes) and the AMM (10,200) are
-  smaller than minimal Rust (4,832 and 12,104), and a twenty-fourth and a
-  tenth of Anchor. Size sets the rent to deploy, so deploy cost follows the
-  same ratios.
-* **Compute, on arithmetic.** An AMM swap costs 697 units: less than
-  minimal Rust (743), solana-program Rust (1,111) and a third of Anchor
-  (2,100). It needs a 128-bit multiply and divide, which rattle-svm compiles
-  from its `u128` type (32-bit partial products, and Knuth's long division
-  on 32-bit digits), and its optimizer keeps the hot values in registers.
-* **Compute, on small programs.** hello costs what minimal Rust costs (105
-  vs 107 units).
+  smaller than Anchor. The counter (2,256 bytes) and the AMM (7,992) are
+  smaller than minimal Rust (4,832 and 12,104), and a thirty-seventh and a
+  thirteenth of Anchor. Size sets the rent to deploy, so deploy cost
+  follows the same ratios.
+* **Compute, on arithmetic.** An AMM swap costs 545 units: less than
+  minimal Rust (743), half of solana-program Rust (1,111) and a quarter of
+  Anchor (2,100). Rattle's dearest swap (560) costs less than minimal Rust's
+  cheapest (672). It needs a 128-bit multiply and divide, which rattle-svm
+  compiles from its `u128` type (32-bit partial products, and Knuth's long
+  division on 32-bit digits), and its optimizer keeps the hot values in
+  registers.
+* **Compute, on the counter.** An increment costs 254 units against minimal
+  Rust's 256, solana-program Rust's 607 and Anchor's 1,510.
 
-**Where Rattle loses**
+**How close it is, and what wasn't given up**
 
-* **Compute on the counter, against minimal Rust.** An increment costs 322
-  units against minimal Rust's 256 (1.3×), though less than solana-program
-  Rust (607) and a fifth of Anchor (1,510). One visible part of the
-  difference: rattle-svm's counter checks every addition it makes while
-  finding the account, where pinocchio's uses unchecked pointer offsets.
-
-These are three small programs. A program that needs more than r6..r9 for
-its hot values, or that rattle-svm's simple code generator handles badly,
-can still cost more than hand-written Rust.
+* On the counter and on hello (105 vs 107) Rattle leads minimal Rust by 2
+  units: call those ties.
+* Every Rattle addition is still checked unless the optimizer proves it
+  can't overflow. The counter's source didn't change; the optimizer now
+  knows, for example, that an address a load just read through is below
+  2^36 (every mapped region ends below 2^35), so adding a small offset to it
+  can't overflow, and that check goes. The Rust programs are built with
+  `overflow-checks = true` too; pinocchio's counter finds its account with
+  unchecked pointer offsets.
+* These are three small programs. A program that needs more than r6..r9 for
+  its hot values, or that rattle-svm's simple code generator handles badly,
+  can still cost more than hand-written Rust.
 
 ### History
 
@@ -79,6 +84,12 @@ the counter are in [`results.json`](results.json) at each commit.
 | Optimizer: unreachable code, jump chains, jumps to the next instruction | 771 | 10,952 |
 | Optimizer: loads of stack slots just stored, dead stores | 752 | 10,696 |
 | Optimizer: comparisons straight into jumps, loads into their copies | 697 | 10,200 |
+| 0.1.0, then: registers a return or a call doesn't read are dead | 668 | 9,856 |
+| Optimizer: facts across branches; the entry's input address, constant arguments | 622 | 9,136 |
+| Optimizer: syscalls' and callees' argument counts; boolean jumps | 613 | 9,056 |
+| Optimizer: jumps whose outcome is known go straight on | 600 | 8,960 |
+| Optimizer: inverted branches, unreached functions; small functions inlined | 564 | 8,400 |
+| Optimizer: value ranges, address additions folded into offsets | 545 | 7,992 |
 
 The counter went from 3,472 bytes and 327 units to 3,192 and 322 when
 `examples/counter.rt` moved to typed accounts (structs): a field read is one
@@ -93,6 +104,14 @@ The optimizer's whole effect, from `u128` to now:
 | counter (increment) | 4,728 | 3,472 | 480 | 327 |
 | counter, with structs | 3,472 | 3,192 | 327 | 322 |
 | AMM (swap, mean of 100) | 13,368 | 10,200 | 987 | 697 |
+
+Since 0.1.0, with the same source:
+
+| Program | Size, 0.1.0 | Size now | Units, 0.1.0 | Units now |
+|---|---:|---:|---:|---:|
+| hello | 736 | 736 | 105 | 105 |
+| counter (increment) | 3,192 | 2,256 | 322 | 254 |
+| AMM (swap, mean of 100) | 10,200 | 7,992 | 697 | 545 |
 
 ## Same behaviour, checked
 
@@ -120,7 +139,7 @@ numbers and state are compared.
   because Rattle checks all arithmetic; Anchor's own templates enable them too.
 * Programs run in [litesvm](https://github.com/LiteSVM/litesvm) 0.18.4
   with mainnet's feature set; compute units come from transaction metadata.
-* Rattle programs are compiled by rattle-svm at commit `9d1f687`.
+* Rattle programs are compiled by rattle-svm at commit `7c78953`.
 
 To reproduce:
 

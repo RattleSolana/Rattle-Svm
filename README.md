@@ -136,7 +136,10 @@ deterministic and has no toolchain to pin, so anyone can do this check in
 a browser tab. When the compiler's output changes, a program matches again
 once it is redeployed, so the examples were redeployed for 0.1.0; the
 earlier ids (`7cRrQcR4…`, `5kbvAcXT…`, `9DfNnunA…`, `DBKYSX2a…`) are
-programs compiled by an earlier version. The check:
+programs compiled by an earlier version. The compiler has changed since
+0.1.0 and makes smaller, faster code, so the page keeps a copy of the 0.1.0
+compiler (`rattle_svm-0.1.0.wasm`): when the current one doesn't match, it
+tries 0.1.0 and says which version matched. The check, with 0.1.0:
 
 ```console
 $ node playground/verify-devnet.mjs
@@ -208,13 +211,16 @@ anything is measured. [Full results, method and caveats](benchmarks/).
 | | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
 |---|---:|---:|---:|---:|
 | hello: size | **736 B** | 3,456 B | 10,552 B | 50,088 B |
-| counter: size | **3,192 B** | 4,832 B | 11,000 B | 83,568 B |
-| counter: compute units | 322 | **256** | 607 | 1,510 |
-| AMM swap: compute units | **697** | 743 | 1,111 | 2,100 |
+| counter: size | **2,256 B** | 4,832 B | 11,000 B | 83,568 B |
+| counter: compute units | **254** | 256 | 607 | 1,510 |
+| AMM swap: compute units | **545** | 743 | 1,111 | 2,100 |
 
 Rattle makes the smallest programs of the four, so they're the cheapest to
-deploy. On compute it beats all three on the AMM swap and loses to minimal
-Rust on the counter (322 vs 256 units). The swap cost 7,056 units before
+deploy. On compute it beats all three on the AMM swap and ties minimal Rust
+on the counter (254 vs 256 units), with every addition still checked unless
+the optimizer proves it can't overflow. The devnet programs above were
+compiled by 0.1.0 (counter 3,192 B and 322 units, AMM swap 697); these
+numbers are from the compiler now. The swap cost 7,056 units before
 rattle-svm had `u128`, and 987 before its optimizer.
 
 ## One file, two tools
