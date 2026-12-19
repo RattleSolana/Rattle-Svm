@@ -10,7 +10,8 @@
 //! shadowing, byte strings and indexing, heap loads and stores, `u128`
 //! arithmetic, `T::MAX`, calls with more than five words of arguments, and
 //! structs (packed or not) over the heap, read and written by field, and
-//! helpers inside a module.
+//! helpers inside a module, and an entry point that reads its input through
+//! the input region's address.
 //!
 //! `RATTLE_DIFF_CASES` sets how many cases run (500 by default) and
 //! `RATTLE_DIFF_SEED` the first case. A failing case is written to
@@ -713,9 +714,32 @@ impl Gen {
             // A string parameter's length is unknown; indexes run past 16.
             self.declare(Var { name: n, ty: p, assignable: false, len: 16 });
         }
+        // Sometimes the entry point takes the input region's address, an
+        // ordinary u64 to the rest of the program (checked arithmetic on it
+        // can overflow), and reads the input through it.
+        let input = name == "entrypoint" && self.rng.chance(50);
+        if input {
+            ps.push("input: u64".to_string());
+            self.declare(Var { name: "input".to_string(), ty: Ty::U64, assignable: false, len: 0 });
+        }
         let vis = if self.in_module { "pub " } else { "" };
         self.line(&format!("{vis}fn {name}({}) -> {} {{", ps.join(", "), ret.name()));
         self.indent += 1;
+        if input {
+            for _ in 0..self.rng.below(4) {
+                // The input of a call with no accounts and no data: the
+                // account count, the data length, then the program id.
+                let (ty, f, at) = if self.rng.chance(50) {
+                    (Ty::U64, "load_u64", 8 * self.rng.below(6))
+                } else {
+                    (Ty::U8, "load_u8", 16 + self.rng.below(32))
+                };
+                let n = self.fresh("i");
+                let f = self.builtin(f);
+                self.line(&format!("let {n}: {} = {f}(input + {at});", ty.name()));
+                self.declare(Var { name: n, ty, assignable: false, len: 0 });
+            }
+        }
         while self.fuel > 0 {
             self.stmt();
         }
@@ -892,6 +916,10 @@ fn generate(seed: u64) -> String {
 
 // -------------------------------------------------------------- comparison
 
+/// Every case runs as the same program id, so the interpreter can be given
+/// the same input as the VM.
+const PROGRAM_ID: [u8; 32] = [7; 32];
+
 struct VmRun {
     ok: bool,
     logs: Vec<String>,
@@ -902,7 +930,7 @@ struct VmRun {
 
 fn run_vm(program: &[u8]) -> VmRun {
     let mut svm = LiteSVM::new().with_mainnet_features();
-    let id = Address::new_unique();
+    let id = Address::new_from_array(PROGRAM_ID);
     svm.add_program(id, program).expect("the VM accepts the program");
     let payer = Keypair::new();
     svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
@@ -942,7 +970,10 @@ fn check(src: &str) -> Verdict {
         Err(e) => return Verdict::Differ(format!("doesn't compile: {e}")),
     };
     let ast = rattle_svm::parse_program(src).unwrap();
-    let want = interp::run(&ast, interp::Config::default());
+    // The input of a call with no accounts and no instruction data.
+    let mut input = vec![0u8; 16];
+    input.extend_from_slice(&PROGRAM_ID);
+    let want = interp::run(&ast, interp::Config { input, ..interp::Config::default() });
     let got = run_vm(&program);
     if got.logs.iter().any(|l| l.contains("exceeded CUs")) || got.err.contains("ComputationalBudgetExceeded") {
         return Verdict::OutOfCompute;
@@ -1003,6 +1034,9 @@ fn the_generator_covers_its_constructs() {
         "use helpers::*;",
         "helpers::f0(",
         "pub fn f0(",
+        "fn entrypoint(input: u64)",
+        "load_u64(input + ",
+        "load_u8(input + ",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }
