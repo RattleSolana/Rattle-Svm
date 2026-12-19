@@ -723,3 +723,39 @@ fn other(x: &a::Ctx) -> u64 { 0 }
     let take = &json[json.find("\"take\"").unwrap()..json.find("\"other\"").unwrap()];
     assert!(take.contains("\"vault\"") && take.contains(r#"{ "arg": "seed" }"#), "{json}");
 }
+
+/// A Token-2022 multisig is 355 bytes, and its signer keys, which whoever
+/// creates it chooses, cover the bytes a mint or a token account is read
+/// at, byte 165 included: it is neither.
+#[test]
+fn a_token_2022_multisig_is_neither_mint_nor_token_account() {
+    // m, n, is_initialized, then 11 signer keys.
+    let multisig = |fill: &dyn Fn(&mut Vec<u8>)| {
+        let mut d = vec![0u8; 355];
+        d[0] = 1;
+        d[1] = 11;
+        d[2] = 1;
+        fill(&mut d);
+        d
+    };
+    let mint_src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, #[mint] mint: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let key = Address::new_unique();
+    let as_mint = multisig(&|d| {
+        d[36..44].copy_from_slice(&u64::MAX.to_le_bytes()); // supply
+        d[45] = 1;
+        d[165] = 1;
+    });
+    assert_eq!(run_with(mint_src, &[(key, owned(as_mint, TOKEN_2022), false)]), 2011);
+
+    let token_src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, #[mint] mint: Account, #[token(mint = mint)] t: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let (mint, t, owner) = (Address::new_unique(), Address::new_unique(), Address::new_unique());
+    let as_token = multisig(&|d| {
+        d[0..32].copy_from_slice(mint.as_ref());
+        d[32..64].copy_from_slice(owner.as_ref());
+        d[64..72].copy_from_slice(&u64::MAX.to_le_bytes()); // amount
+        d[108] = 1;
+        d[165] = 2;
+    });
+    let m = (mint, owned(mint_data(true), TOKEN_2022), false);
+    assert_eq!(run_with(token_src, &[m, (t, owned(as_token, TOKEN_2022), false)]), 2011);
+}

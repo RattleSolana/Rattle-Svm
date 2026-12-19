@@ -61,6 +61,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   struct's checks find each one there; a compile-time check makes sure
   every instruction using the struct takes each such argument, with one
   type for each across instructions.
+- A Token-2022 multisig (355 bytes) passed `#[mint]` and `#[token]`:
+  byte 165, where Token-2022 marks a mint or token account with
+  extensions, falls inside its sixth signer key, and the creator chooses
+  the keys, so it could pose as a mint with any supply or a token account
+  with any amount. Token-2022 pads accounts around that size, so a mint or
+  token account of exactly 355 bytes is now refused (2011).
 
 ### Compiler
 - Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with

@@ -412,7 +412,8 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             // with extensions to 165 bytes and puts its kind after: 1 for
             // a mint, 2 for a token account. Anything else, a mint passed as
             // a token account or the other way, is refused: their fields
-            // overlap.
+            // overlap. Token-2022 never makes a mint or token account of 355
+            // bytes, a multisig's size: its signer keys cover byte 165.
             let (len, kind, what) = if f.mint { (82, 1, "a mint") } else { (165, 2, "a token account") };
             second.push_str(&format!(
                 "    if {} {{\n        sol::log(\"{who}: must be owned by a token program\");\n        return 2004;\n    }}\n",
@@ -424,7 +425,7 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
                 ));
             } else {
                 second.push_str(&format!(
-                    "    let len{k} = sol::load_u64(a{k} + 80);\n    if len{k} != {len} && !({} && len{k} > 165 && sol::load_u8(a{k} + 88 + 165) == {kind}) {{\n        sol::log(\"{who}: not {what}\");\n        return 2011;\n    }}\n",
+                    "    let len{k} = sol::load_u64(a{k} + 80);\n    if len{k} != {len} && !({} && len{k} > 165 && len{k} != 355 && sol::load_u8(a{k} + 88 + 165) == {kind}) {{\n        sol::log(\"{who}: not {what}\");\n        return 2011;\n    }}\n",
                     is_token_2022(&format!("a{k} + 40")),
                 ));
             }
