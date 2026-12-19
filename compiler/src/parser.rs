@@ -50,6 +50,9 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
     if let Some(e) = internal_calls(&items, &p.made_at) {
         return Err(e);
     }
+    if let Some(e) = stack_addresses(&items, &p.made_at) {
+        return Err(e);
+    }
     let mut warnings = Vec::new();
     if !p.interface.instructions.is_empty() || !p.interface.structs.is_empty() {
         warnings = reserved_stores(&items, &p.made_at);
@@ -102,6 +105,77 @@ fn internal_calls(items: &[Item], made_at: &[Pos]) -> Option<Error> {
             _ => {}
         }
     }
+    found
+}
+
+/// The first place the program's own code gives a builtin that reaches
+/// memory (`load_u64`, `store_u8`, `memcpy`, a syscall), `S::at` or
+/// `T::slice_at` a constant in the stack region: the stack is the
+/// compiler's own, whose slots the optimizer keeps in registers and whose
+/// stores it may drop (LANGUAGE.md, the memory map). A constant made of
+/// literals, `+`, `-`, casts and `const`s; generated code is exempt.
+fn stack_addresses(items: &[Item], made_at: &[Pos]) -> Option<Error> {
+    const FROM: u128 = 0x2_0000_0000;
+    const TO: u128 = 0x3_0000_0000;
+    fn consts(items: &[Item], out: &mut std::collections::HashMap<String, Expr>) {
+        for item in items {
+            match item {
+                Item::Const(c) => {
+                    out.insert(c.name.clone(), c.value.clone());
+                }
+                Item::Mod(m) => consts(m.items.as_deref().unwrap_or(&[]), out),
+                _ => {}
+            }
+        }
+    }
+    fn constant(e: &Expr, named: &std::collections::HashMap<String, Expr>, depth: u32) -> Option<u128> {
+        if depth > 32 {
+            return None;
+        }
+        match &e.kind {
+            ExprKind::Int(v, _) => Some(*v),
+            ExprKind::Cast(a, _) => constant(a, named, depth + 1),
+            ExprKind::Binary(BinOp::Add, a, b) => constant(a, named, depth + 1)?.checked_add(constant(b, named, depth + 1)?),
+            ExprKind::Binary(BinOp::Sub, a, b) => constant(a, named, depth + 1)?.checked_sub(constant(b, named, depth + 1)?),
+            ExprKind::Path(p) if p.len() == 1 => constant(named.get(&p[0])?, named, depth + 1),
+            _ => None,
+        }
+    }
+    const MEMORY: [&str; 18] = [
+        "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8", "store_u16", "store_u32", "store_u64",
+        "store_u128", "memcpy", "memcmp", "memset", "sha256", "log_pubkey", "log_data", "invoke_signed", "create_program_address",
+    ];
+    let mut named = std::collections::HashMap::new();
+    consts(items, &mut named);
+    let mut found = None;
+    let mut each = |e: &Expr| {
+        let ExprKind::Call(path, args) = &e.kind else { return };
+        let name = path.last().map(String::as_str).unwrap_or("");
+        let builtin = (path.len() == 1 || (path.len() == 2 && path[0] == "sol")) && (MEMORY.contains(&name) || name == "try_find_program_address");
+        let at = path.len() == 2 && matches!(name, "at" | "slice_at");
+        if !(builtin || at) || made_at.contains(&e.pos) || found.is_some() {
+            return;
+        }
+        for a in args {
+            if let Some(v) = constant(a, &named, 0).filter(|v| (FROM..TO).contains(v)) {
+                found = Some(
+                    Error::at(a.pos, format!("`{name}` is given {v:#x}, which is in the stack (0x2_0000_0000 up to 0x3_0000_0000), the compiler's own"))
+                        .help("keep data in a local, the heap (from 0x3_0000_0000) or account data"),
+                );
+                return;
+            }
+        }
+    };
+    fn walk(items: &[Item], each: &mut dyn FnMut(&Expr)) {
+        for item in items {
+            match item {
+                Item::Fn(f) => crate::codegen::visit_block(&f.body, each),
+                Item::Mod(m) => walk(m.items.as_deref().unwrap_or(&[]), each),
+                _ => {}
+            }
+        }
+    }
+    walk(items, &mut each);
     found
 }
 

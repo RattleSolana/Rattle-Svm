@@ -1228,6 +1228,20 @@ VM allows it, but what it finds there depends on how the compiler laid out
 the program, and the optimizer relies on no program doing it (it keeps
 locals in registers and removes stores nobody reads). Use string literals
 and locals by name, and the heap or account data for anything addressed.
+A constant address in the stack, given to a builtin that reads or writes
+memory (`load_u64`, `store_u8`, `memcpy`, `sha256`, ..) or to `S::at`,
+is an error; an address into the stack computed at run time is undefined
+behaviour all the same.
+
+```rust,compile_fail
+// error: which is in the stack
+use sol::store_u64;
+
+fn entrypoint() -> u64 {
+    store_u64(0x2_0000_0ff8, 1);
+    0
+}
+```
 
 ```rust
 use sol::{load_u64, store_u64, log_u64};

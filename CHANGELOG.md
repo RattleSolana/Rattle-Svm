@@ -4,6 +4,14 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
 
 ## [Unreleased]
 
+### Security
+- Audit of 482d38e, R1: a constant address in the stack region
+  (0x2_0000_0000 up to 0x3_0000_0000), given to a builtin that reads or
+  writes memory, a syscall taking addresses, `S::at` or `T::slice_at`, is
+  an error. The stack is the compiler's own, and since the optimizer keeps
+  more slots in registers a store there could be lost or change a local.
+  A computed stack address stays undefined behaviour (documented). Tested.
+
 ### Optimizer
 - Slots are private one by one, not a whole frame at a time. A function
   that indexes a local array, passes more than five words of arguments, or

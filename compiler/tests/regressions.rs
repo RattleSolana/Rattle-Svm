@@ -930,3 +930,23 @@ fn entrypoint() -> u64 {
     let saved = out.text[start..end].iter().filter(|i| (6..=9).contains(&i.dst) || (6..=9).contains(&i.src)).count();
     assert!(saved > 0, "no local of `entrypoint` was kept in r6..r9");
 }
+
+/// Audit of 482d38e, R1: the stack is the compiler's own, and more
+/// functions now keep slots in registers or forget stores to them, so a
+/// constant address in the stack region, given to a builtin that reads or
+/// writes memory or to `S::at`, is an error.
+#[test]
+fn a_constant_stack_address_is_refused() {
+    for src in [
+        "use sol::*;\nfn entrypoint() -> u64 { store_u64(0x2_0000_0ff8, 1); 0 }",
+        "use sol::*;\nfn entrypoint() -> u64 { load_u64(0x2_0000_0000 + 8) }",
+        "use sol::*;\nconst FRAME: u64 = 0x2_0000_1000;\nfn entrypoint() -> u64 { memcpy(0x3_0000_0000, FRAME - 8, 8); 0 }",
+        "#[repr(C)]\nstruct S { a: u64 }\nfn entrypoint() -> u64 { let s = S::at(0x2_0000_0f00); s.a }",
+        "use sol::*;\nfn entrypoint() -> u64 { let x = u64::slice_at(0x2_0000_0f00 as u64, 2); x[0] }",
+    ] {
+        let e = rattlec::compile(src).map(|_| ()).expect_err(src).render();
+        assert!(e.contains("is in the stack"), "{src}\n---\n{e}");
+    }
+    // The heap and the input are fine.
+    rattlec::compile("use sol::*;\nfn entrypoint() -> u64 { store_u64(0x3_0000_0000, 1); load_u64(0x4_0000_0000) }").unwrap();
+}
