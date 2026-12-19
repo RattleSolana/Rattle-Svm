@@ -20,6 +20,13 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   compiled. Which arguments are addresses now comes from one table beside
   the builtins' signatures (`codegen::address_args`), and a test requires
   an entry for every builtin. Tested failing first.
+- Audit of 76af404..17ae5b5, bug 2: a reference into a struct value in a
+  stack frame could outlive it, returned (`&mut p`, through a `let`, or
+  in a tuple), given out of the block declaring the value, or stored in
+  memory directly or by a function its parameter is passed to, and then
+  pointed at reused stack. Each is now an error, as Rust's E0515 and
+  E0597 are (the reference rules in docs/LANGUAGE.md). Tested failing
+  first.
 - Audit of 482d38e, R2: a test that the optimizer's range analysis never
   removes a local array's index check while the index can be out of bounds
   (`harness/tests/bounds.rs`: eight programs over every byte of input,

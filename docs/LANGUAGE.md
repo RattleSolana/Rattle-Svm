@@ -886,6 +886,33 @@ fn entrypoint() -> u64 {
 }
 ```
 
+A reference into a value can't outlive it, as in Rust: a function can't
+return `&mut p` of a value in its frame (nor a field of one, nor a tuple
+holding one, nor a `let` given one), since the frame is gone when it
+returns; a block can't give a reference to a value declared inside it;
+a reference variable can't be given one to a value declared after it;
+and one can't be stored in memory (a struct's field, or a function that
+keeps its parameter there), which outlives every frame. Each is an error
+saying what the reference points into. A `mut` value parameter counts
+as part of the frame, since it is the function's own copy.
+
+```rust,compile_fail
+// error: returns a reference into `p`, a value in this function's frame, which is gone when it returns
+use sol::*;
+
+#[repr(C)]
+struct Point { x: u64, y: u64 }
+
+fn origin() -> &mut Point {
+    let mut p = Point { x: 0, y: 0 };
+    &mut p
+}
+
+fn entrypoint() -> u64 {
+    origin().x
+}
+```
+
 ### Lists
 
 `List<T, N>` is a vector with room for N elements, kept in place in a

@@ -190,6 +190,30 @@ struct Local {
     /// For a local array, its length: element `i` is in the slots from
     /// `slot + i * ty.words()`.
     array: Option<u64>,
+    /// For a reference (or something holding one): what it can point into
+    /// (`origins`).
+    origins: Vec<Origin>,
+}
+
+/// What a reference can point into, for the rule that none outlives what
+/// it points at (Rust's E0515): a struct value in this frame (the scope
+/// depth its local was declared at, and its name), or what a reference
+/// parameter points at (its index).
+#[derive(Clone, Debug, PartialEq)]
+enum Origin {
+    Frame(usize, String),
+    Param(usize),
+}
+
+/// Whether a value of `t` holds an address: a reference, a slice or
+/// string, or something holding one.
+fn has_ref(t: Type) -> bool {
+    match t {
+        Type::Struct(..) | Type::Slice(_) | Type::Bytes | Type::Str | Type::List(_) => true,
+        Type::Option(inner) => has_ref(*inner),
+        Type::Tuple(ts) => ts.iter().any(|t| has_ref(*t)),
+        _ => false,
+    }
 }
 
 struct Signature {
@@ -230,6 +254,10 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         max_slot: 0,
         exposed: Vec::new(),
         ret_ptr: None,
+        cur_fn: String::new(),
+        escapes: HashMap::new(),
+        flows: Vec::new(),
+        frame_calls: Vec::new(),
         loops: Vec::new(),
         want_option: None,
         ret: Type::Unit,
@@ -343,6 +371,25 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
             }
             functions.push((f.name.clone(), start));
             exposed.push(std::mem::take(&mut g.exposed));
+        }
+    }
+    // A reference into a frame given to a function that keeps it in memory,
+    // where it would outlive the frame: what each function's parameters
+    // reach, through the calls it makes, to a store.
+    if g.checks() {
+        let mut escaping: std::collections::HashSet<(String, usize)> = g.escapes.iter().flat_map(|(f, ks)| ks.iter().map(move |k| (f.clone(), *k))).collect();
+        loop {
+            let more: Vec<(String, usize)> = g.flows.iter().filter(|(f, k, to, j)| escaping.contains(&(to.clone(), *j)) && !escaping.contains(&(f.clone(), *k))).map(|(f, k, ..)| (f.clone(), *k)).collect();
+            if more.is_empty() {
+                break;
+            }
+            escaping.extend(more);
+        }
+        for (to, j, pos, n) in &g.frame_calls {
+            if escaping.contains(&(to.clone(), *j)) && errors.len() < crate::error::MAX_ERRORS {
+                errors.push(Error::at(*pos, format!("`{to}` can keep this reference in memory, where it would outlive `{n}`, a value in this frame"))
+                    .help("keep the struct in memory (`S::at`) and pass a reference to that"));
+            }
         }
     }
     if let Some(e) = Error::several(errors) {
@@ -525,6 +572,16 @@ struct Gen {
     /// In a function returning a struct value: the slot holding the
     /// address its caller gave for it.
     ret_ptr: Option<usize>,
+    /// The function being compiled.
+    cur_fn: String,
+    /// Each function's reference parameters it stores in memory.
+    escapes: HashMap<String, Vec<usize>>,
+    /// A function passing what its parameter points at on to another's:
+    /// (from, its parameter, to, that one's).
+    flows: Vec<(String, usize, String, usize)>,
+    /// Calls given a reference into the caller's frame: the callee, its
+    /// parameter, where, and the value pointed into.
+    frame_calls: Vec<(String, usize, Pos, String)>,
     /// For each enclosing loop: the labels of its end and of its next iteration.
     loops: Vec<(usize, usize)>,
     ret: Type,
@@ -747,7 +804,9 @@ impl Gen {
             self.ret_ptr = Some(slot);
             word = 1;
         }
-        for p in &f.params {
+        self.cur_fn = f.name.clone();
+        for (k, p) in f.params.iter().enumerate() {
+            let origins = if has_ref(p.ty) { vec![Origin::Param(k)] } else { Vec::new() };
             let slot = self.alloc(p.ty.words(), p.pos)?;
             for w in 0..p.ty.words() {
                 if words <= 5 || word < 4 {
@@ -758,7 +817,7 @@ impl Gen {
                 }
                 word += 1;
             }
-            self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: p.mutable, array: None });
+            self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: p.mutable, array: None, origins });
         }
         let ty = self.block(&f.body, Some(f.ret))?;
         if let (Type::Val(s, _), Type::Val(..)) = (f.ret, ty) {
@@ -810,6 +869,22 @@ impl Gen {
             Some(e) => self.expr(e, expected)?,
             None => Type::Unit,
         };
+        // A reference to a value declared in this block can't leave it: its
+        // slots are reused; nor one into the frame leave the function's body.
+        let depth = self.scopes.len() - 1;
+        if let (Some(e), true) = (&b.tail, depth == 1 && has_ref(ty)) {
+            self.no_frame_refs(e, e.pos)?;
+        }
+        if let (Some(e), true) = (&b.tail, depth > 1 && has_ref(ty) && self.checks()) {
+            for o in self.origins(e) {
+                if let Origin::Frame(d, name) = o {
+                    if d >= depth {
+                        return Err(Error::at(e.pos, format!("this points into `{name}`, which doesn't live past this block"))
+                            .help(format!("declare `{name}` before the block, or give the value, not a reference to it")));
+                    }
+                }
+            }
+        }
         self.scopes.pop();
         self.next_slot = saved;
         Ok(ty)
@@ -839,7 +914,7 @@ impl Gen {
                 if let Some(Type::Val(s, _)) = ty.or_else(|| self.type_of(init)) {
                     let ptr = self.val_region(s, *pos)?;
                     self.value_into(init, s, ptr)?;
-                    self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot: ptr, ty: Type::Val(s, *mutable), mutable: *mutable, array: None });
+                    self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot: ptr, ty: Type::Val(s, *mutable), mutable: *mutable, array: None, origins: Vec::new() });
                     return Ok(());
                 }
                 let mut t = self.expr(init, *ty)?;
@@ -855,9 +930,10 @@ impl Gen {
                 if let Type::Val(s, _) = t {
                     return Err(Error::at(*pos, format!("`{name}` holds a `{s}`: write its type, `let {name}: {s} = ..`")));
                 }
+                let origins = if has_ref(t) { self.origins(init) } else { Vec::new() };
                 let slot = self.alloc(t.words(), *pos)?;
                 self.store_value(slot, t);
-                self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot, ty: t, mutable: *mutable, array: None });
+                self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot, ty: t, mutable: *mutable, array: None, origins });
             }
             Stmt::Expr(e) => {
                 self.expr(e, None)?;
@@ -1240,6 +1316,9 @@ impl Gen {
                 }
                 if let Type::Val(s, _) = want {
                     self.return_value(s, pos)?;
+                }
+                if let (Some(v), true) = (value, has_ref(want)) {
+                    self.no_frame_refs(v, pos)?;
                 }
                 self.emit(sbpf::EXIT, 0, 0, 0, 0);
                 Ok(Type::Unit)
@@ -1747,6 +1826,9 @@ impl Gen {
                     return Err(Error::at(pos, format!("`{}.{i}` is `{}` but is given a `{}`", p[0], et.name(), t.name())));
                 }
                 self.store_value(local.slot + off, et);
+                if has_ref(et) {
+                    self.holds(&p[0], value, pos)?;
+                }
                 return Ok(Type::Unit);
             }
         }
@@ -1814,6 +1896,9 @@ impl Gen {
                     return Err(Error::at(pos, format!("`{}` is `{}` but is given a `{}`", path[0], local.ty.name(), t.name())));
                 }
                 self.store_value(local.slot, t);
+                if has_ref(local.ty) {
+                    self.holds(&path[0], value, pos)?;
+                }
             }
             Some(op) => {
                 let combined = Expr {
@@ -2070,6 +2155,19 @@ impl Gen {
             _ => None,
         };
         self.args_with(args, &wants, hidden, pos)?;
+        if self.checks() {
+            for (j, (a, want)) in args.iter().zip(&params).enumerate() {
+                if !has_ref(*want) {
+                    continue;
+                }
+                for o in self.arg_origins(a) {
+                    match o {
+                        Origin::Frame(_, n) => self.frame_calls.push((name.to_string(), j, a.pos, n)),
+                        Origin::Param(k) => self.flows.push((self.cur_fn.clone(), k, name.to_string(), j)),
+                    }
+                }
+            }
+        }
         if let Some(f) = self.inline.get(name).cloned() {
             return self.inline_body(&f);
         }
@@ -2092,12 +2190,14 @@ impl Gen {
         let result = (|| {
             let mut word = 0;
             for p in &f.params {
+                // Inlining follows a build that checked the references.
+                let origins = Vec::new();
                 let slot = self.alloc(p.ty.words(), p.pos)?;
                 for w in 0..p.ty.words() {
                     self.store(slot + w, R1 + word as Reg);
                     word += 1;
                 }
-                self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: p.mutable, array: None });
+                self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: p.mutable, array: None, origins });
             }
             self.block(&f.body, Some(f.ret))
         })();
@@ -2384,6 +2484,163 @@ impl Gen {
         }
     }
 
+    // ------------------------------------------------- references into frames
+
+    /// Whether the reference rules are checked: in the plain build (an
+    /// inlined one follows it, and needn't).
+    fn checks(&self) -> bool {
+        self.inline.is_empty()
+    }
+
+    /// The scope depth `name` was declared at.
+    fn depth_of(&self, name: &str) -> usize {
+        self.scopes.iter().rposition(|s| s.contains_key(name)).unwrap_or(0)
+    }
+
+    /// What the value of `e`, of a type holding an address, can point into.
+    fn origins(&self, e: &Expr) -> Vec<Origin> {
+        let mut out = Vec::new();
+        self.origins_into(e, &mut out);
+        out
+    }
+
+    fn origins_into(&self, e: &Expr, out: &mut Vec<Origin>) {
+        let add = |o: Origin, out: &mut Vec<Origin>| {
+            if !out.contains(&o) {
+                out.push(o);
+            }
+        };
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => {
+                if let Some(l) = self.lookup(&p[0]) {
+                    for o in &l.origins {
+                        add(o.clone(), out);
+                    }
+                }
+            }
+            ExprKind::Unary(UnOp::Ref(_), x) => self.place_origins(x, out),
+            ExprKind::Field(b, _) if matches!(self.type_of(b), Some(Type::Val(..))) => self.place_origins(b, out),
+            ExprKind::Field(b, _) | ExprKind::Index(b, _) => self.origins_into(b, out),
+            ExprKind::MethodCall(r, _, args) => {
+                if matches!(self.type_of(r), Some(Type::Val(..))) {
+                    self.place_origins(r, out);
+                } else {
+                    self.origins_into(r, out);
+                }
+                for a in args {
+                    self.origins_into(a, out);
+                }
+            }
+            ExprKind::Call(_, args) | ExprKind::Tuple(args) => {
+                for a in args {
+                    for o in self.arg_origins(a) {
+                        add(o, out);
+                    }
+                }
+            }
+            ExprKind::If(_, then, els) => {
+                if let Some(t) = &then.tail {
+                    self.origins_into(t, out);
+                }
+                if let Some(e) = els {
+                    self.origins_into(e, out);
+                }
+            }
+            ExprKind::Block(b) => {
+                if let Some(t) = &b.tail {
+                    self.origins_into(t, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What an argument points into: a struct value passed where a
+    /// reference is expected passes its own bytes.
+    fn arg_origins(&self, a: &Expr) -> Vec<Origin> {
+        let mut out = Vec::new();
+        if matches!(self.type_of(a), Some(Type::Val(..))) {
+            self.place_origins(a, &mut out);
+        } else {
+            self.origins_into(a, &mut out);
+        }
+        out
+    }
+
+    /// What the place `x` is in: a struct value of this frame, or what a
+    /// reference it is reached through points into.
+    fn place_origins(&self, x: &Expr, out: &mut Vec<Origin>) {
+        match &x.kind {
+            ExprKind::Path(p) if p.len() == 1 && matches!(self.lookup(&p[0]).map(|l| l.ty), Some(Type::Val(..))) => {
+                let o = Origin::Frame(self.depth_of(&p[0]), p[0].clone());
+                if !out.contains(&o) {
+                    out.push(o);
+                }
+            }
+            ExprKind::Field(b, _) if matches!(self.type_of(b), Some(Type::Val(..))) => self.place_origins(b, out),
+            ExprKind::Unary(UnOp::Deref, r) => self.origins_into(r, out),
+            _ => self.origins_into(x, out),
+        }
+    }
+
+    /// `e`, a reference, is returned from the function: it can't point
+    /// into its frame.
+    fn no_frame_refs(&self, e: &Expr, pos: Pos) -> Result<(), Error> {
+        if !self.checks() {
+            return Ok(());
+        }
+        for o in self.origins(e) {
+            if let Origin::Frame(_, name) = o {
+                return Err(Error::at(pos, format!("returns a reference into `{name}`, a value in this function's frame, which is gone when it returns"))
+                    .help("return the value itself, or take a reference to memory from the caller"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The local `name` is given `value`, which holds a reference: it can't
+    /// outlive what that points at, and now holds what it points into.
+    fn holds(&mut self, name: &str, value: &Expr, pos: Pos) -> Result<(), Error> {
+        if !self.checks() {
+            return Ok(());
+        }
+        let depth = self.depth_of(name);
+        let origins = self.origins(value);
+        for o in &origins {
+            if let Origin::Frame(d, n) = o {
+                if *d > depth {
+                    return Err(Error::at(pos, format!("`{name}` outlives `{n}`, which this points into")).help(format!("declare `{n}` before `{name}`")));
+                }
+            }
+        }
+        if let Some(l) = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name)) {
+            for o in origins {
+                if !l.origins.contains(&o) {
+                    l.origins.push(o);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `value`, a reference, is stored in memory, which outlives any frame:
+    /// it can't point into this one, and a parameter it comes from is kept.
+    fn stored(&mut self, value: &Expr, pos: Pos) -> Result<(), Error> {
+        if !self.checks() {
+            return Ok(());
+        }
+        for o in self.origins(value) {
+            match o {
+                Origin::Frame(_, n) => {
+                    return Err(Error::at(pos, format!("this stores a reference into `{n}`, a value in this frame, in memory, where it would outlive it"))
+                        .help("keep the struct in memory (`S::at`) to store a reference to it"));
+                }
+                Origin::Param(k) => self.escapes.entry(self.cur_fn.clone()).or_default().push(k),
+            }
+        }
+        Ok(())
+    }
+
     // ----------------------------------------------------------- struct values
 
     /// Whether `e` is a field holding a struct in place (not a reference
@@ -2545,6 +2802,9 @@ impl Gen {
                     let t = self.expr(fe, Some(vt))?;
                     if !vt.accepts(t) {
                         return Err(Error::at(fe.pos, format!("`{name}` is `{}` but is given a `{}`", vt.name(), t.name())));
+                    }
+                    if has_ref(vt) {
+                        self.stored(fe, fe.pos)?;
                     }
                     self.load(R2, dst);
                     let off = off as i16;
@@ -2831,7 +3091,7 @@ impl Gen {
                     }
                     self.store_value(slot + i * w as usize, t);
                 }
-                self.scopes.last_mut().unwrap().insert(name.to_string(), Local { slot, ty: t, mutable, array: Some(v.len() as u64) });
+                self.scopes.last_mut().unwrap().insert(name.to_string(), Local { slot, ty: t, mutable, array: Some(v.len() as u64), origins: Vec::new() });
             }
             ExprKind::Repeat(_, count) => {
                 let n = const_eval(count, &self.consts, Type::U64)?;
@@ -2858,7 +3118,7 @@ impl Gen {
                     self.emit(sbpf::SUB64_K, R3, 0, 0, 1);
                     self.jump(sbpf::JNE_K, R3, 0, 0, top);
                 }
-                self.scopes.last_mut().unwrap().insert(name.to_string(), Local { slot, ty: t, mutable, array: Some(n) });
+                self.scopes.last_mut().unwrap().insert(name.to_string(), Local { slot, ty: t, mutable, array: Some(n), origins: Vec::new() });
             }
             _ => unreachable!(),
         }
@@ -2987,6 +3247,9 @@ impl Gen {
         };
         if !vt.accepts(t) {
             return Err(Error::at(pos, format!("`{name}` is `{}` but is given a `{}`", vt.name(), t.name())));
+        }
+        if has_ref(vt) {
+            self.stored(value, pos)?;
         }
         let slot = self.alloc(2, pos)?;
         self.store_value(slot, vt);

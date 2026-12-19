@@ -1010,3 +1010,38 @@ fn every_builtin_lists_its_addresses() {
         assert!(rattlec::codegen::address_args(name).is_some(), "`{name}` has no entry in `address_args`");
     }
 }
+
+/// Audit of 76af404..17ae5b5, bug 2: a reference into a struct value in a
+/// frame can't outlive it (Rust's E0515), however it travels.
+#[test]
+fn a_reference_into_a_frame_cant_outlive_it() {
+    let types = "use sol::*;\n#[repr(C)]\nstruct P { x: u64, y: u64 }\n#[repr(C)]\nstruct O { inner: P, n: u64 }\n#[repr(C)]\nstruct H { r: &mut P }\n";
+    for (body, want) in [
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; &mut p }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let r = &mut p; r }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; return &mut p; }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> (&mut P, u64) { let mut p = P { x: 1, y: 2 }; (&mut p, 1) }\nfn entrypoint() -> u64 { f().1 }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut o = O { inner: P { x: 1, y: 2 }, n: 0 }; o.inner }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `o`"),
+        ("fn f(mut p: P) -> &mut P { &mut p }\nfn entrypoint() -> u64 { 0 }", "returns a reference into `p`"),
+        ("fn entrypoint() -> u64 { let r = { let mut p = P { x: 1, y: 2 }; &mut p }; r.x }", "doesn't live past this block"),
+        ("fn entrypoint() -> u64 { let mut r = P::at(0x3_0000_0000); { let mut p = P { x: 1, y: 2 }; r = &mut p; } r.x }", "`r` outlives `p`"),
+        ("fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; H::at(0x3_0000_0000).r = &mut p; 0 }", "in memory, where it would outlive it"),
+        ("fn keep(h: &mut H, p: &mut P) { h.r = p; }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; keep(H::at(0x3_0000_0000), &mut p); 0 }", "`keep` can keep this reference in memory"),
+        ("fn keep(h: &mut H, p: &mut P) { h.r = p; }\nfn pass(p: &mut P) { keep(H::at(0x3_0000_0000), p); }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; pass(&mut p); 0 }", "`pass` can keep this reference in memory"),
+    ] {
+        let src = format!("{types}{body}");
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(body).render();
+        assert!(e.contains(want), "{body}\n---\n{e}");
+    }
+    // What stays in the frame, or points elsewhere, is fine.
+    for body in [
+        "fn nudge(p: &mut P) { p.x += 1; }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; nudge(&mut p); let r = &mut p; r.y = 3; p.x + p.y }",
+        "fn id(p: &mut P) -> &mut P { p }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; let r = id(&mut p); r.x }",
+        "fn first(h: &mut H) -> &mut P { h.r }\nfn entrypoint() -> u64 { let h = H::at(0x3_0000_0000); h.r = P::at(0x3_0000_0100); first(h).x }",
+        "fn keep(h: &mut H, p: &mut P) { h.r = p; }\nfn entrypoint() -> u64 { keep(H::at(0x3_0000_0000), P::at(0x3_0000_0100)); 0 }",
+        "fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; let mut r = P::at(0x3_0000_0000); r = &mut p; { let s = &mut p; s.x = 4; } r.x }",
+    ] {
+        let src = format!("{types}{body}");
+        rattlec::compile(&src).unwrap_or_else(|e| panic!("{body}\n---\n{}", e.render()));
+    }
+}
