@@ -1,0 +1,13 @@
+{
+  "name": "rattle-launchpad",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/model.mjs",
+    "devnet": "node test/devnet.mjs",
+    "serve": "python3 -m http.server 8080"
+  },
+  "devDependencies": {
+    "@solana/web3.js": "1.99.0"
+  }
+}
