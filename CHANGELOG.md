@@ -52,6 +52,8 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   non-transferable mints); the language reference now says so.
 
 ### Compiler
+- IDL errors carry messages: an `#[error]` variant's `///` doc comment is
+  its `msg`, and the generated check codes have theirs.
 - Declared PDAs and token accounts in `#[accounts]` structs:
   `#[seeds("vault", user)]` checks an account is the program's address
   for its seeds (the canonical bump lands in the struct as `name_bump`),

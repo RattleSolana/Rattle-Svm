@@ -280,6 +280,10 @@ fn a_client_built_from_the_idl_works() {
     let names: Vec<_> = idl["errors"].as_array().unwrap().iter().map(|e| (e["code"].as_u64().unwrap(), e["name"].as_str().unwrap().to_string())).collect();
     assert!(names.contains(&(2003, "NotWritable".to_string())));
     assert!(names.contains(&(2014, "DiscriminatorAlreadySet".to_string())));
+    // Each error's doc comment is its message; the generated ones have theirs.
+    let msg = |code: u64| idl["errors"].as_array().unwrap().iter().find(|e| e["code"] == code).unwrap()["msg"].as_str().unwrap().to_string();
+    assert_eq!(msg(5), "The swap would pay out less than the minimum asked for.");
+    assert_eq!(msg(2003), "An account that must be writable was passed read-only");
     assert!(names.contains(&(5, "Slippage".to_string())));
     assert!(names.contains(&(7, "NoLiquidity".to_string())));
 }

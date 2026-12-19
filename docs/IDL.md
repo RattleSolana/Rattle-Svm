@@ -52,7 +52,7 @@ in `playground/rattle_svm.js`, which returns it parsed.
     }
   ],
   "errors": [
-    { "code": 6000, "name": "Slippage" }
+    { "code": 6000, "name": "Slippage", "msg": "The swap would pay out less than the minimum asked for." }
   ],
   "encoding": {
     "instruction": "discriminator as 1 byte, then each argument in order, little-endian, packed with no padding",
@@ -115,7 +115,9 @@ Custom program error codes the program returns, from its `#[error]` enums
 program with `#[accounts]` shares. Codes 100 to 2999 are reserved for the
 generated checks: an `#[error]` variant there, at 0 (success) or past
 2^32 - 1 (the runtime's own errors) doesn't compile, so a code always
-names one error.
+names one error. Each entry's `msg`, when present, says what it means: an
+`#[error]` variant's doc comment (`/// ...` lines just before it, joined by
+spaces), and for the generated codes, the meanings in the table below.
 
 | Code | Name | When |
 |---:|---|---|

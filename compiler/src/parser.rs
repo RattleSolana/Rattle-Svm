@@ -479,11 +479,16 @@ impl Parser {
         let name = self.ident()?;
         self.expect_punct("{")?;
         let mut variants: Vec<(String, u64, Pos)> = Vec::new();
+        let mut docs: Vec<(String, String)> = Vec::new();
         let mut next: u128 = if error { 6000 } else { 0 };
         while !self.eat_punct("}") {
+            let doc = self.tokens[self.i].doc.clone();
             self.attributes()?;
             let vpos = self.pos();
             let v = self.ident()?;
+            if let Some(d) = doc.filter(|_| error) {
+                docs.push((v.clone(), d));
+            }
             if self.is_punct("(") || self.is_punct("{") {
                 return Err(Error::at(self.pos(), format!("`{name}::{v}`: enum variants with data aren't supported yet"))
                     .help("an enum's variants are numbers; keep the data in a struct"));
@@ -529,6 +534,9 @@ impl Parser {
                     return Err(Error::at(*vpos, format!("error code {code} (`{name}::{v}`) is used twice")));
                 }
                 self.interface.errors.push((v.clone(), *code));
+                if let Some((_, d)) = docs.iter().find(|d| d.0 == *v) {
+                    self.interface.error_msgs.push((*code, d.clone()));
+                }
             }
         }
         let items = variants

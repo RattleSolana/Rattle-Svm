@@ -53,7 +53,7 @@ fn number(s: &str) -> Option<u64> {
 pub fn annotate(log: &str, program: &Program, sources: &[String]) -> String {
     let names = &program.files;
     let mut errors: Vec<(u64, String)> = program.interface.errors.iter().map(|(n, c)| (*c, n.clone())).collect();
-    errors.extend(crate::accounts::ERRORS.iter().map(|(c, n)| (*c, n.to_string())));
+    errors.extend(crate::accounts::ERRORS.iter().map(|(c, n, _)| (*c, n.to_string())));
     let mut out = String::new();
     for line in log.lines() {
         out.push_str(line);

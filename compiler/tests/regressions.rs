@@ -347,7 +347,7 @@ fn go(a: &Use, x: u8, flag: bool, big: u128) -> u64 { 0 }
         r#"{ "name": "leaf", "type": { "ref": "Leaf" }, "offset": 40 }"#,
         r#"{ "name": "open", "type": "bool", "offset": 48 }"#,
         r#""size": 56"#,
-        r#"{ "code": 2006, "name": "WrongAddress" }"#,
+        r#"{ "code": 2006, "name": "WrongAddress", "msg": "An account isn't the address it must be" }"#,
     ] {
         assert!(json.contains(want), "missing {want}\n{json}");
     }

@@ -23,6 +23,8 @@ pub enum Tok {
 pub struct Token {
     pub tok: Tok,
     pub pos: Pos,
+    /// The `///` doc comment just before it, its lines joined by spaces.
+    pub doc: Option<String>,
 }
 
 const PUNCTS: [&str; 47] = [
@@ -40,6 +42,7 @@ pub fn lex_file(src: &str, file: u32) -> Result<Vec<Token>, Error> {
     let chars: Vec<char> = src.chars().collect();
     let mut out = Vec::new();
     let (mut i, mut line, mut col) = (0usize, 1u32, 1u32);
+    let mut doc: Option<String> = None;
 
     // Advances over `n` characters, keeping line and column.
     let advance = |i: &mut usize, line: &mut u32, col: &mut u32, n: usize| {
@@ -63,8 +66,19 @@ pub fn lex_file(src: &str, file: u32) -> Result<Vec<Token>, Error> {
         }
         // Comments: `//` to the end of the line, `/* */` nested.
         if c == '/' && chars.get(i + 1) == Some(&'/') {
+            let start = i;
             while i < chars.len() && chars[i] != '\n' {
                 advance(&mut i, &mut line, &mut col, 1);
+            }
+            // `/// text` documents what follows (`////` is a plain comment).
+            let text: String = chars[start..i].iter().collect();
+            if let Some(rest) = text.strip_prefix("///").filter(|r| !r.starts_with('/')) {
+                let rest = rest.trim();
+                doc = Some(match doc.take() {
+                    Some(d) if !rest.is_empty() => format!("{d} {rest}"),
+                    Some(d) => d,
+                    None => rest.to_string(),
+                });
             }
             continue;
         }
@@ -98,20 +112,20 @@ pub fn lex_file(src: &str, file: u32) -> Result<Vec<Token>, Error> {
             let word: String = chars[start..i].iter().collect();
             if word == "b" && chars.get(i) == Some(&'"') {
                 let bytes = lex_string(&chars, &mut i, &mut line, &mut col, pos)?;
-                out.push(Token { tok: Tok::Str(bytes), pos });
+                out.push(Token { tok: Tok::Str(bytes), pos, doc: doc.take() });
                 continue;
             }
-            out.push(Token { tok: Tok::Ident(word), pos });
+            out.push(Token { tok: Tok::Ident(word), pos, doc: doc.take() });
             continue;
         }
         if c.is_ascii_digit() {
             let (value, suffix) = lex_number(&chars, &mut i, &mut line, &mut col, pos)?;
-            out.push(Token { tok: Tok::Int(value, suffix), pos });
+            out.push(Token { tok: Tok::Int(value, suffix), pos, doc: doc.take() });
             continue;
         }
         if c == '"' {
             let bytes = lex_string(&chars, &mut i, &mut line, &mut col, pos)?;
-            out.push(Token { tok: Tok::Str(bytes), pos });
+            out.push(Token { tok: Tok::Str(bytes), pos, doc: doc.take() });
             continue;
         }
         if c == '\'' {
@@ -131,28 +145,28 @@ pub fn lex_file(src: &str, file: u32) -> Result<Vec<Token>, Error> {
                 // Not a literal: a prime, as in AnTT's `x'`. Contracts are
                 // skipped, and code that uses it fails in the parser.
                 advance(&mut i, &mut line, &mut col, 1);
-                out.push(Token { tok: Tok::Other('\''), pos });
+                out.push(Token { tok: Tok::Other('\''), pos, doc: doc.take() });
                 continue;
             };
             advance(&mut i, &mut line, &mut col, len);
-            out.push(Token { tok: Tok::Int(value, None), pos });
+            out.push(Token { tok: Tok::Int(value, None), pos, doc: doc.take() });
             continue;
         }
         let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
         if c == '}' {
             advance(&mut i, &mut line, &mut col, 1);
-            out.push(Token { tok: Tok::Punct("}"), pos });
+            out.push(Token { tok: Tok::Punct("}"), pos, doc: doc.take() });
             continue;
         }
         if let Some(p) = PUNCTS.iter().find(|p| rest.starts_with(**p)) {
             advance(&mut i, &mut line, &mut col, p.chars().count());
-            out.push(Token { tok: Tok::Punct(p), pos });
+            out.push(Token { tok: Tok::Punct(p), pos, doc: doc.take() });
             continue;
         }
         advance(&mut i, &mut line, &mut col, 1);
-        out.push(Token { tok: Tok::Other(c), pos });
+        out.push(Token { tok: Tok::Other(c), pos, doc: doc.take() });
     }
-    out.push(Token { tok: Tok::Eof, pos: Pos { line, col, file } });
+    out.push(Token { tok: Tok::Eof, pos: Pos { line, col, file }, doc: None });
     Ok(out)
 }
 

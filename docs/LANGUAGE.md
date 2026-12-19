@@ -534,7 +534,8 @@ what is missing. An arm after one that matches everything is an error too.
 **`#[error] enum`** declares a program's errors. Its variants are numbered
 from 6000 unless given values; a value is 1 to 2^32 - 1, outside 100 to
 2999, which the generated account checks use (see
-[IDL.md](IDL.md#errors)). In a program with `#[instruction]`
+[IDL.md](IDL.md#errors)). A variant's doc comment, `/// The swap would
+pay out less than asked.`, is its message in the IDL. In a program with `#[instruction]`
 functions, an instruction that returns one has its name logged, as
 `error: Slippage`, and the IDL lists them all. `return E::Slippage;` is how
 an instruction fails.

@@ -33,24 +33,25 @@ pub const STRUCT_AT: u64 = HEAP_END - 2048;
 pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
-pub const ERRORS: [(u64, &str); 17] = [
-    (100, "UnknownInstruction"),
-    (101, "InstructionDataLength"),
-    (2000, "NotEnoughAccounts"),
-    (2001, "DuplicateAccount"),
-    (2002, "MissingSignature"),
-    (2003, "NotWritable"),
-    (2004, "WrongOwner"),
-    (2005, "DataTooSmall"),
-    (2006, "WrongAddress"),
-    (2007, "WrongDiscriminator"),
-    (2008, "WrongSeeds"),
-    (2009, "WrongMint"),
-    (2010, "WrongAuthority"),
-    (2011, "WrongAccountType"),
-    (2012, "NotInitialized"),
-    (2013, "Frozen"),
-    (2014, "DiscriminatorAlreadySet"),
+/// Each: the code, its name and what it means.
+pub const ERRORS: [(u64, &str, &str); 17] = [
+    (100, "UnknownInstruction", "The first byte of the instruction data names no instruction"),
+    (101, "InstructionDataLength", "The instruction data's length isn't what the arguments need"),
+    (2000, "NotEnoughAccounts", "Fewer accounts than the instruction declares"),
+    (2001, "DuplicateAccount", "A declared account is passed twice"),
+    (2002, "MissingSignature", "An account that must sign didn't"),
+    (2003, "NotWritable", "An account that must be writable was passed read-only"),
+    (2004, "WrongOwner", "An account has the wrong owner"),
+    (2005, "DataTooSmall", "An account's data is smaller than its type"),
+    (2006, "WrongAddress", "An account isn't the address it must be"),
+    (2007, "WrongDiscriminator", "An account's data doesn't start with its type's discriminator"),
+    (2008, "WrongSeeds", "An account isn't the address of its seeds"),
+    (2009, "WrongMint", "A token account is of another mint"),
+    (2010, "WrongAuthority", "A token account is owned by someone else"),
+    (2011, "WrongAccountType", "A mint or token account isn't one"),
+    (2012, "NotInitialized", "A mint or token account isn't initialized"),
+    (2013, "Frozen", "A token account is frozen"),
+    (2014, "DiscriminatorAlreadySet", "An account to initialize already has a discriminator"),
 ];
 
 /// The SPL Token programs, either of which may own a token account or mint.
@@ -146,6 +147,8 @@ pub struct Interface {
     pub instructions: Vec<Instr>,
     /// `#[error]` enums: each variant's name and code.
     pub errors: Vec<(String, u64)>,
+    /// The doc comments of `#[error]` variants, by code: the IDL's `msg`.
+    pub error_msgs: Vec<(u64, String)>,
 }
 
 impl Interface {
@@ -153,6 +156,7 @@ impl Interface {
         self.structs.extend(other.structs);
         self.instructions.extend(other.instructions);
         self.errors.extend(other.errors);
+        self.error_msgs.extend(other.error_msgs);
     }
 }
 
@@ -684,14 +688,16 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
     }
     out.push_str(if data_types.is_empty() { "],\n" } else { "\n  ],\n" });
     out.push_str("  \"errors\": [");
-    let mut errors: Vec<(String, u64)> = iface.errors.clone();
+    let mut errors: Vec<(String, u64, Option<String>)> =
+        iface.errors.iter().map(|(n, c)| (n.clone(), *c, iface.error_msgs.iter().find(|m| m.0 == *c).map(|m| m.1.clone()))).collect();
     if !iface.structs.is_empty() {
-        errors.extend(ERRORS.iter().map(|(c, n)| (n.to_string(), *c)));
+        errors.extend(ERRORS.iter().map(|(c, n, m)| (n.to_string(), *c, Some(m.to_string()))));
     }
     errors.sort_by_key(|e| e.1);
-    for (k, (n, c)) in errors.iter().enumerate() {
+    for (k, (n, c, m)) in errors.iter().enumerate() {
         out.push_str(if k == 0 { "\n" } else { ",\n" });
-        out.push_str(&format!("    {{ \"code\": {c}, \"name\": {} }}", json_str(n)));
+        let msg = m.as_ref().map(|m| format!(", \"msg\": {}", json_str(m))).unwrap_or_default();
+        out.push_str(&format!("    {{ \"code\": {c}, \"name\": {}{msg} }}", json_str(n)));
     }
     out.push_str(if errors.is_empty() { "],\n" } else { "\n  ],\n" });
     out.push_str(

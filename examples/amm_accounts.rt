@@ -22,10 +22,15 @@ use sol::{log, log_u64};
 /// `error: Slippage`, and the IDL lists them.
 #[error]
 enum AmmError {
+    /// The pool already has reserves.
     AlreadyInitialized = 3,
+    /// The pool has no reserves yet.
     NotInitialized,
+    /// The swap would pay out less than the minimum asked for.
     Slippage,
+    /// An amount is zero.
     ZeroAmount,
+    /// The pool can't pay out that much.
     NoLiquidity,
 }
 
