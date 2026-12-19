@@ -103,4 +103,43 @@ pub fn assign(account: u64, system: u64, owner: u64, signer: u64) -> u64 {
     cpi_info(1, system);
     cpi_call(system + ACC_KEY, 1, 36, 2, signer)
 }
+
+/// Makes `new` (which signs, or is the address of `signer`'s seeds) an
+/// account of `space` bytes owned by the program whose id is at `owner`,
+/// holding at least `lamports` (the rent-exempt minimum for `space`),
+/// `payer` paying, whether or not someone has sent it lamports first.
+/// `create_account` fails on an address that already has lamports, so
+/// anyone could block a program address by sending it 1 lamport; this
+/// tops a prefunded address up to `lamports` (sending nothing when it has
+/// enough), then allocates and assigns it. An address that already has
+/// data or another owner is still refused, by the system program.
+pub fn create_or_adopt(payer: u64, new: u64, system: u64, lamports: u64, space: u64, owner: u64, signer: u64) -> u64 {
+    let has = load_u64(new + ACC_LAMPORTS);
+    if has == 0 {
+        return create_account(payer, new, system, lamports, space, owner, signer);
+    }
+    if has < lamports {
+        let r = transfer(payer, new, system, lamports - has, 0);
+        if r != 0 {
+            return r;
+        }
+    }
+    let r = allocate(new, system, space, signer);
+    if r != 0 {
+        return r;
+    }
+    assign(new, system, owner, signer)
+}
+
+// Lamports from an account with data, or one this program owns, can't go
+// through `transfer` (the system program moves lamports only out of
+// accounts it owns that hold no data). A program moves those directly:
+// it may take lamports from any account it owns that is writable, and
+// give them to any writable account, as long as each ends rent-exempt
+// (or at 0) and the total is unchanged:
+//
+//   let from = a.vault_info as u64;
+//   let to = a.user as u64;
+//   store_u64(from + cpi::ACC_LAMPORTS, load_u64(from + cpi::ACC_LAMPORTS) - amount);
+//   store_u64(to + cpi::ACC_LAMPORTS, load_u64(to + cpi::ACC_LAMPORTS) + amount);
 // ------------------------------------------------------------------ end

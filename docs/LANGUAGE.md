@@ -1668,6 +1668,11 @@ provides:
 | `cpi_find_address(n_seeds, program)` | finds a program address and appends its bump as a seed |
 | `signer_for(n_seeds, program, key) -> u64` | finds the canonical bump of seeds 0..n_seeds, appends it, and gives the count to sign with if they make the address at `key`, else 0 |
 
+Give `signer_for` the program's own id, `a.program_id`: a program signs
+only for its own addresses. A nonzero result says the seeds make that
+address, not that the account there is one the program made: check its
+owner and data before trusting what it holds.
+
 On top of it, [`lib/system.rt`](../lib/system.rt) and
 [`lib/token.rt`](../lib/token.rt) call the system program, SPL Token or
 Token-2022, and the associated token account program with typed
@@ -1697,6 +1702,8 @@ that fails fails the transaction).
 | `system::create_account(payer, new, system, lamports, space, owner, signer)` | CreateAccount (`owner`: the address of a 32-byte id) |
 | `system::allocate(account, system, space, signer)` | Allocate |
 | `system::assign(account, system, owner, signer)` | Assign |
+| `system::create_or_adopt(payer, new, system, lamports, space, owner, signer)` | CreateAccount when `new` has no lamports; otherwise Transfer (up to `lamports`, if it has less), Allocate and Assign |
+| `token::require_classic(token)` | nothing: 0 for SPL Token, `WRONG_PROGRAM` for Token-2022 or anything else |
 | `token::transfer_checked(source, mint, destination, authority, token, amount, decimals, signer)` | TransferChecked |
 | `token::mint_to(mint, destination, authority, token, amount, signer)` | MintTo |
 | `token::burn(account, mint, authority, token, amount, signer)` | Burn |
@@ -1724,8 +1731,43 @@ fn pay_out(a: &Vault, lamports: u64) -> u64 {
 
 [`harness/tests/programs/typed_cpi.rt`](../harness/tests/programs/typed_cpi.rt)
 uses every one, and `harness/tests/typed_cpi.rs` runs it against the
-real programs: fake programs refused, and a program address signing
-only with its canonical bump.
+real programs: fake programs refused, a program address signing only
+with its canonical bump, and `create_or_adopt` on fresh and prefunded
+addresses.
+
+**Making an account at a program address.** `create_account` fails when
+the address already has lamports, so anyone who sends it one lamport
+first blocks it. `create_or_adopt` takes both: it creates a fresh
+address, and tops up, allocates and assigns a prefunded one.
+
+**Lamports out of accounts with data.** `system::transfer` moves
+lamports only out of accounts the system program owns that hold no data.
+From an account the program owns (a vault `Account<T>`, say), move them
+directly: take them from its lamports and add them to the receiver's
+(both writable), keeping each rent-exempt and the total unchanged.
+
+```text
+let from = a.vault_info as u64;
+let to = a.user as u64;
+store_u64(from + cpi::ACC_LAMPORTS, load_u64(from + cpi::ACC_LAMPORTS) - amount);
+store_u64(to + cpi::ACC_LAMPORTS, load_u64(to + cpi::ACC_LAMPORTS) + amount);
+```
+
+**Token-2022.** The token helpers take Token-2022 wherever they take SPL
+Token, and Token-2022 mints can carry extensions that change what a
+transfer does:
+
+- a transfer fee: the destination gets less than `amount`, so a vault
+  that books `amount` books more than it holds. Book the change in the
+  vault's balance, read before and after the transfer, instead;
+- a permanent delegate: someone else can move or burn the tokens in any
+  account of that mint, vaults included;
+- a transfer hook: another program runs on each transfer, and a
+  transfer fails when it can't run (it fails closed).
+
+A program that doesn't handle these takes SPL Token only
+(`token::require_classic`), or refuses mints and token accounts with
+extensions with `no_extensions` (see `#[mint]` and `#[token]` above).
 
 [`examples/cpi.rt`](../examples/cpi.rt) transfers SOL and creates an account
 at a program address; [`examples/token.rt`](../examples/token.rt) creates an

@@ -179,3 +179,20 @@ struct Ata {
 fn make_ata(a: &Ata) -> u64 {
     token::create_ata_idempotent(a.payer as u64, a.ata as u64, a.wallet as u64, a.mint as u64, a.system as u64, a.token as u64, a.ata_program as u64, 0)
 }
+
+/// The vault made this program's, with 16 bytes, by `create_or_adopt`:
+/// created when it has no lamports, adopted when someone sent it some.
+#[instruction(11)]
+fn adopt(a: &Vault, lamports: u64) -> u64 {
+    let n = vault_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    system::create_or_adopt(a.payer as u64, a.vault as u64, a.system as u64, lamports, 16, a.program_id, n)
+}
+
+/// 0 for classic SPL Token only.
+#[instruction(12)]
+fn classic_only(a: &Tokens) -> u64 {
+    token::require_classic(a.token as u64)
+}

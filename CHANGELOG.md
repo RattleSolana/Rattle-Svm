@@ -136,6 +136,15 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   binds a struct reference compiles (it was typed as `u8`).
 
 ### Library
+- `system::create_or_adopt`: makes an account at an address whether or
+  not someone sent it lamports first (`create_account` fails then, so a
+  1-lamport gift could block it), topping up, allocating and assigning;
+  tested on fresh and prefunded addresses.
+- `token::require_classic`: SPL Token only, for programs that don't take
+  Token-2022's extensions. lib/token.rt and LANGUAGE.md say what transfer
+  fees, permanent delegates and transfer hooks mean for a vault, how to
+  move lamports out of accounts with data, and what `cpi::signer_for`'s
+  result does and doesn't say (audit of 68f5dd0).
 - `lib/system.rt` (transfer, create_account, allocate, assign) and
   `lib/token.rt` (transfer_checked, mint_to, burn, close_account,
   approve, set_authority for SPL Token and Token-2022, and the associated

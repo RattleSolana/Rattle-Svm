@@ -25,6 +25,21 @@
 //   mod cpi;
 //
 // and so uses the first 1400 bytes of the heap (0x3_0000_0000), as cpi does.
+//
+// Token-2022 is accepted wherever SPL Token is. Its mints can carry
+// extensions that change what a transfer does, which a program that keeps
+// its own books must think about:
+//   - a transfer fee: the destination gets less than `amount`, so a vault
+//     that books `amount` is credited more than it holds. Book the change
+//     in the vault's balance (read it before and after) instead;
+//   - a permanent delegate: someone else can move or burn the tokens in
+//     any account of that mint, vaults included;
+//   - a transfer hook: another program runs on each transfer, and a
+//     transfer fails when it can't (it fails closed).
+// A program that doesn't want them takes classic SPL Token only
+// (`require_classic(a.token as u64)`), or refuses mints with extensions
+// with `no_extensions` (`#[mint(no_extensions)]`, `#[token(.., no_extensions)]`,
+// docs/LANGUAGE.md).
 // ---------------------------------------------------------------------------
 
 use sol::*;
@@ -60,6 +75,17 @@ fn system_program_id() -> u64 {
 }
 
 /// Whether `token` is SPL Token or Token-2022; logs when it isn't.
+/// 0 when `token` is classic SPL Token; WRONG_PROGRAM (3000), with a log,
+/// for Token-2022 or anything else. For programs that don't take
+/// Token-2022's extensions (see above).
+pub fn require_classic(token: u64) -> u64 {
+    if key_eq(token + ACC_KEY, token_program_id()) {
+        return 0;
+    }
+    log("token: only SPL Token is taken here, not Token-2022 or another program");
+    WRONG_PROGRAM
+}
+
 pub fn is_token_program(token: u64) -> bool {
     if key_eq(token + ACC_KEY, token_program_id()) || key_eq(token + ACC_KEY, token_2022_program_id()) {
         return true;

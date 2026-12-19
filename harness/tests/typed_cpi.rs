@@ -124,6 +124,45 @@ fn transfer_allocate_assign_makes_a_prefunded_address_the_programs() {
     assert_eq!((v.lamports, v.owner, v.data.len()), (2_001_000, t.id, 16));
 }
 
+#[test]
+fn create_or_adopt_takes_fresh_and_prefunded_addresses() {
+    for prefund in [0u64, 1, 1_000, 3_000_000] {
+        let mut t = setup();
+        let p = t.payer.pubkey();
+        let (vault, _) = Address::find_program_address(&[b"vault", p.as_ref()], &t.id);
+        if prefund > 0 {
+            // Someone sent it lamports first, which create_account refuses.
+            t.svm.set_account(vault, Account { lamports: prefund, data: vec![], owner: system(), executable: false, rent_epoch: 0 }).unwrap();
+        }
+        let metas = vec![AccountMeta::new(p, true), AccountMeta::new(vault, false), AccountMeta::new(Address::new_unique(), false), AccountMeta::new_readonly(system(), false)];
+        send(&mut t, 11, u64a(2_000_000), metas).unwrap_or_else(|(e, l)| panic!("{prefund}: {e} {l:#?}"));
+        let v = t.svm.get_account(&vault).unwrap();
+        assert_eq!((v.lamports, v.owner, v.data.len()), (prefund.max(2_000_000), t.id, 16), "{prefund}");
+    }
+    // An address that already has data, or is someone else's, isn't taken.
+    let mut t = setup();
+    let p = t.payer.pubkey();
+    let (vault, _) = Address::find_program_address(&[b"vault", p.as_ref()], &t.id);
+    t.svm.set_account(vault, Account { lamports: 5_000_000, data: vec![0; 16], owner: t.id, executable: false, rent_epoch: 0 }).unwrap();
+    let metas = vec![AccountMeta::new(p, true), AccountMeta::new(vault, false), AccountMeta::new(Address::new_unique(), false), AccountMeta::new_readonly(system(), false)];
+    assert!(send(&mut t, 11, u64a(2_000_000), metas).is_err());
+}
+
+#[test]
+fn require_classic_takes_spl_token_only() {
+    let mut t = setup();
+    let (auth, _) = Address::find_program_address(&[b"auth"], &t.id);
+    let metas = |token: Address| {
+        vec![AccountMeta::new(Address::new_unique(), false), AccountMeta::new(Address::new_unique(), false), AccountMeta::new(Address::new_unique(), false), AccountMeta::new_readonly(auth, false), AccountMeta::new_readonly(token, false)]
+    };
+    send(&mut t, 12, None, metas(key(TOKEN))).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    for other in [key(TOKEN_2022), system(), Address::new_unique()] {
+        let (e, logs) = send(&mut t, 12, None, metas(other)).unwrap_err();
+        assert!(e.contains("Custom(3000)"), "{e}");
+        assert!(logs.iter().any(|l| l.contains("only SPL Token is taken here")), "{logs:#?}");
+    }
+}
+
 /// A mint's 82 bytes: authority, supply, decimals 6, initialized.
 fn mint_data(authority: &Address, supply: u64) -> Vec<u8> {
     let mut d = vec![0u8; 82];

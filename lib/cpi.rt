@@ -198,6 +198,12 @@ pub fn cpi_find_address(n_seeds: u64, program: u64) {
 /// n_seeds, make the address of `program` at `key` (32 bytes). Gives the
 /// number of seeds to sign with, n_seeds + 1, or 0 when the seeds make
 /// another address, which a caller must refuse.
+///
+/// `program` is this program's own id (`a.program_id`): signing works
+/// only for this program's addresses, so another id signs for nothing.
+/// A nonzero result says the seeds make `key`, not that the account
+/// there is one this program made or owns: check its owner (and data)
+/// before trusting what it holds.
 pub fn signer_for(n_seeds: u64, program: u64, key: u64) -> u64 {
     cpi_find_address(n_seeds, program);
     if !key_eq(CPI_ADDRESS, key) {
