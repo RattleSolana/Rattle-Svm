@@ -10,6 +10,8 @@ pub mod error;
 pub mod lexer;
 pub mod parser;
 pub mod sbpf;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 
 pub use error::Error;
 
