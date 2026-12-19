@@ -1,11 +1,16 @@
-# rattle-svm
+# rattlec
+
+> **Renamed.** This project was called *rattle-svm* (repository `Rattle-Svm`). It is a
+> compiler, not a virtual machine, so it is now **rattlec**. Releases up to v0.3.0
+> ship the binary as `rattle-svm`; from v0.4.0 it is `rattlec`, with `rattle-svm`
+> kept as an alias for one release. The old repository URLs redirect here.
 
 A compiler from [Rattle](https://github.com/anthropics/rattle) straight to
 **Solana sBPF v3**: the program format Solana mainnet deploys today. No rustc,
 no LLVM, and no dependencies: `.rt` source in, a deployable `.so` out.
 
 Prebuilt binaries for Linux, macOS and Windows, and the WebAssembly
-compiler, are on the [releases page](https://github.com/RattleSolana/Rattle-Svm/releases).
+compiler, are on the [releases page](https://github.com/RattleSolana/rattlec/releases).
 
 ```console
 $ cargo run -- build examples/unlock.rt -o unlock.so
@@ -14,7 +19,7 @@ rattle-svm: wrote unlock.so (47 instructions, 1200 bytes)
 
 ## Live on devnet
 
-The examples as compiled by rattle-svm 0.1.0, deployed on Solana devnet,
+The examples as compiled by rattlec 0.1.0, deployed on Solana devnet,
 each matching its source byte for byte (see [Verify by address](#a-bonding-curve-launchpad-in-rattle-on-devnet)):
 
 | Example | Program |
@@ -25,7 +30,7 @@ each matching its source byte for byte (see [Verify by address](#a-bonding-curve
 | [`bonding_curve.rt`](examples/bonding_curve.rt) | [`9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS`](https://explorer.solana.com/address/9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS?cluster=devnet) |
 
 The first deployments, below, were compiled by an earlier version of
-rattle-svm, before `u128`, the optimizer and structs; they still run, and
+rattlec, before `u128`, the optimizer and structs; they still run, and
 their transactions show the programs at work, but their bytes no longer
 match today's compiler output.
 
@@ -120,7 +125,7 @@ In Solana's VM, 300 random swaps match a 128-bit Rust reference to the unit,
 
 ## Runs in your browser
 
-rattle-svm has no dependencies, so the compiler itself builds to
+rattlec has no dependencies, so the compiler itself builds to
 WebAssembly. [`playground/`](playground) is a web page that runs it: write
 Rattle, compile it to an sBPF program for Solana, read the listing, download
 the `.so`, and deploy it to devnet with your wallet. Nothing is sent to a
@@ -131,7 +136,7 @@ WebAssembly. The *programs* it compiles are still sBPF, for Solana.
 
 **Verify by address.** Paste a program's address and the page fetches its
 bytes from devnet, compiles the source in the editor, and compares the two.
-A match means the program on chain is exactly that source. rattle-svm is
+A match means the program on chain is exactly that source. rattlec is
 deterministic and has no toolchain to pin, so anyone can do this check in
 a browser tab. When the compiler's output changes, a program matches again
 once it is redeployed, so the examples were redeployed for 0.1.0; the
@@ -175,7 +180,7 @@ Links can load an example and verify a program: `/playground/?example=unlock&ver
 
 ## Cross-program invocation and real SPL tokens
 
-rattle-svm programs can call other programs and sign for their own program
+rattlec programs can call other programs and sign for their own program
 addresses, through `sol::invoke_signed`, `sol::try_find_program_address`
 and `sol::create_program_address`. [`lib/cpi.rt`](lib/cpi.rt) is a library
 module that builds the runtime's C-ABI structs; programs import it with
@@ -228,11 +233,11 @@ on the counter (254 vs 256 units), with every addition still checked unless
 the optimizer proves it can't overflow. The devnet programs above were
 compiled by 0.1.0 (counter 3,192 B and 322 units, AMM swap 697); these
 numbers are from the compiler now. The swap cost 7,056 units before
-rattle-svm had `u128`, and 987 before its optimizer.
+rattlec had `u128`, and 987 before its optimizer.
 
 ## One file, two tools
 
-A Rattle program carries its own specification. rattle-svm reads the same
+A Rattle program carries its own specification. rattlec reads the same
 `.rt` file that Rattle's prover reads: it compiles the code and sets aside
 the contracts (`requires`, `ensures`), `ghost` code and `prove!` blocks.
 
@@ -318,7 +323,7 @@ cargo run --release --bin amm -- <program-id> pool-keypair.json payer.json https
 
 ## Writing programs: Rattler
 
-rattle-svm is the compiler. To write, test, deploy and verify programs, use
+rattlec is the compiler. To write, test, deploy and verify programs, use
 [**Rattler**](https://github.com/RattleSolana/Rattler), the framework built
 on it: a `rattle` command (`new`, `build`, `test`, `deploy`, `verify`,
 `client`), a standard library (accounts, program addresses, calls to the
@@ -332,9 +337,9 @@ rattle new my-amm --template amm && cd my-amm && rattle test
 
 ## Status and roadmap
 
-rattle-svm is new. It compiles the subset above, and its examples run in
+rattlec is new. It compiles the subset above, and its examples run in
 Solana's VM and on devnet. Its own output is not yet verified: the contracts
-in a program are checked by Rattle's prover, not by rattle-svm.
+in a program are checked by Rattle's prover, not by rattlec.
 
 1. **Hello and unlock in the VM.** Done.
 2. **Unlock and the counter live on devnet.** Done.
