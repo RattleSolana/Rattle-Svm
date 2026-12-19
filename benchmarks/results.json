@@ -8,7 +8,7 @@
     {"program": "counter", "implementation": "Anchor", "key": "anchor", "size": 83568, "cu": 1510, "deploy_lamports": 215633075, "deploy_lamports_cli_2x": 430820675},
     {"program": "counter", "implementation": "Rust (solana-program)", "key": "native", "size": 11000, "cu": 607, "deploy_lamports": 28770475, "deploy_lamports_cli_2x": 57095475},
     {"program": "counter", "implementation": "Rust (pinocchio, no_std)", "key": "pinocchio", "size": 4832, "cu": 256, "deploy_lamports": 12887875, "deploy_lamports_cli_2x": 25330275},
-    {"program": "amm", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 14712, "cu": 7056, "deploy_lamports": 38328875, "deploy_lamports_cli_2x": 76212275, "init_cu": 581, "swap_cu_min": 6926, "swap_cu_max": 7166},
+    {"program": "amm", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 13368, "cu": 987, "deploy_lamports": 34868075, "deploy_lamports_cli_2x": 69290675, "init_cu": 581, "swap_cu_min": 976, "swap_cu_max": 1001},
     {"program": "amm", "implementation": "Anchor", "key": "anchor", "size": 102616, "cu": 2100, "deploy_lamports": 264681675, "deploy_lamports_cli_2x": 528917875, "init_cu": 2224, "swap_cu_min": 2030, "swap_cu_max": 2118},
     {"program": "amm", "implementation": "Rust (solana-program)", "key": "native", "size": 19344, "cu": 1111, "deploy_lamports": 50256275, "deploy_lamports_cli_2x": 100067075, "init_cu": 634, "swap_cu_min": 1040, "swap_cu_max": 1128},
     {"program": "amm", "implementation": "Rust (pinocchio, no_std)", "key": "pinocchio", "size": 12104, "cu": 743, "deploy_lamports": 31613275, "deploy_lamports_cli_2x": 62781075, "init_cu": 272, "swap_cu_min": 672, "swap_cu_max": 760}

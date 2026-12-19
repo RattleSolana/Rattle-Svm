@@ -113,7 +113,10 @@ WebAssembly. The *programs* it compiles are still sBPF, for Solana.
 bytes from devnet, compiles the source in the editor, and compares the two.
 A match means the program on chain is exactly that source. rattle-svm is
 deterministic and has no toolchain to pin, so anyone can do this check in
-a browser tab. All four of our devnet programs match their source:
+a browser tab. When the compiler's output changes, a program matches again
+once it is redeployed: the AMM and bonding curve below were compiled before
+`u128`, and will be upgraded in place with the next release. The check, as
+of their deployment:
 
 ```console
 $ node playground/verify-devnet.mjs
@@ -187,12 +190,13 @@ anything is measured. [Full results, method and caveats](benchmarks/).
 | hello: size | **776 B** | 3,456 B | 10,552 B | 50,088 B |
 | counter: size | **4,728 B** | 4,832 B | 11,000 B | 83,568 B |
 | counter: compute units | 480 | **256** | 607 | 1,510 |
-| AMM swap: compute units | 7,056 | **743** | 1,111 | 2,100 |
+| AMM swap: compute units | 987 | **743** | 1,111 | 2,100 |
 
 Rattle makes the smallest small programs, so they're the cheapest to deploy.
-It loses on compute: 1.9× minimal Rust on the counter, because rattle-svm
-doesn't optimize yet, and 9.5× on the AMM swap, because it has no 128-bit
-type yet, so the swap divides one bit at a time.
+On compute it beats standard Rust and Anchor on the AMM swap, and loses to
+minimal Rust: 1.9× on the counter and 1.3× on the swap, because rattle-svm
+doesn't optimize yet. (The swap cost 7,056 units before rattle-svm had
+`u128` and divided one bit at a time.)
 
 ## One file, two tools
 

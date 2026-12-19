@@ -16,11 +16,13 @@ of work from here. Each step lands with tests, in small commits.
    same lines and end the same way in the interpreter and in Solana's VM
    (`harness/tests/differential.rs`). CI runs 500 cases on every push; over
    300,000 have run locally. It found two compiler bugs, both fixed.
+4. **`u128`.** Done: checked 128-bit arithmetic, with multiplication from
+   32-bit partial products and Knuth's long division on 32-bit digits. The
+   AMM and bonding curve use it; an AMM swap went from 7,056 to 987 compute
+   units.
 
 ## Next
 
-4. **`u128`.** Native 128-bit arithmetic, checked like the rest, so swap
-   maths no longer divides one bit at a time.
 5. **Optimizer, first pass.** Locals in registers instead of stack slots,
    constant folding, and removal of redundant jumps; the benchmarks rerun
    before and after.

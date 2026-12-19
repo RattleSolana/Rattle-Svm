@@ -23,13 +23,13 @@ The same three programs, written four ways, measured in Solana's VM:
 | counter (increment) | Anchor | 83568 | 1510 | 0.21563 |
 | counter (increment) | Rust (solana-program) | 11000 | 607 | 0.02877 |
 | counter (increment) | Rust (pinocchio, no_std) | 4832 | 256 | 0.01289 |
-| AMM (swap, mean of 100) | Rattle (rattle-svm) | 14712 | 7056 | 0.03833 |
+| AMM (swap, mean of 100) | Rattle (rattle-svm) | 13368 | 987 | 0.03487 |
 | AMM (swap, mean of 100) | Anchor | 102616 | 2100 | 0.26468 |
 | AMM (swap, mean of 100) | Rust (solana-program) | 19344 | 1111 | 0.05026 |
 | AMM (swap, mean of 100) | Rust (pinocchio, no_std) | 12104 | 743 | 0.03161 |
 
 Compute units are per call: hello's one call, an increment of the counter,
-and the mean of 100 swaps of random size for the AMM (Rattle 6,926–7,166;
+and the mean of 100 swaps of random size for the AMM (Rattle 976–1,001;
 Anchor 2,030–2,118; solana-program 1,040–1,128; pinocchio 672–760).
 Deploy rent is the rent-exempt minimum of the program's ProgramData account:
 the program plus the loader's 45-byte header. The Solana CLI reserves twice
@@ -47,24 +47,32 @@ the program's length by default, which roughly doubles these figures
 * **Compute, on small programs.** hello costs what minimal Rust costs (110
   vs 107 units). The counter costs less than standard solana-program Rust
   (480 vs 607) and a third of Anchor (1,510).
+* **Compute, against standard Rust and Anchor, on arithmetic.** An AMM swap
+  costs 987 units: less than solana-program Rust (1,111) and under half of
+  Anchor (2,100). It needs a 128-bit multiply and divide, which rattle-svm
+  compiles from its `u128` type: 32-bit partial products, and Knuth's
+  long division on 32-bit digits.
 
 **Where Rattle loses**
 
-* **Arithmetic-heavy code, by a lot.** An AMM swap costs **7,056** compute
-  units in Rattle against 743 in minimal Rust, 1,111 with solana-program, and
-  2,100 in Anchor: about 9.5× minimal Rust and 3.4× Anchor. The swap needs a
-  128-bit multiply and divide. rattle-svm has no 128-bit type yet, so
-  `examples/amm.rt` does the division in Rattle itself, one bit per loop
-  iteration, 64 iterations; Rust uses the compiler's 128-bit arithmetic.
+* **Arithmetic, against minimal Rust.** The swap costs 1.3× minimal Rust
+  (987 vs 743 units).
 * **Compute in general, against minimal Rust.** rattle-svm keeps every value
   in a stack slot and has no register allocation or other optimization, so
   the counter costs 1.9× minimal Rust (480 vs 256 units).
 * **Size, against minimal Rust, as programs grow.** The AMM is 22% larger
-  than minimal Rust (14,712 vs 12,104 bytes), though still smaller than
+  than minimal Rust (13,368 vs 12,104 bytes), though still smaller than
   standard Rust (19,344) and a seventh of Anchor (102,616).
 
-Both losses have known fixes: a 128-bit integer type in the compiler, and
-keeping values in registers. Neither is built yet.
+The known fix for the rest is keeping values in registers, which isn't built
+yet.
+
+### History
+
+| Change | AMM swap (units) | AMM size (bytes) |
+|---|---:|---:|
+| Before `u128`: the division in Rattle, one bit per iteration | 7,056 | 14,712 |
+| `u128` in the compiler | 987 | 13,368 |
 
 ## Same behaviour, checked
 

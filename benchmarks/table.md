@@ -8,7 +8,7 @@
 | counter (increment) | Anchor | 83568 | 1510 | 0.21563 |
 | counter (increment) | Rust (solana-program) | 11000 | 607 | 0.02877 |
 | counter (increment) | Rust (pinocchio, no_std) | 4832 | 256 | 0.01289 |
-| AMM (swap, mean of 100) | Rattle (rattle-svm) | 14712 | 7056 | 0.03833 |
+| AMM (swap, mean of 100) | Rattle (rattle-svm) | 13368 | 987 | 0.03487 |
 | AMM (swap, mean of 100) | Anchor | 102616 | 2100 | 0.26468 |
 | AMM (swap, mean of 100) | Rust (solana-program) | 19344 | 1111 | 0.05026 |
 | AMM (swap, mean of 100) | Rust (pinocchio, no_std) | 12104 | 743 | 0.03161 |

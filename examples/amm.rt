@@ -40,54 +40,23 @@ const RESERVE_X: u64 = 8;
 const RESERVE_Y: u64 = 16;
 const POOL_SIZE: u64 = 24;
 
-const LOW_32: u64 = 0xffff_ffff;
-
-/// The high 64 bits of the 128-bit product a · b.
-#[total]
-#[never_panics]
-fn mul_hi(a: u64, b: u64) -> u64
-    ensures { result ≡ (a * b) / 2 ^ 64 }
-{
-    let a0 = a & LOW_32;
-    let a1 = a >> 32;
-    let b0 = b & LOW_32;
-    let b1 = b >> 32;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 32) + (p01 & LOW_32) + (p10 & LOW_32);
-    p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
-}
-
 /// ⌊a · b / c⌋, computed in 128 bits. Requires the result to fit 64 bits.
 #[total]
 fn mul_div(a: u64, b: u64, c: u64) -> u64
     requires { c > 0 ∧ a * b / c < 2 ^ 64 }
     ensures { result ≡ (a * b) / c }
 {
-    let hi = mul_hi(a, b);
-    let mut lo = a.wrapping_mul(b);
-    if c == 0 || hi >= c {
+    if c == 0 {
         log("mul_div: result does not fit 64 bits");
         sol::abort();
     }
-    // Long division of hi:lo by c, one bit of lo at a time; rem < c throughout.
-    let mut rem = hi;
-    let mut q: u64 = 0;
-    let mut i: u64 = 0;
-    while i < 64 {
-        let carry = rem >> 63;
-        rem = (rem << 1) | (lo >> 63);
-        lo = lo << 1;
-        q = q << 1;
-        if carry == 1 || rem >= c {
-            rem = rem.wrapping_sub(c);
-            q = q | 1;
-        }
-        i += 1;
+    // A product of two u64 always fits a u128.
+    let q = (a as u128) * (b as u128) / (c as u128);
+    if q > u64::MAX as u128 {
+        log("mul_div: result does not fit 64 bits");
+        sol::abort();
     }
-    q
+    q as u64
 }
 
 /// What a swap pays out: the constant-product price, after the fee, rounded

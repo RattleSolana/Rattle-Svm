@@ -17,9 +17,28 @@ the first release is tagged.
 - Builtins in `sol::`: logging, memory loads and stores, the clock's slot,
   heap scratch memory, `memcpy`/`memcmp`, cross-program invocation and
   program addresses.
-- Builds to WebAssembly with no dependencies (about 194 KB).
+- Builds to WebAssembly with no dependencies (about 230 KB).
+- `u128`, with every operator, cast and method, checked like the other
+  integers; `load_u128` and `store_u128`. Multiplication and division call
+  small helpers added only to programs that use them (32-bit partial
+  products; Knuth's algorithm D on 32-bit digits).
+- `T::MAX` and `T::MIN` for the integer types.
+- Constants may use constants defined later in the file; a constant that
+  depends on itself is an error that names the cycle.
+- Functions take up to 32 words of arguments: past five, the fifth register
+  points at the rest in the caller's frame.
+- Functions may return a `u128`.
+
+### Examples
+- `amm.rt` and `bonding_curve.rt` do their `mul_div` with `u128` instead of
+  a 64-step division loop: an AMM swap costs 987 compute units, down from
+  7,056, with the same results.
 
 ### Fixed
+- `lib/cpi.rt`: after a cross-program call resized an account (creating
+  one, say), `account()` found the accounts after it at the wrong address.
+  `accounts_ok` now records each account's length as the program starts, as
+  Solana's Rust entrypoint does, and the walk uses those.
 - An `else` branch takes its type from the `then` branch, as in Rust, not
   from the context: `1 << (if c { 5u8 } else { 0 })` was refused.
 - A cast in a constant keeps the low bits: `(0x1ff as u8) as u64` was 511,
