@@ -34,7 +34,7 @@ pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
 /// Each: the code, its name and what it means.
-pub const ERRORS: [(u64, &str, &str); 17] = [
+pub const ERRORS: [(u64, &str, &str); 18] = [
     (100, "UnknownInstruction", "The first byte of the instruction data names no instruction"),
     (101, "InstructionDataLength", "The instruction data's length isn't what the arguments need"),
     (2000, "NotEnoughAccounts", "Fewer accounts than the instruction declares"),
@@ -52,7 +52,22 @@ pub const ERRORS: [(u64, &str, &str); 17] = [
     (2012, "NotInitialized", "A mint or token account isn't initialized"),
     (2013, "Frozen", "A token account is frozen"),
     (2014, "DiscriminatorAlreadySet", "An account to initialize already has a discriminator"),
+    (2015, "AccountInUse", "An account to create already has data or an owner other than the system program"),
 ];
+
+/// The system program, all zeros.
+pub const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
+
+/// Where the generated calls of the system program build what
+/// `sol_invoke_signed_c` takes: the start of the heap, zeroed again after.
+/// The instruction, its account metas, the account infos, the data and the
+/// signer seeds.
+const CPI_AT: u64 = 0x3_0000_0000;
+const CPI_METAS: u64 = CPI_AT + 64;
+const CPI_INFOS: u64 = CPI_AT + 128;
+const CPI_DATA: u64 = CPI_AT + 256;
+const CPI_SIGNERS: u64 = CPI_AT + 320;
+const CPI_END: u64 = CPI_AT + 384;
 
 /// The SPL Token programs, either of which may own a token account or mint.
 const TOKEN_PROGRAMS: [&str; 2] = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"];
@@ -151,6 +166,10 @@ pub struct AccField {
     /// `#[init]`: an `Account<T>` being created, its discriminator still 0;
     /// loading it writes the discriminator.
     pub init: bool,
+    /// `#[init(payer = p, space = N)]`: loading also creates it, paid by
+    /// account `p`, with `N` bytes (by default `8 + T::SIZE`).
+    pub payer: Option<String>,
+    pub space: Option<String>,
     /// `#[seeds(..)]`: the account is this program's address for them, with
     /// the canonical bump, which the struct holds as `name_bump`.
     pub seeds: Option<Vec<Seed>>,
@@ -259,6 +278,49 @@ pub fn helpers(public: bool) -> String {
     data_len: u64,
 }}
 
+/// Account info `slot` for the system program calls: the account whose
+/// header is at `a`.
+{vis}fn __rattle_info(slot: u64, a: u64) {{
+    let at = {CPI_INFOS:#x} + slot * 56;
+    sol::store_u64(at, a + 8);
+    sol::store_u64(at + 8, a + 72);
+    sol::store_u64(at + 16, sol::load_u64(a + 80));
+    sol::store_u64(at + 24, a + 88);
+    sol::store_u64(at + 32, a + 40);
+    sol::store_u64(at + 40, sol::load_u64((a + 88 + sol::load_u32(a + 4) as u64 + 10240 + 7) & !7));
+    sol::store_u8(at + 48, sol::load_u8(a + 1));
+    sol::store_u8(at + 49, sol::load_u8(a + 2));
+    sol::store_u8(at + 50, sol::load_u8(a + 3));
+}}
+
+/// Account meta `slot`: the account whose header is at `a`, writable.
+{vis}fn __rattle_meta(slot: u64, a: u64, signer: bool) {{
+    let at = {CPI_METAS:#x} + slot * 16;
+    sol::store_u64(at, a + 8);
+    sol::store_u8(at + 8, 1);
+    sol::store_u8(at + 9, signer as u8);
+}}
+
+/// Calls the system program (its header at `system`) with the metas, data
+/// and signer seeds in place, and the two account infos.
+{vis}fn __rattle_system(system: u64, metas: u64, len: u64, signers: u64) -> u64 {{
+    sol::store_u64({CPI_AT:#x}, system + 8);
+    sol::store_u64({CPI_AT:#x} + 8, {CPI_METAS:#x});
+    sol::store_u64({CPI_AT:#x} + 16, metas);
+    sol::store_u64({CPI_AT:#x} + 24, {CPI_DATA:#x});
+    sol::store_u64({CPI_AT:#x} + 32, len);
+    sol::invoke_signed({CPI_AT:#x}, {CPI_INFOS:#x}, 2, {CPI_SIGNERS:#x}, signers)
+}}
+
+/// The heap the calls used, zero again for the program.
+{vis}fn __rattle_cpi_clear() {{
+    let mut at: u64 = {CPI_AT:#x};
+    while at < {CPI_END:#x} {{
+        sol::store_u64(at, 0);
+        at = at + 8;
+    }}
+}}
+
 {vis}fn __rattle_walk(input: u64) -> u64 {{
     let count = sol::load_u64(input);
     sol::store_u64({WALK_TABLE:#x}, count);
@@ -351,6 +413,14 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         }
         if f.writable {
             s.push_str(&format!("    if sol::load_u8(a{k} + 2) == 0 {{\n        sol::log(\"{who}: must be writable\");\n        return 2003;\n    }}\n"));
+        }
+        if f.payer.is_some() {
+            // Created here: still empty and the system program's (which
+            // is all zeros); it may hold lamports already.
+            s.push_str(&format!(
+                "    if sol::load_u64(a{k} + 80) != 0 || sol::load_u64(a{k} + 40) != 0 || sol::load_u64(a{k} + 48) != 0 || sol::load_u64(a{k} + 56) != 0 || sol::load_u64(a{k} + 64) != 0 {{\n        sol::log(\"{who}: already in use\");\n        return 2015;\n    }}\n"
+            ));
+            continue;
         }
         match &f.owner {
             Owner::Any => {}
@@ -486,6 +556,87 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
                 out_at + 32,
             ));
         }
+        if let Some(payer) = &f.payer {
+            let j = index(payer, "`#[init(payer = ..)]`")?;
+            if !fields[j].signer || !fields[j].writable || j == k {
+                return Err(Error::at(f.pos, format!("`{}`: its payer `{payer}` must be another account, `#[signer]` and `#[writable]`", f.name)));
+            }
+            let sys = fields.iter().position(|g| g.address.as_ref().is_some_and(|a| a.0 == SYSTEM_PROGRAM)).ok_or_else(|| {
+                Error::at(f.pos, format!("`{}`: creating an account calls the system program, which `{name}` must list", f.name))
+                    .help(format!("add `#[address(\"{SYSTEM_PROGRAM}\")] system: Account`"))
+            })?;
+            let t = f.data.as_deref().unwrap_or("u64");
+            let space = f.space.clone().unwrap_or_else(|| format!("8 + {t}::SIZE"));
+            // A PDA signs with its seeds and bump; a new keypair account
+            // signed the transaction.
+            let signers = match &f.seeds {
+                Some(seeds) => {
+                    let n = seeds.len() as u64;
+                    second.push_str(&format!(
+                        "    sol::store_u64({:#x}, {:#x});\n    sol::store_u64({:#x}, 1);\n    sol::store_u64({CPI_SIGNERS:#x}, {scratch:#x});\n    sol::store_u64({:#x}, {});\n",
+                        scratch + 16 * n,
+                        out_at + 32,
+                        scratch + 16 * n + 8,
+                        CPI_SIGNERS + 8,
+                        n + 1
+                    ));
+                    1
+                }
+                None => 0,
+            };
+            let owner = |at: u64| (0..4).map(|i| format!("        sol::store_u64({:#x}, sol::load_u64(program_id + {}));\n", at + 8 * i, 8 * i)).collect::<String>();
+            second.push_str(&format!(
+                "    let space{k}: u64 = {space};
+    if space{k} < 8 + {t}::SIZE || space{k} > 10240 {{
+        sol::log(\"{who}: its space must be from 8 + the size of its type to 10,240 bytes\");
+        return 2005;
+    }}
+    let rent{k} = sol::rent_minimum(space{k});
+    let have{k} = sol::load_u64(a{k} + 72);
+    __rattle_info(0, a{j});
+    __rattle_info(1, a{k});
+    let mut c{k}: u64 = 0;
+    if have{k} == 0 {{
+        __rattle_meta(0, a{j}, true);
+        __rattle_meta(1, a{k}, true);
+        sol::store_u32({CPI_DATA:#x}, 0);
+        sol::store_u64({:#x}, rent{k});
+        sol::store_u64({:#x}, space{k});
+{}        c{k} = __rattle_system(a{sys}, 2, 52, {signers});
+    }} else {{
+        if have{k} < rent{k} {{
+            __rattle_meta(0, a{j}, true);
+            __rattle_meta(1, a{k}, false);
+            sol::store_u32({CPI_DATA:#x}, 2);
+            sol::store_u64({:#x}, rent{k} - have{k});
+            c{k} = __rattle_system(a{sys}, 2, 12, 0);
+        }}
+        if c{k} == 0 {{
+            __rattle_meta(0, a{k}, true);
+            sol::store_u32({CPI_DATA:#x}, 8);
+            sol::store_u64({:#x}, space{k});
+            c{k} = __rattle_system(a{sys}, 1, 12, {signers});
+        }}
+        if c{k} == 0 {{
+            __rattle_meta(0, a{k}, true);
+            sol::store_u32({CPI_DATA:#x}, 1);
+{}            c{k} = __rattle_system(a{sys}, 1, 36, {signers});
+        }}
+    }}
+    __rattle_cpi_clear();
+    if c{k} != 0 {{
+        sol::log(\"{who}: the system program didn't create it\");
+        return c{k};
+    }}
+",
+                CPI_DATA + 4,
+                CPI_DATA + 12,
+                owner(CPI_DATA + 20),
+                CPI_DATA + 4,
+                CPI_DATA + 4,
+                owner(CPI_DATA + 4).replace("        sol::", "            sol::"),
+            ));
+        }
     }
     s.push_str(&second);
     for (k, f) in fields.iter().enumerate() {
@@ -506,10 +657,12 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
     s.push_str(&format!("    {STRUCT_AT:#x}\n}}\n\n"));
     // Seeds from instruction arguments need the dispatcher, which knows
     // where they are.
-    let guard = if args.is_empty() {
-        String::new()
-    } else {
+    let guard = if !args.is_empty() {
         format!("    sol::log(\"{name}: its seeds use instruction arguments; load it through an #[instruction]\");\n    sol::abort();\n")
+    } else if fields.iter().any(|f| f.payer.is_some()) {
+        format!("    sol::log(\"{name}: it creates accounts; load it through an #[instruction]\");\n    sol::abort();\n")
+    } else {
+        String::new()
     };
     s.push_str(&format!(
         "{vis}fn {name}__load(input: u64) -> &mut {name} {{
@@ -874,6 +1027,12 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             }
             if f.init {
                 parts.push("\"init\": true".into());
+            }
+            if let Some(p) = &f.payer {
+                parts.push(format!("\"payer\": {}", json_str(p)));
+                if let Some(n) = f.space.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+                    parts.push(format!("\"space\": {n}"));
+                }
             }
             if let Some(seeds) = &f.seeds {
                 let list = seeds

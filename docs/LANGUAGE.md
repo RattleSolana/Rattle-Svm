@@ -1026,6 +1026,7 @@ whose data is a `T`), with attributes for what to check:
 | `#[address("base58")]` | it is that address |
 | `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator; never 0, nor another type's |
 | `#[init]` | for a `#[writable]` `Account<T>` being created, which is also `#[signer]` (a new keypair account) or `#[seeds(..)]` (a PDA): all its data is still 0, and once every check passes, loading writes the discriminator (else 2014 `DiscriminatorAlreadySet`) |
+| `#[init(payer = p, space = N)]` | as `#[init]`, and loading creates the account first, paid by `p` (else 2015 `AccountInUse`) |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes, another account's name (its key), or `args.name`, an argument of the instruction (its bytes in the instruction data, little-endian: what `to_le_bytes()` gives), up to 15 seeds (the bump makes 16, the runtime's limit) |
 | `#[token(mint = m, authority = u)]` | it is an initialized, unfrozen SPL token account of mint `m` (under the same token program as `m`), owned by `u`; both are optional and name other accounts. Owned by the Token or Token-2022 program, and 165 bytes, or a Token-2022 account with extensions (its account type byte saying token account; never 355 bytes, a multisig's size). Add `allow_frozen` to accept a frozen account too |
 | `#[mint]` | it is an initialized SPL token mint: owned by a token program, and 82 bytes, or a Token-2022 mint with extensions (more than 165 bytes but not 355, a multisig's size, its account type byte saying mint); never a token account, whose fields would read as a forged supply and decimals |
@@ -1075,13 +1076,56 @@ that declares it `#[init]`: the account must hold only zeros, and loading
 the accounts writes the discriminator. An `#[init]` account must sign or
 be the address of its seeds, so that no one else can initialize an account
 that was created but not yet initialized: create a keypair account and
-initialize it in the same transaction. Loading runs before the
-instruction, so a PDA is created (by a call to the system program from
-another instruction) before the one that initializes it. An `#[init]`
-that has `#[seeds(..)]` but no `#[signer]` is first come, first served:
-whoever sends the instruction first for a created, still-zero PDA
-initializes it, so the seeds should name who it belongs to (a signer's
-key). There is no generated close: a program that closes an account
+initialize it in the same transaction. A plain `#[init]` finds the
+account created already; an `#[init]` that has `#[seeds(..)]` but no
+`#[signer]` is then first come, first served: whoever sends the
+instruction first for a created, still-zero PDA initializes it, so the
+seeds should name who it belongs to (a signer's key).
+
+`#[init(payer = p)]` creates the account as well, in the same
+instruction, so there is no moment when it exists uninitialized:
+
+```rust
+use sol::*;
+
+#[repr(C)]
+struct Vault {
+    amount: u64,
+}
+
+#[accounts]
+struct Open {
+    #[signer]
+    #[writable]
+    payer: Account,
+    #[init(payer = payer)]
+    #[writable]
+    #[seeds("vault", payer)]
+    vault: Account<Vault>,
+    #[address("11111111111111111111111111111111")]
+    system: Account,
+}
+
+#[instruction(0)]
+fn open(a: &mut Open, amount: u64) -> u64 {
+    a.vault.amount = amount;
+    0
+}
+```
+
+The account must still be empty and the system program's (else 2015
+`AccountInUse`); loading checks its seeds, then calls the system program
+to create it with `space` bytes (`space = N`; by default `8 + T::SIZE`,
+at most 10,240), owned by this program and rent-exempt
+(`sol::rent_minimum(space)`), paid by `p`, which must be another
+`#[signer]` `#[writable]` account; a PDA signs with its seeds and
+canonical bump, a keypair account by signing the transaction. If someone
+sent lamports to the address first, which makes a plain create fail, it
+tops the balance up to the rent minimum (if short), allocates and
+assigns instead. Then it writes the discriminator. The struct must list
+the system program, as above. The calls build their arguments in the
+first 384 bytes of the heap and zero them again before the instruction
+runs; `S::load` refuses a struct that creates accounts. There is no generated close: a program that closes an account
 (moving its lamports out) should also zero its data, or within the same
 transaction the account keeps its type and can be used again. No account may
 be passed twice among the declared ones; more accounts may follow them.

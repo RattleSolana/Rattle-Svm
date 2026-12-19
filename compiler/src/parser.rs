@@ -632,6 +632,8 @@ impl Parser {
                 address: None,
                 discriminator: None,
                 init: false,
+                payer: None,
+                space: None,
                 seeds: None,
                 token: None,
                 mint: false,
@@ -644,6 +646,19 @@ impl Parser {
                     "signer" => f.signer = true,
                     "writable" | "mut" => f.writable = true,
                     "init" if args.is_empty() => f.init = true,
+                    "init" => {
+                        f.init = true;
+                        for part in split_args(&args) {
+                            match part.split_once('=').map(|(k, v)| (k.trim(), v.trim().to_string())) {
+                                Some(("payer", v)) if !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_') => f.payer = Some(v),
+                                Some(("space", v)) if !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || " _:+*()".contains(c)) => f.space = Some(v),
+                                _ => return Err(Error::at(apos, "`#[init(..)]` takes `payer = account` and `space = bytes`")),
+                            }
+                        }
+                        if f.payer.is_none() {
+                            return Err(Error::at(apos, "`#[init(..)]` creates the account: it needs `payer = account`"));
+                        }
+                    }
                     "owner" if args == "program" => f.owner = accounts::Owner::Program,
                     "owner" => {
                         let text = quoted().ok_or_else(|| Error::at(apos, "`#[owner(..)]` takes `program` or a base58 address in quotes"))?;

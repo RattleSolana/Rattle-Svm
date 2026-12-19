@@ -84,6 +84,8 @@ in `playground/rattle_svm.js`, which returns it parsed.
 | `data` | Absent: untyped. Otherwise the name of an entry in `accounts`: the account's data must be at least that size. |
 | `discriminator` | Absent or `null`: an untyped account's first 8 bytes aren't checked, a typed one's must be its type's `discriminator`. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
 | `init` | Present and `true`: the account is being made a `data`: its first 8 bytes must be 0, and the program writes the discriminator there. |
+| `payer` | With `init`: the program creates the account, paid by this account (a signer). It must be empty and the system program's. |
+| `space` | With `payer`, when given as a number: the bytes it is created with (else `8 +` the size of `data`). |
 | `seeds` | Absent: not checked. Otherwise the account is the program's address for these seeds, in order: `{ "const": "text" }` (the string's bytes), `{ "account": "name" }` (that account's key) or `{ "arg": "name" }` (that instruction argument's bytes, as encoded in the instruction data). A client can derive it. |
 | `token` | Absent: not checked. Otherwise an initialized SPL token account, `mint` and `authority` (each optional) naming the accounts that must be its mint and owner, and `allowFrozen: true` when a frozen one passes too. |
 | `mint` | Present and `true`: an SPL token mint. |
@@ -138,5 +140,6 @@ spaces), and for the generated codes, the meanings in the table below.
 | 2012 | `NotInitialized` | A `#[mint]` or `#[token]` account isn't initialized. |
 | 2013 | `Frozen` | A `#[token]` account is frozen, without `allow_frozen`. |
 | 2014 | `DiscriminatorAlreadySet` | An `#[init]` account already has a discriminator: it was initialized before. |
+| 2015 | `AccountInUse` | An account to create already has data or an owner other than the system program. |
 
 Each failed check also logs which account failed and why.

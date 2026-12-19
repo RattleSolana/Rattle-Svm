@@ -4,6 +4,17 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Accounts
+- `#[init(payer = p, space = N)]`: loading creates the account too, in the
+  same instruction, through the system program: rent-exempt, owned by this
+  program, `N` bytes (by default `8 + T::SIZE`), paid by `p`, signed for
+  by a PDA's seeds and canonical bump or by a keypair account's own
+  signature, then given its discriminator. An address someone already
+  sent lamports to is topped up, allocated and assigned instead. An
+  account to create must be empty and the system program's: error 2015
+  `AccountInUse`. This closes the gap between creating an account and
+  initializing it. The IDL gives `payer` and `space`.
+
 ## [0.2.0] - 2026-12-19
 
 ### Security
