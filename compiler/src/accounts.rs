@@ -271,6 +271,9 @@ pub fn helpers(public: bool) -> String {
             }}
             at = at + 8;
         }} else {{
+            // The data length as the program starts, in the header's
+            // padding, where lib/cpi.rt's walk reads it.
+            sol::store_u32(at + 4, sol::load_u64(at + 80) as u32);
             if i < {MAX_ACCOUNTS} {{
                 sol::store_u64({WALK_TABLE:#x} + 16 + i * 8, at);
             }}
@@ -692,6 +695,28 @@ pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> 
 /// resolved.
 pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
     let iface = &program.interface;
+    // With `#[instruction]`s the dispatcher loads the accounts; `S::load`
+    // would load them again over the same memory.
+    if !iface.instructions.is_empty() {
+        let mut found: Option<(String, Pos)> = None;
+        for item in &program.items {
+            if let crate::ast::Item::Fn(f) = item {
+                crate::codegen::visit_block(&f.body, &mut |e| {
+                    if let crate::ast::ExprKind::Call(path, _) = &e.kind {
+                        if let Some(s) = path.last().and_then(|n| n.strip_suffix("__load")) {
+                            if found.is_none() && iface.structs.iter().any(|st| st.name == s) {
+                                found = Some((s.rsplit("::").next().unwrap_or(s).to_string(), e.pos));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        if let Some((s, pos)) = found {
+            return Err(Error::at(pos, format!("`{s}::load` would load the accounts again over the ones the instructions get"))
+                .help("an `#[instruction]` gets its accounts as its first parameter"));
+        }
+    }
     // Each error code one meaning, across modules (a file's own enums are
     // checked as it is parsed); the IDL's message for a code is then its
     // only variant's.

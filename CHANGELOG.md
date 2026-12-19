@@ -99,6 +99,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   resolved type with the discriminator its accounts are checked for: it
   had ignored `#[discriminator(N)]`, hashed a qualified name as written,
   and could describe another module's struct of the same name.
+- `S::load` in a program with `#[instruction]`s no longer compiles: it
+  loaded the accounts again over the struct the instruction had. Loading
+  now records each account's data length in its header, as lib/cpi.rt's
+  `accounts_ok` does, so `cpi_info` and `next_account` work on loaded
+  accounts. The language reference documents that a seeds-only `#[init]`
+  is first come, first served, and that a closed account keeps its type
+  within the transaction unless its data is zeroed.
 
 ### Compiler
 - Local fixed arrays: `let a = [0u64; 4];`, `let b = [x, y, z];`, `let c:

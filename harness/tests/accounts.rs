@@ -884,3 +884,19 @@ fn account_types_are_compared_by_what_they_resolve_to() {
     let six = 6u64.to_le_bytes().map(|b| b.to_string()).join(", ");
     assert!(json.contains(&format!("\"discriminator\": [{five}]")) && json.contains(&format!("\"discriminator\": [{six}]")), "{json}");
 }
+
+/// In a program with `#[instruction]`s, the dispatcher loads the accounts:
+/// `S::load` would load them again over the same memory, so it doesn't
+/// compile there. And loading records each account's data length where
+/// lib/cpi.rt's account walk reads it, so its helpers work on loaded
+/// accounts.
+#[test]
+fn loading_by_hand_and_cpi_helpers_with_instructions() {
+    let src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, v: Account }\nfn again(input: u64) -> u64 { let s = S::load(input); 0 }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let e = rattle_svm::compile(src).err().expect("S::load beside instructions").to_string();
+    assert!(e.contains("`S::load` would load the accounts again"), "{e}");
+
+    let src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, v: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { a.v.original_data_len as u64 }\n";
+    let key = Address::new_unique();
+    assert_eq!(run_with(src, &[(key, owned(vec![0; 24], TOKEN), false)]), 24);
+}

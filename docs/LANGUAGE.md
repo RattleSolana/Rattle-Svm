@@ -1025,7 +1025,13 @@ be the address of its seeds, so that no one else can initialize an account
 that was created but not yet initialized: create a keypair account and
 initialize it in the same transaction. Loading runs before the
 instruction, so a PDA is created (by a call to the system program from
-another instruction) before the one that initializes it. No account may
+another instruction) before the one that initializes it. An `#[init]`
+that has `#[seeds(..)]` but no `#[signer]` is first come, first served:
+whoever sends the instruction first for a created, still-zero PDA
+initializes it, so the seeds should name who it belongs to (a signer's
+key). There is no generated close: a program that closes an account
+(moving its lamports out) should also zero its data, or within the same
+transaction the account keeps its type and can be used again. No account may
 be passed twice among the declared ones; more accounts may follow them.
 The struct the program receives holds, for each account, a reference:
 `name` is the `T` for an `Account<T>` (so `a.counter.count` is its data) or
@@ -1048,7 +1054,13 @@ A failed check returns its own error code and logs which account failed
 and why, for example `account `pool` (1): must be writable`; the codes are
 listed in [IDL.md](IDL.md). Without instructions, `S::load(input)` in a
 program's own entry point loads and checks the accounts the same way, and
-aborts if a check fails.
+aborts if a check fails; in a program with instructions it doesn't
+compile, since it would load them again over the ones each instruction
+gets. Loading records each account's data length in its header (as
+`original_data_len`), as lib/cpi.rt's `accounts_ok` does, so `cpi_info`
+and `next_account` work on a loaded account's `name_info` (or `name` for
+an `Account`); `account(input, i)` walks the input and assumes no account
+is repeated.
 
 The accounts API uses the last 2 KiB of the heap (from `0x3_0000_7800`);
 the rest is the program's.

@@ -359,7 +359,7 @@ fn inline_candidates(program: &Program) -> HashMap<String, FnDef> {
 }
 
 /// Calls `f` on every expression in `b`, outermost first.
-fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+pub(crate) fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let { init, .. } => visit_expr(init, f),
