@@ -1,0 +1,18 @@
+[package]
+name = "rattle-svm-deploy"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Deploys an sBPF v3 program with the upgradeable loader, without parsing it locally"
+
+[dependencies]
+solana-rpc-client = "4.5"
+solana-rpc-client-api = "4.5"
+solana-commitment-config = "3"
+solana-loader-v3-interface = "9"
+solana-keypair = "4"
+solana-signer = "4"
+solana-message = "6"
+solana-transaction = "6"
+solana-instruction = "4"
+solana-address = "2"

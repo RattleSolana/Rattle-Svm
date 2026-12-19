@@ -1,0 +1,119 @@
+# rattle-svm
+
+A compiler from [Rattle](https://github.com/anthropics/rattle) straight to
+**Solana sBPF v3**: the program format Solana mainnet deploys today. No rustc,
+no LLVM, and no dependencies: `.rt` source in, a deployable `.so` out.
+
+```console
+$ cargo run -- build examples/unlock.rt -o unlock.so
+rattle-svm: wrote unlock.so (88 instructions, 1528 bytes)
+```
+
+## Live on devnet
+
+The unlock program, compiled by rattle-svm, is deployed on Solana devnet:
+
+* Program: [`7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8`](https://explorer.solana.com/address/7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8?cluster=devnet)
+* Right code, `unlocked`: [`3Rc7y67d…`](https://explorer.solana.com/tx/3Rc7y67dhttn5SFD5oeCfSLKGY2nzoZPexTcPbHL9HaoSM8JaTeqXkSEbZMYhdxXd313Gk2qseNQfMti7bukXRo?cluster=devnet)
+* Wrong code, error 1: [`2fhw8RwX…`](https://explorer.solana.com/tx/2fhw8RwXf2HRCAJ6b4BSKt6Byx4sqrb2e3tYFapNQc2Vc29QWsqfFB2fyeWUsHEwPoS1sxfoeLEhc9XTtQp3zdwR?cluster=devnet)
+
+```text
+Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 invoke [1]
+Program log: unlocked
+Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 consumed 164 of 200000 compute units
+Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 success
+```
+
+## One file, two tools
+
+A Rattle program carries its own specification. rattle-svm reads the same
+`.rt` file that Rattle's prover reads: it compiles the code and sets aside
+the contracts (`requires`, `ensures`), `ghost` code and `prove!` blocks.
+
+```rust
+/// Whether `code` opens the lock: exactly when it equals `CODE`.
+#[total]
+#[never_panics]
+fn opens(code: u64) -> bool
+    ensures { result ≡ (code ≡ CODE) }
+{
+    code == CODE
+}
+```
+
+## Examples
+
+* [`hello.rt`](examples/hello.rt): logs a line.
+* [`unlock.rt`](examples/unlock.rt): opens for one 8-byte code sent as
+  instruction data; any other input fails with an error code.
+* [`counter.rt`](examples/counter.rt): adds 1 to a `u64` in an account, after
+  checking there is one account, that it's writable, that the program owns
+  it and that it holds 8 bytes; adding past `u64::MAX` aborts.
+
+[`harness/tests/vm.rs`](harness/tests/vm.rs) compiles each example and runs it
+in Solana's VM ([litesvm](https://github.com/LiteSVM/litesvm), with mainnet's
+features). Among its 11 tests: the unlock program opens for its code and for
+none of 10,000 random others, and the counter counts, keeps the rest of the
+account's data, refuses accounts it shouldn't touch, and leaves the account
+unchanged when it would overflow.
+
+## What it compiles today
+
+* Functions, calls between them, recursion; `const` items.
+* `u8`, `u16`, `u32`, `u64`, `bool`, `&str`, `&[u8]`.
+* `let`, `let mut`, assignment and compound assignment, `if`/`else`,
+  `while`, `loop`, `break`, `continue`, `return`.
+* Arithmetic, bitwise, shift and comparison operators, with Rattle's checks:
+  overflow, division by zero, oversized shifts and out-of-bounds indexing
+  log where they happened and abort the program.
+* `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `min`, `max`, `len`, indexing.
+* Builtins in `sol::`: `log`, `log_u64`, `abort`, `load_u8`, `load_u64`,
+  `store_u8`, `store_u64`.
+
+## How it works
+
+```text
+.rt ──lex──▶ tokens ──parse──▶ syntax tree ──codegen──▶ sBPF v3 ──▶ ELF (.so)
+```
+
+* [`lexer.rs`](compiler/src/lexer.rs): tokens; keeps AnTT's symbols so
+  contracts can be skipped whole.
+* [`parser.rs`](compiler/src/parser.rs): recursive descent with Rust's precedence.
+* [`codegen.rs`](compiler/src/codegen.rs): every local in its own stack slot,
+  arguments in r1–r5, the result in r0, checked arithmetic.
+* [`elf.rs`](compiler/src/elf.rs): the strict v3 layout: a read-only segment
+  at 0x0 and the bytecode at 0x1_0000_0000, plus a symbol table.
+* [`asm.rs`](compiler/src/asm.rs): `--emit-asm` prints what was generated.
+
+## Building, testing, deploying
+
+```console
+cargo test                                # the compiler
+cd harness && cargo test --release        # the examples, in Solana's VM
+```
+
+Older Solana CLIs can't read sBPF v3 files, so [`deploy/`](deploy) has a small
+tool that deploys with the upgradeable loader and lets the cluster verify the
+program, and one that calls it:
+
+```console
+cd deploy
+cargo run --release --bin rattle-svm-deploy -- program.so program-keypair.json payer.json https://api.devnet.solana.com
+cargo run --release --bin call -- <program-id> payer.json https://api.devnet.solana.com 2121454c54544152
+```
+
+## Status and roadmap
+
+rattle-svm is new. It compiles the subset above, and its examples run in
+Solana's VM and on devnet. Its own output is not yet verified: the contracts
+in a program are checked by Rattle's prover, not by rattle-svm.
+
+1. **Hello and unlock in the VM.** Done.
+2. **Unlock live on devnet; a counter that checks its account.** Done.
+3. Accounts and instruction data as types, instead of raw offsets.
+4. `u128` arithmetic and constant-product AMM swap math.
+5. Translation validation: check each compiled program against its source.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
