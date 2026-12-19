@@ -11,6 +11,18 @@ fn usage() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // The compiler walks the syntax tree recursively, and nesting may go 256
+    // levels deep; a debug build needs more than the main thread's stack
+    // for that on some platforms. 64 MiB is reserved, not used.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(run)
+        .expect("start the compiler thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("build") || args.len() < 2 {
         return usage();

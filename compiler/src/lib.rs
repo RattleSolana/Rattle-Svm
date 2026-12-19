@@ -19,6 +19,10 @@ pub mod wasm;
 pub use error::Error;
 
 /// Compiles Rattle source to the bytes of a Solana program (`.so`).
+///
+/// The compiler recurses over the syntax tree, which may nest 256 levels
+/// deep: call it on a thread with a few MiB of stack in release builds, and
+/// more in debug builds (the command-line tool uses 64 MiB).
 pub fn compile(src: &str) -> Result<Vec<u8>, Error> {
     let out = compile_to_output(src)?;
     Ok(elf::write(&out))

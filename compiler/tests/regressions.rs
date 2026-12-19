@@ -182,6 +182,12 @@ fn errors_show_the_line_and_suggest() {
 /// the compiler, and the playground's browser tab with it).
 #[test]
 fn deep_nesting_is_an_error_not_a_crash() {
+    // On a thread with the command-line tool's stack: test threads get only
+    // 2 MiB, too little for 256 levels in a debug build.
+    std::thread::Builder::new().stack_size(64 << 20).spawn(deep_nesting).unwrap().join().unwrap();
+}
+
+fn deep_nesting() {
     let rep = |s: &str, n: usize| s.repeat(n);
     let deep = [
         format!("fn entrypoint() -> u64 {{ {}1{} }}", rep("(", 100_000), rep(")", 100_000)),
