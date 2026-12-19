@@ -1,0 +1,115 @@
+# The IDL
+
+`rattle-svm build program.rt --idl program.json` writes a JSON description
+of the program's interface next to the program: its instructions, the
+accounts each takes and what is checked on them, the arguments and how they
+are encoded, the account data layouts, and the error codes. Clients,
+explorers and the `rattle` tooling read it; nothing else is needed to call
+the program.
+
+It comes from the program's `#[accounts]` structs, `#[instruction(N)]`
+functions and `#[error]` enums (see [LANGUAGE.md](LANGUAGE.md)). A program
+without them gets an IDL with no instructions.
+
+Status: version `0.1`. Fields may be added; existing ones keep their meaning.
+Readers should ignore fields they don't know.
+
+## Shape
+
+```json
+{
+  "idl": "rattle/0.1",
+  "name": "amm",
+  "instructions": [
+    {
+      "name": "swap_x",
+      "discriminator": 1,
+      "accounts": [
+        { "name": "user", "signer": true, "writable": false },
+        { "name": "pool", "signer": false, "writable": true,
+          "owner": "program", "data": "Pool", "discriminator": null }
+      ],
+      "args": [
+        { "name": "amount_in", "type": "u64" },
+        { "name": "min_out", "type": "u64" }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "Pool",
+      "size": 24,
+      "fields": [
+        { "name": "initialized", "type": "u64", "offset": 0 },
+        { "name": "reserve_x", "type": "u64", "offset": 8 },
+        { "name": "reserve_y", "type": "u64", "offset": 16 }
+      ]
+    }
+  ],
+  "errors": [
+    { "code": 6000, "name": "Slippage" }
+  ],
+  "encoding": {
+    "instruction": "discriminator as 1 byte, then each argument in order, little-endian, packed with no padding",
+    "bool": "1 byte, 0 or 1"
+  }
+}
+```
+
+## Fields
+
+### `instructions[]`
+
+| Field | Meaning |
+|---|---|
+| `name` | The handler function's name. |
+| `discriminator` | 0 to 255: the first byte of the instruction data. |
+| `accounts` | In the order the transaction must pass them. More may follow; the program ignores them. |
+| `args` | In order, after the discriminator byte. The data's length must be exactly 1 plus the sum of their sizes. |
+
+### `instructions[].accounts[]`
+
+| Field | Meaning |
+|---|---|
+| `name` | The field's name in the `#[accounts]` struct. |
+| `signer` | Must sign the transaction. |
+| `writable` | Must be passed writable. |
+| `owner` | Absent: not checked. `"program"`: owned by this program. Otherwise a base58 address the owner must equal. |
+| `address` | Absent: not checked. Otherwise the base58 address the account must have. |
+| `data` | Absent: untyped. Otherwise the name of an entry in `accounts`: the account's data must be at least that size. |
+| `discriminator` | Absent or `null`: not checked. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
+
+No account may appear twice among an instruction's declared accounts.
+
+### `instructions[].args[].type` and `accounts[].fields[].type`
+
+`u8`, `u16`, `u32`, `u64`, `u128`, `bool`; for fields also `[u8; N]` as
+`{ "bytes": N }`, and a reference to a struct as `{ "ref": "Name" }`.
+Sizes: 1, 2, 4, 8, 16, 1 bytes; `bytes` N; `ref` 8.
+
+### `accounts[]`
+
+Data layouts of the structs named by `Account<T>`: `size` in bytes, and
+each field with its byte `offset` (`#[repr(C)]` alignment, or none when
+packed).
+
+### `errors[]`
+
+Custom program error codes the program returns, from its `#[error]` enums
+(codes start at 6000), plus the codes of the generated checks, which every
+program with `#[accounts]` shares:
+
+| Code | Name | When |
+|---:|---|---|
+| 100 | `UnknownInstruction` | The first byte names no instruction. |
+| 101 | `InstructionDataLength` | The data's length isn't what the arguments need. |
+| 2000 | `NotEnoughAccounts` | Fewer accounts than the instruction declares. |
+| 2001 | `DuplicateAccount` | A declared account is passed twice. |
+| 2002 | `MissingSignature` | A `#[signer]` account didn't sign. |
+| 2003 | `NotWritable` | A `#[writable]` account was passed read-only. |
+| 2004 | `WrongOwner` | The owner check failed. |
+| 2005 | `DataTooSmall` | The account's data is smaller than its type. |
+| 2006 | `WrongAddress` | The `#[address]` check failed. |
+| 2007 | `WrongDiscriminator` | The `#[discriminator]` check failed. |
+
+Each failed check also logs which account failed and why.
