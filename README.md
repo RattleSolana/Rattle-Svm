@@ -98,6 +98,55 @@ Live on devnet:
 In Solana's VM, 300 random swaps match a 128-bit Rust reference to the unit,
 `k` never falls, and swaps with reserves near `u64::MAX` stay exact.
 
+## Runs in your browser
+
+rattle-svm has no dependencies, so the compiler itself builds to
+WebAssembly. [`playground/`](playground) is a web page that runs it: write
+Rattle, compile it to an sBPF program for Solana, read the listing, download
+the `.so`, and deploy it to devnet with your wallet. Nothing is sent to a
+server, and there's nothing to install.
+
+To be clear about what runs where: the *compiler* runs in the browser as
+WebAssembly. The *programs* it compiles are still sBPF, for Solana.
+
+**Verify by address.** Paste a program's address and the page fetches its
+bytes from devnet, compiles the source in the editor, and compares the two.
+A match means the program on chain is exactly that source. rattle-svm is
+deterministic and has no toolchain to pin, so anyone can do this check in
+a browser tab. All four of our devnet programs match their source:
+
+```console
+$ node playground/verify-devnet.mjs
+match    unlock 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8: all 1528 bytes match
+match    counter 5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7: all 4728 bytes match
+match    amm 9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7: all 14712 bytes match
+match    bonding_curve DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre: all 39760 bytes match
+```
+
+**Same output, native or WebAssembly.** [`playground/test.mjs`](playground/test.mjs)
+compiles every example with both builds and checks that the programs are
+byte-identical.
+
+How it fits together:
+
+* [`compiler/src/wasm.rs`](compiler/src/wasm.rs): the compiler's interface as
+  WebAssembly, plain C-ABI functions over linear memory, with no bindings
+  generator.
+* [`scripts/build-wasm.sh`](scripts/build-wasm.sh): builds `playground/rattle_svm.wasm`
+  (about 190 KB).
+* [`playground/rattle_svm.js`](playground/rattle_svm.js): loads it and
+  compiles from JavaScript, in a browser or in Node.
+* [`playground/deploy.js`](playground/deploy.js) and [`verify.js`](playground/verify.js):
+  deploys with the upgradeable loader; fetches and compares deployed bytes.
+
+To run it, serve the repository's root and open `/playground/`:
+
+```console
+python3 -m http.server 8080    # then open http://localhost:8080/playground/
+```
+
+Links can load an example and verify a program: `/playground/?example=unlock&verify=7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8`.
+
 ## One file, two tools
 
 A Rattle program carries its own specification. rattle-svm reads the same
