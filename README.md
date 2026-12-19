@@ -147,6 +147,34 @@ python3 -m http.server 8080    # then open http://localhost:8080/playground/
 
 Links can load an example and verify a program: `/playground/?example=unlock&verify=7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8`.
 
+## Cross-program invocation and real SPL tokens
+
+rattle-svm programs can call other programs and sign for their own program
+addresses, through `sol::invoke_signed`, `sol::try_find_program_address`
+and `sol::create_program_address`. [`lib/cpi.rt`](lib/cpi.rt) is a helper
+block that builds the runtime's C-ABI structs; programs carry a copy of it,
+and a test checks every copy matches.
+
+[`examples/token.rt`](examples/token.rt) creates an SPL Token mint at one of
+its program addresses, with another program address as the mint authority,
+so only the program can mint. It mints and transfers real tokens, and checks
+that the system and token program accounts are the real programs.
+
+Live on devnet:
+
+* Program: [`FUKbnVB42cTaw2qQ7Lv19FsNiZq7EHvah7Q2DW4HgNUc`](https://explorer.solana.com/address/FUKbnVB42cTaw2qQ7Lv19FsNiZq7EHvah7Q2DW4HgNUc?cluster=devnet)
+* Mint: [`5KZZUkVkeVvvDue521dEVLo9NW5yMboUG3NpzfcwM6q7`](https://explorer.solana.com/address/5KZZUkVkeVvvDue521dEVLo9NW5yMboUG3NpzfcwM6q7?cluster=devnet)
+* Create the mint: [`65wJz7A8…`](https://explorer.solana.com/tx/65wJz7A83q54kdxKiEBgYYDxYuUZzXnJz1sua1EfUjSY1DufqrQ1pKKXCsZKGP1sJ1woDsrgRLhBCTsucJLJqMES?cluster=devnet),
+  mint 1,000: [`4Lu8RVuk…`](https://explorer.solana.com/tx/4Lu8RVuknMmAGSP5fW8iJe3P3FQ1YbtdkJGSwZNDBsjMeNcn8G83JWLvCEfPZMNMewwqnV4GrCys7f8RSoMwULhz?cluster=devnet),
+  transfer 250: [`3QGpMxgw…`](https://explorer.solana.com/tx/3QGpMxgwbiu5unqVyRgczrs7jxj9nBMELqRxuySAxADLkS9xU2UYYnnQSqji77S9VYe5bqUVSvEh8VxdYhqifmDd?cluster=devnet)
+
+In Solana's VM ([`harness/tests/cpi.rs`](harness/tests/cpi.rs)): SOL moves
+through the system program only with the payer's signature; the program
+creates an account at its own address and refuses any other; the mint's
+authority is the program's address; minting with another authority or a
+fake token program is refused, as is a transfer without the owner's
+signature.
+
 ## One file, two tools
 
 A Rattle program carries its own specification. rattle-svm reads the same
