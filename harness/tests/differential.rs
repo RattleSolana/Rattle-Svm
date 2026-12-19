@@ -1,0 +1,864 @@
+//! Differential testing: random programs, run both in rattle-svm's reference
+//! interpreter and, compiled, in Solana's VM. Both must log the same lines
+//! and end the same way (the same return code, or both aborting).
+//!
+//! The generator is deterministic: case `n` is always the same program. It
+//! writes well-typed programs over every integer width and `bool`, with
+//! checked arithmetic that may overflow or divide by zero, shifts that may
+//! shift too far, comparisons, casts, `wrapping_*`, `min`, `max`, bounded
+//! `while` and `loop`s with `break` and `continue`, calls between functions,
+//! shadowing, byte strings and indexing, and heap loads and stores.
+//!
+//! `RATTLE_DIFF_CASES` sets how many cases run (500 by default) and
+//! `RATTLE_DIFF_SEED` the first case. A failing case is written to
+//! `target/differential/case-N.rt`.
+
+use std::fmt::Write as _;
+
+use litesvm::LiteSVM;
+use rattle_svm::interp::{self, Stop};
+use solana_address::Address;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_message::Message;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+
+// ------------------------------------------------------------------ random
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        // splitmix64, so that nearby seeds give unrelated streams.
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Rng((z ^ (z >> 31)) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    /// True `percent` times in a hundred.
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
+}
+
+// --------------------------------------------------------------- generator
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ty {
+    U8,
+    U16,
+    U32,
+    U64,
+    Bool,
+    Str,
+    Bytes,
+}
+
+const INTS: [Ty; 4] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64];
+
+impl Ty {
+    fn name(self) -> &'static str {
+        match self {
+            Ty::U8 => "u8",
+            Ty::U16 => "u16",
+            Ty::U32 => "u32",
+            Ty::U64 => "u64",
+            Ty::Bool => "bool",
+            Ty::Str => "&str",
+            Ty::Bytes => "&[u8]",
+        }
+    }
+
+    fn bits(self) -> u32 {
+        match self {
+            Ty::U8 => 8,
+            Ty::U16 => 16,
+            Ty::U32 => 32,
+            _ => 64,
+        }
+    }
+
+    fn max(self) -> u64 {
+        match self.bits() {
+            64 => u64::MAX,
+            b => (1 << b) - 1,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Var {
+    name: String,
+    ty: Ty,
+    /// Assignable by generated statements; loop counters are `mut` but kept
+    /// out of reach so that loops stay bounded.
+    assignable: bool,
+    /// For strings and byte strings, their length.
+    len: u64,
+}
+
+struct Func {
+    name: String,
+    params: Vec<Ty>,
+    ret: Ty,
+}
+
+const HEAP: u64 = 0x3_0000_0000;
+
+struct Gen {
+    rng: Rng,
+    scopes: Vec<Vec<Var>>,
+    funcs: Vec<Func>,
+    names: usize,
+    /// Nesting of loops around the current statement.
+    loops: usize,
+    /// Statements left to write in the current function.
+    fuel: usize,
+    ret: Ty,
+    out: String,
+    indent: usize,
+    /// How to call builtins: `sol::log_u64` or `log_u64`.
+    qualified: bool,
+    /// Writing the entry point, whose early returns give small codes.
+    entry: bool,
+    /// Constants, visible in every function, with their values.
+    consts: Vec<(Var, u64)>,
+    /// How deep expressions nest.
+    max_depth: u32,
+    /// How often, in percent, a literal takes an extreme value. Low values
+    /// let most of a program run; high ones reach the overflow checks.
+    danger: u64,
+}
+
+impl Gen {
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
+    fn line(&mut self, text: &str) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    fn builtin(&self, name: &str) -> String {
+        if self.qualified { format!("sol::{name}") } else { name.to_string() }
+    }
+
+    /// Visible variables: the innermost of each name, then the constants.
+    fn visible(&self) -> Vec<Var> {
+        let mut seen: Vec<Var> = Vec::new();
+        for (c, _) in &self.consts {
+            seen.push(c.clone());
+        }
+        for scope in self.scopes.iter().rev() {
+            for v in scope.iter().rev() {
+                if !seen.iter().any(|s| s.name == v.name) {
+                    seen.push(v.clone());
+                }
+            }
+        }
+        seen
+    }
+
+    fn vars_of(&self, ty: Ty) -> Vec<Var> {
+        self.visible().into_iter().filter(|v| v.ty == ty).collect()
+    }
+
+    fn declare(&mut self, var: Var) {
+        self.scopes.last_mut().unwrap().push(var);
+    }
+
+    // ----------------------------------------------------------- literals
+
+    fn int_value(&mut self, ty: Ty) -> u64 {
+        let max = ty.max();
+        if !self.rng.chance(self.danger) {
+            let range = if self.rng.chance(80) { 8 } else { 256 };
+            return self.rng.below(range) & max;
+        }
+        match self.rng.below(10) {
+            0 => 0,
+            1 => 1,
+            2 => max,
+            3 => max - self.rng.below(3),
+            4 => max / 2 + self.rng.below(2),
+            5 => self.rng.next() & max,
+            6 => (1u64 << self.rng.below(ty.bits() as u64)) & max,
+            _ => self.rng.below(17),
+        }
+    }
+
+    /// An integer literal of `ty`. Without a suffix when `ctx` says the
+    /// context gives it its type.
+    fn int_lit(&mut self, ty: Ty, ctx: bool, value: u64) -> String {
+        let digits = if self.rng.chance(25) { format!("{value:#x}") } else { value.to_string() };
+        if ctx && self.rng.chance(50) {
+            digits
+        } else if digits.starts_with("0x") && self.rng.chance(50) {
+            format!("{digits}_{}", ty.name())
+        } else {
+            format!("{digits}{}", ty.name())
+        }
+    }
+
+    // -------------------------------------------------------- expressions
+
+    /// An expression of type `ty`. With `ctx`, the compiler is told the
+    /// type it expects; without, the expression must carry its own.
+    fn expr(&mut self, ty: Ty, depth: u32, ctx: bool) -> String {
+        match ty {
+            Ty::Bool => self.bool_expr(depth),
+            Ty::Str | Ty::Bytes => {
+                let vars = self.vars_of(ty);
+                if !vars.is_empty() && self.rng.chance(60) {
+                    return self.rng.pick(&vars).name.clone();
+                }
+                let text = *self.rng.pick(&["", "z", "rattle", "0123456789abcdef"]);
+                if ty == Ty::Str { format!("\"{text}\"") } else { format!("b\"{text}\"") }
+            }
+            _ => self.int_expr(ty, depth, ctx),
+        }
+    }
+
+    fn int_expr(&mut self, ty: Ty, depth: u32, ctx: bool) -> String {
+        let leaf = depth == 0 || self.rng.chance(25);
+        if leaf {
+            let vars = self.vars_of(ty);
+            if !vars.is_empty() && self.rng.chance(65) {
+                return self.rng.pick(&vars).name.clone();
+            }
+            let v = self.int_value(ty);
+            return self.int_lit(ty, ctx, v);
+        }
+        let d = depth - 1;
+        match self.rng.below(17) {
+            0..=4 => {
+                let op = *self.rng.pick(&["+", "-", "*", "/", "%", "&", "|", "^", "+", "-", "*"]);
+                let l = self.int_expr(ty, d, false);
+                let r = self.int_expr(ty, d, true);
+                // Unless this one is meant to be risky, keep the right side
+                // in range so the program goes on: `l - r.min(l)`, `l / r.max(1)`.
+                let guard = !self.rng.chance(self.danger);
+                match op {
+                    "-" if guard => format!("({l} - ({r}).min({l}))"),
+                    "/" | "%" if guard => format!("({l} {op} ({r}).max(1))"),
+                    _ => format!("({l} {op} {r})"),
+                }
+            }
+            5 => {
+                // A shift; the amount is often near the width.
+                let op = if self.rng.chance(50) { "<<" } else { ">>" };
+                let l = self.int_expr(ty, d, ctx);
+                let sty = *self.rng.pick(&INTS);
+                let amount = if self.rng.chance(75) {
+                    let over = if self.rng.chance(self.danger) { 3 } else { 0 };
+                    let a = self.rng.below(ty.bits() as u64 + over).min(sty.max());
+                    self.int_lit(sty, sty == Ty::U32, a)
+                } else {
+                    self.int_expr(sty, d, false)
+                };
+                format!("({l} {op} {amount})")
+            }
+            6 => {
+                let from = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool]);
+                let inner = self.expr(from, d, false);
+                format!("({inner} as {})", ty.name())
+            }
+            7 | 8 => {
+                let m = *self.rng.pick(&["wrapping_add", "wrapping_sub", "wrapping_mul", "min", "max"]);
+                let recv = self.int_expr(ty, d, ctx);
+                let arg = self.int_expr(ty, d, true);
+                // A bare literal receiver needs parentheses: `(5u8).min(..)`.
+                format!("({recv}).{m}({arg})")
+            }
+            9 => format!("(!{})", self.int_expr(ty, d, ctx)),
+            10 => {
+                let c = self.bool_expr(d);
+                let a = self.int_expr(ty, d, ctx);
+                let b = self.int_expr(ty, d, true);
+                format!("(if {c} {{ {a} }} else {{ {b} }})")
+            }
+            11 => {
+                // A block with its own local, which may shadow an outer one.
+                let name = match self.vars_of(ty).first() {
+                    Some(v) if self.rng.chance(40) => v.name.clone(),
+                    _ => self.fresh("t"),
+                };
+                let init = self.int_expr(ty, d, true);
+                self.scopes.push(vec![Var { name: name.clone(), ty, assignable: false, len: 0 }]);
+                let tail = self.int_expr(ty, d, ctx);
+                self.scopes.pop();
+                format!("{{ let {name}: {} = {init}; {tail} }}", ty.name())
+            }
+            12 | 13 => {
+                let callable: Vec<usize> = (0..self.funcs.len()).filter(|&i| self.funcs[i].ret == ty).collect();
+                if callable.is_empty() {
+                    return self.int_expr(ty, d, ctx);
+                }
+                let i = *self.rng.pick(&callable);
+                let params = self.funcs[i].params.clone();
+                let args: Vec<String> = params.iter().map(|&p| self.expr(p, d, true)).collect();
+                format!("{}({})", self.funcs[i].name, args.join(", "))
+            }
+            14 => {
+                // Bytes of a string, or its length.
+                let strings: Vec<Var> = self.visible().into_iter().filter(|v| matches!(v.ty, Ty::Str | Ty::Bytes)).collect();
+                if strings.is_empty() {
+                    return self.int_expr(ty, d, ctx);
+                }
+                let s = self.rng.pick(&strings).clone();
+                match ty {
+                    Ty::U8 => {
+                        let idx = if self.rng.chance(80) {
+                            let i = self.rng.below(s.len + 2);
+                            self.int_lit(Ty::U64, true, i)
+                        } else {
+                            self.int_expr(Ty::U64, d, true)
+                        };
+                        format!("{}[{idx}]", s.name)
+                    }
+                    Ty::U64 => format!("{}.len()", s.name),
+                    _ => format!("({}.len() as {})", s.name, ty.name()),
+                }
+            }
+            _ => {
+                // A heap load, of any width, cast to the type.
+                let w = *self.rng.pick(&INTS);
+                let off = self.rng.below(8) * 8;
+                let load = format!("{}({HEAP:#x} + {off})", self.builtin(&format!("load_{}", w.name())));
+                if w == ty { load } else { format!("({load} as {})", ty.name()) }
+            }
+        }
+    }
+
+    fn bool_expr(&mut self, depth: u32) -> String {
+        let leaf = depth == 0 || self.rng.chance(20);
+        if leaf {
+            let vars = self.vars_of(Ty::Bool);
+            if !vars.is_empty() && self.rng.chance(50) {
+                return self.rng.pick(&vars).name.clone();
+            }
+            return if self.rng.chance(50) { "true".into() } else { "false".into() };
+        }
+        let d = depth - 1;
+        match self.rng.below(9) {
+            0..=3 => {
+                let op = *self.rng.pick(&["==", "!=", "<", "<=", ">", ">="]);
+                let ty = *self.rng.pick(&INTS);
+                let l = self.int_expr(ty, d, false);
+                let r = self.int_expr(ty, d, true);
+                format!("({l} {op} {r})")
+            }
+            4 | 5 => {
+                let op = *self.rng.pick(&["&&", "||", "&", "|", "^", "==", "!="]);
+                format!("({} {op} {})", self.bool_expr(d), self.bool_expr(d))
+            }
+            6 => format!("(!{})", self.bool_expr(d)),
+            7 => {
+                let callable: Vec<usize> = (0..self.funcs.len()).filter(|&i| self.funcs[i].ret == Ty::Bool).collect();
+                if callable.is_empty() {
+                    return self.bool_expr(d);
+                }
+                let i = *self.rng.pick(&callable);
+                let params = self.funcs[i].params.clone();
+                let args: Vec<String> = params.iter().map(|&p| self.expr(p, d, true)).collect();
+                format!("{}({})", self.funcs[i].name, args.join(", "))
+            }
+            _ => format!("(if {} {{ {} }} else {{ {} }})", self.bool_expr(d), self.bool_expr(d), self.bool_expr(d)),
+        }
+    }
+
+    /// Five values, each as a `u64`, for `log_u64`.
+    fn log_args(&mut self) -> String {
+        let mut args = Vec::new();
+        let vars = self.visible();
+        for _ in 0..5 {
+            let ints: Vec<&Var> = vars.iter().filter(|v| v.ty != Ty::Str && v.ty != Ty::Bytes).collect();
+            let arg = if !ints.is_empty() && self.rng.chance(60) {
+                let v = (*self.rng.pick(&ints)).clone();
+                if v.ty == Ty::U64 { v.name } else { format!("{} as u64", v.name) }
+            } else {
+                let ty = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool]);
+                let e = self.expr(ty, 2, ty == Ty::U64);
+                if ty == Ty::U64 { e } else { format!("{e} as u64") }
+            };
+            args.push(arg);
+        }
+        args.join(", ")
+    }
+
+    // --------------------------------------------------------- statements
+
+    fn block(&mut self, max: usize) {
+        self.scopes.push(Vec::new());
+        self.indent += 1;
+        let n = 1 + self.rng.below(max as u64) as usize;
+        for _ in 0..n {
+            if self.fuel == 0 {
+                break;
+            }
+            self.stmt();
+        }
+        self.indent -= 1;
+        self.scopes.pop();
+    }
+
+    fn stmt(&mut self) {
+        self.fuel -= 1;
+        let depth = self.max_depth;
+        match self.rng.below(20) {
+            0..=4 => {
+                let ty = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::Bool]);
+                let shadow = self.vars_of(ty).first().map(|v| v.name.clone()).filter(|_| self.rng.chance(15));
+                let name = shadow.unwrap_or_else(|| self.fresh("v"));
+                let m = if self.rng.chance(60) { "mut " } else { "" };
+                if self.rng.chance(20) {
+                    // No annotation: the initializer carries its own type.
+                    let init = self.expr(ty, depth, false);
+                    self.line(&format!("let {m}{name} = {init};"));
+                } else {
+                    let init = self.expr(ty, depth, true);
+                    self.line(&format!("let {m}{name}: {} = {init};", ty.name()));
+                }
+                self.declare(Var { name, ty, assignable: !m.is_empty(), len: 0 });
+            }
+            5..=7 => {
+                let targets: Vec<Var> = self.visible().into_iter().filter(|v| v.assignable).collect();
+                if targets.is_empty() {
+                    return self.log();
+                }
+                let v = self.rng.pick(&targets).clone();
+                let compound = v.ty != Ty::Bool && self.rng.chance(50);
+                if compound {
+                    let op = *self.rng.pick(&["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]);
+                    let value = if op.starts_with("<<") || op.starts_with(">>") {
+                        let a = self.rng.below(v.ty.bits() as u64 + 2);
+                        format!("{a}u32")
+                    } else {
+                        self.expr(v.ty, depth, true)
+                    };
+                    self.line(&format!("{} {op} {value};", v.name));
+                } else {
+                    let value = self.expr(v.ty, depth, true);
+                    self.line(&format!("{} = {value};", v.name));
+                }
+            }
+            8..=10 => self.log(),
+            11 => {
+                let text = *self.rng.pick(&["", "a", "rattle", "sbpf v3", "0123456789abcdef"]);
+                let var = self.fresh("s");
+                let (ty, lit) =
+                    if self.rng.chance(50) { (Ty::Str, format!("\"{text}\"")) } else { (Ty::Bytes, format!("b\"{text}\"")) };
+                self.line(&format!("let {var}: {} = {lit};", ty.name()));
+                self.declare(Var { name: var, ty, assignable: false, len: text.len() as u64 });
+            }
+            12 | 13 => {
+                let c = self.bool_expr(depth);
+                self.line(&format!("if {c} {{"));
+                self.block(3);
+                if self.rng.chance(50) {
+                    self.line("} else {");
+                    self.block(3);
+                }
+                self.line("}");
+            }
+            14 | 15 if self.loops < 2 => self.loop_stmt(),
+            16 if self.loops > 0 => {
+                let c = self.bool_expr(2);
+                let what = if self.rng.chance(50) { "break" } else { "continue" };
+                self.line(&format!("if {c} {{ {what}; }}"));
+            }
+            17 => {
+                let w = *self.rng.pick(&INTS);
+                let off = self.rng.below(8) * 8;
+                let value = self.expr(w, depth, true);
+                let store = self.builtin(&format!("store_{}", w.name()));
+                self.line(&format!("{store}({HEAP:#x} + {off}, {value});"));
+            }
+            18 if self.rng.chance(30) => {
+                let c = self.bool_expr(2);
+                let value = if self.entry {
+                    // The entry point: a small code, so the VM reports it.
+                    self.rng.below(4).to_string()
+                } else {
+                    self.expr(self.ret, 2, true)
+                };
+                self.line(&format!("if {c} {{ return {value}; }}"));
+            }
+            _ => {
+                let callable: Vec<usize> = (0..self.funcs.len()).collect();
+                if callable.is_empty() {
+                    return self.log();
+                }
+                let i = *self.rng.pick(&callable);
+                let params = self.funcs[i].params.clone();
+                let args: Vec<String> = params.iter().map(|&p| self.expr(p, 2, true)).collect();
+                let call = format!("{}({})", self.funcs[i].name, args.join(", "));
+                if self.rng.chance(50) {
+                    self.line(&format!("{call};"));
+                } else {
+                    let ret = self.funcs[i].ret;
+                    let name = self.fresh("r");
+                    self.line(&format!("let {name}: {} = {call};", ret.name()));
+                    self.declare(Var { name, ty: ret, assignable: false, len: 0 });
+                }
+            }
+        }
+    }
+
+    fn log(&mut self) {
+        if self.rng.chance(20) {
+            let text = *self.rng.pick(&["checkpoint", "in the loop", "here", "a b c"]);
+            let log = self.builtin("log");
+            self.line(&format!("{log}(\"{text}\");"));
+        } else {
+            let args = self.log_args();
+            let log = self.builtin("log_u64");
+            self.line(&format!("{log}({args});"));
+        }
+    }
+
+    fn loop_stmt(&mut self) {
+        let counter = self.fresh("i");
+        let bound = 1 + self.rng.below(5);
+        self.line(&format!("let mut {counter}: u64 = 0;"));
+        // The counter is visible to the body but never assigned by it.
+        self.declare(Var { name: counter.clone(), ty: Ty::U64, assignable: false, len: 0 });
+        self.loops += 1;
+        if self.rng.chance(70) {
+            self.line(&format!("while {counter} < {bound} {{"));
+            self.indent += 1;
+            self.line(&format!("{counter} += 1;"));
+            self.indent -= 1;
+            self.block(3);
+        } else {
+            self.line("loop {");
+            self.indent += 1;
+            self.line(&format!("if {counter} >= {bound} {{ break; }}"));
+            self.line(&format!("{counter} += 1;"));
+            self.indent -= 1;
+            self.block(3);
+        }
+        self.line("}");
+        self.loops -= 1;
+    }
+
+    // ---------------------------------------------------------- functions
+
+    fn function(&mut self, name: &str, params: &[Ty], ret: Ty, fuel: usize) {
+        self.scopes = vec![Vec::new()];
+        self.fuel = fuel;
+        self.ret = ret;
+        let mut ps = Vec::new();
+        for &p in params {
+            let n = self.fresh("p");
+            ps.push(format!("{n}: {}", p.name()));
+            // A string parameter's length is unknown; indexes run past 16.
+            self.declare(Var { name: n, ty: p, assignable: false, len: 16 });
+        }
+        self.line(&format!("fn {name}({}) -> {} {{", ps.join(", "), ret.name()));
+        self.indent += 1;
+        while self.fuel > 0 {
+            self.stmt();
+        }
+        let tail = if name == "entrypoint" {
+            if self.rng.chance(70) { "0".to_string() } else { format!("({} as u64) % 3", self.expr(Ty::U8, 2, false)) }
+        } else {
+            self.expr(ret, 3, true)
+        };
+        self.line(&tail);
+        self.indent -= 1;
+        self.line("}");
+        self.line("");
+    }
+}
+
+/// A constant: a literal, a cast of one (which keeps the low bits), or an
+/// earlier constant combined with a literal.
+fn constant(g: &mut Gen) {
+    let ty = *g.rng.pick(&INTS);
+    let lit = |g: &mut Gen, ty: Ty| {
+        let v = g.int_value(ty);
+        (g.int_lit(ty, true, v), v)
+    };
+    let (text, value) = match g.rng.below(3) {
+        0 => lit(g, ty),
+        1 => {
+            let from = *g.rng.pick(&INTS);
+            let (_, v) = lit(g, from);
+            let v = v | (g.rng.next() & from.max());
+            (format!("({v:#x} as {})", ty.name()), v & ty.max())
+        }
+        _ => {
+            let earlier: Vec<(Var, u64)> = g.consts.clone();
+            let (l, lv) = match earlier.is_empty() {
+                true => lit(g, ty),
+                false => {
+                    let (c, v) = g.rng.pick(&earlier).clone();
+                    (c.name, v)
+                }
+            };
+            let (r, rv) = lit(g, ty);
+            let op = *g.rng.pick(&["+", "*", "|", "&", "^", "/"]);
+            let v = match op {
+                "+" => lv.checked_add(rv),
+                "*" => lv.checked_mul(rv),
+                "|" => Some(lv | rv),
+                "&" => Some(lv & rv),
+                "^" => Some(lv ^ rv),
+                _ => lv.checked_div(rv),
+            };
+            match v.filter(|v| *v <= ty.max()) {
+                Some(v) => (format!("{l} {op} {r}"), v),
+                None => lit(g, ty),
+            }
+        }
+    };
+    let name = format!("C{}", g.consts.len());
+    g.out.push_str(&format!("const {name}: {} = {text};\n", ty.name()));
+    g.consts.push((Var { name, ty, assignable: false, len: 0 }, value));
+}
+
+fn generate(seed: u64) -> String {
+    let mut g = Gen {
+        rng: Rng::new(seed),
+        scopes: Vec::new(),
+        funcs: Vec::new(),
+        names: 0,
+        loops: 0,
+        fuel: 0,
+        ret: Ty::U64,
+        out: String::new(),
+        indent: 0,
+        qualified: false,
+        entry: false,
+        consts: Vec::new(),
+        max_depth: 3,
+        danger: 0,
+    };
+    let _ = writeln!(g.out, "// differential case {seed}");
+    g.qualified = g.rng.chance(30);
+    g.danger = *g.rng.pick(&[3, 10, 25, 60]);
+    g.max_depth = *g.rng.pick(&[2, 3, 3, 4, 5]);
+    for _ in 0..g.rng.below(4) {
+        constant(&mut g);
+    }
+    if !g.consts.is_empty() {
+        g.out.push('\n');
+    }
+    if !g.qualified {
+        if g.rng.chance(50) {
+            g.out.push_str("use sol::*;\n\n");
+        } else {
+            g.out.push_str("use sol::{log, log_u64, load_u8, load_u16, load_u32, load_u64};\n");
+            g.out.push_str("use sol::{store_u8, store_u16, store_u32, store_u64};\n\n");
+        }
+    }
+    let helpers = g.rng.below(4);
+    for i in 0..helpers {
+        // Up to five words of parameters; strings take two.
+        let mut params = Vec::new();
+        let mut words = 0;
+        for _ in 0..g.rng.below(6) {
+            let p = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool, Ty::Str, Ty::Bytes]);
+            let w = if matches!(p, Ty::Str | Ty::Bytes) { 2 } else { 1 };
+            if words + w <= 5 {
+                params.push(p);
+                words += w;
+            }
+        }
+        let ret = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool]);
+        let name = format!("f{i}");
+        let fuel = 1 + g.rng.below(6) as usize;
+        g.function(&name, &params, ret, fuel);
+        // Declared after its body, so functions only call earlier ones and
+        // no call recurses.
+        g.funcs.push(Func { name, params, ret });
+    }
+    let fuel = 4 + g.rng.below(14) as usize;
+    g.entry = true;
+    g.function("entrypoint", &[], Ty::U64, fuel);
+    g.out
+}
+
+// -------------------------------------------------------------- comparison
+
+struct VmRun {
+    ok: bool,
+    logs: Vec<String>,
+    err: String,
+    /// Solana keeps at most 10 KB of logs and then logs "Log truncated".
+    truncated: bool,
+}
+
+fn run_vm(program: &[u8]) -> VmRun {
+    let mut svm = LiteSVM::new().with_mainnet_features();
+    let id = Address::new_unique();
+    svm.add_program(id, program).expect("the VM accepts the program");
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+    let ix = Instruction { program_id: id, accounts: vec![], data: vec![] };
+    let msg = Message::new(&[ix], Some(&payer.pubkey()));
+    let tx = Transaction::new(&[&payer], msg, svm.latest_blockhash());
+    let (ok, logs, err) = match svm.send_transaction(tx) {
+        Ok(meta) => (true, meta.logs, String::new()),
+        Err(failed) => (false, failed.meta.logs, format!("{:?}", failed.err)),
+    };
+    // Past the limit the runtime drops each message that doesn't fit, but
+    // keeps a later shorter one; compare only what came before.
+    let cut = logs.iter().position(|l| l == "Log truncated");
+    let truncated = cut.is_some();
+    let logs = logs[..cut.unwrap_or(logs.len())].iter().filter_map(|l| l.strip_prefix("Program log: ").map(str::to_string)).collect();
+    VmRun { ok, logs, err, truncated }
+}
+
+enum Verdict {
+    /// Both agree; how the run ended.
+    Same(Ending, Option<String>),
+    /// The VM ran out of compute units, which the interpreter doesn't model.
+    OutOfCompute,
+    Differ(String),
+}
+
+#[derive(Clone, Copy)]
+enum Ending {
+    Success,
+    Code,
+    Abort,
+}
+
+fn check(src: &str) -> Verdict {
+    let program = match rattle_svm::compile(src) {
+        Ok(p) => p,
+        Err(e) => return Verdict::Differ(format!("doesn't compile: {e}")),
+    };
+    let ast = rattle_svm::parser::parse(rattle_svm::lexer::lex(src).unwrap()).unwrap();
+    let want = interp::run(&ast, interp::Config::default());
+    let got = run_vm(&program);
+    if got.logs.iter().any(|l| l.contains("exceeded CUs")) || got.err.contains("ComputationalBudgetExceeded") {
+        return Verdict::OutOfCompute;
+    }
+    let outcome_ok = match &want.result {
+        Ok(0) => got.ok,
+        Ok(code) => !got.ok && got.err.contains(&format!("Custom({code})")),
+        Err(Stop::Panic | Stop::Abort) => !got.ok && !got.err.contains("Custom("),
+        Err(other) => return Verdict::Differ(format!("the interpreter stopped with {other:?}")),
+    };
+    // When the VM stopped keeping logs, what it kept must start the same.
+    let logs_ok = if got.truncated { want.logs.starts_with(&got.logs) } else { want.logs == got.logs };
+    if !outcome_ok || !logs_ok {
+        return Verdict::Differ(format!(
+            "interpreter: {:?}\n  logs {:#?}\nvm: ok={} err={}\n  logs {:#?}",
+            want.result, want.logs, got.ok, got.err, got.logs
+        ));
+    }
+    // For an abort, what stopped it: "attempt to add with overflow", ...
+    let cause = match want.result {
+        Err(Stop::Panic) => want.logs.last().and_then(|l| l.splitn(2, ": ").nth(1)).map(str::to_string),
+        Err(_) => Some("abort".to_string()),
+        Ok(_) => None,
+    };
+    let ending = match want.result {
+        Ok(0) => Ending::Success,
+        Ok(_) => Ending::Code,
+        _ => Ending::Abort,
+    };
+    Verdict::Same(ending, cause)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+#[test]
+fn the_generator_is_deterministic() {
+    assert_eq!(generate(7), generate(7));
+    assert_ne!(generate(7), generate(8));
+}
+
+#[test]
+fn compiled_programs_agree_with_the_interpreter() {
+    let cases = env_u64("RATTLE_DIFF_CASES", 500);
+    let first = env_u64("RATTLE_DIFF_SEED", 0);
+    let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4).min(16);
+    // [succeeded, returned a code, aborted, ran out of compute]
+    type Causes = std::collections::BTreeMap<String, u64>;
+    let results: Vec<([u64; 4], Causes, Vec<(u64, String, String)>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let (mut counts, mut causes, mut failures) = ([0u64; 4], Causes::new(), Vec::new());
+                    let mut seed = first + t;
+                    while seed < first + cases {
+                        let src = generate(seed);
+                        match check(&src) {
+                            Verdict::Same(ending, cause) => {
+                                counts[ending as usize] += 1;
+                                if let Some(c) = cause {
+                                    *causes.entry(c).or_default() += 1;
+                                }
+                            }
+                            Verdict::OutOfCompute => counts[3] += 1,
+                            Verdict::Differ(why) => failures.push((seed, src, why)),
+                        }
+                        seed += threads;
+                    }
+                    (counts, causes, failures)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let total = |i: usize| -> u64 { results.iter().map(|r| r.0[i]).sum() };
+    let out_of_cu = total(3);
+    let failures: Vec<&(u64, String, String)> = results.iter().flat_map(|r| &r.2).collect();
+    let mut causes = Causes::new();
+    for (cause, n) in results.iter().flat_map(|r| &r.1) {
+        *causes.entry(cause.clone()).or_default() += n;
+    }
+    println!(
+        "{cases} cases from {first}: {} succeeded, {} returned a code, {} aborted, {out_of_cu} ran out of compute; {} differ",
+        total(0),
+        total(1),
+        total(2),
+        failures.len()
+    );
+    for (cause, n) in &causes {
+        println!("  {n:>6}  {cause}");
+    }
+    if !failures.is_empty() {
+        let dir = format!("{}/target/differential", env!("CARGO_MANIFEST_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut report = String::new();
+        for (i, (seed, src, why)) in failures.iter().take(50).enumerate() {
+            std::fs::write(format!("{dir}/case-{seed}.rt"), src).unwrap();
+            if i < 5 {
+                let _ = writeln!(report, "case {seed} (target/differential/case-{seed}.rt): {why}\n");
+            }
+        }
+        panic!("{} of {cases} cases differ; the first:\n\n{report}", failures.len());
+    }
+    assert!(out_of_cu * 20 <= cases, "too many cases ran out of compute units: {out_of_cu}");
+}

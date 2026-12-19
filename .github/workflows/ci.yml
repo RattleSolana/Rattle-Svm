@@ -22,7 +22,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run the VM harness
         working-directory: harness
-        run: cargo test --release --locked
+        run: cargo test --release --locked -- --skip compiled_programs_agree_with_the_interpreter
+      # Random programs, run in the reference interpreter and in the VM; set
+      # RATTLE_DIFF_CASES for more than the default 500.
+      - name: Differential tests against the interpreter
+        working-directory: harness
+        run: cargo test --release --locked --test differential -- --nocapture
 
   wasm:
     name: WebAssembly build matches native
