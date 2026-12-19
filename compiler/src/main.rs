@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
+    eprintln!("       rattle-svm annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     ExitCode::from(2)
 }
 
@@ -24,6 +25,9 @@ fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("annotate") {
+        return annotate(&args[1..]);
+    }
     if args.first().map(String::as_str) != Some("build") || args.len() < 2 {
         return usage();
     }
@@ -100,3 +104,38 @@ fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `rattle-svm annotate <input.rt> [log]`: the log (a file, or standard
+/// input) with what its panics, error codes and faults mean.
+fn annotate(args: &[String]) -> ExitCode {
+    let Some(input) = args.first() else { return usage() };
+    let src = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rattle-svm: can't read {input}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let log = match args.get(1) {
+        Some(path) => std::fs::read_to_string(path),
+        None => std::io::read_to_string(std::io::stdin()),
+    };
+    let log = match log {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("rattle-svm: can't read the log: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut read = |name: &str| std::fs::read_to_string(name).ok();
+    match rattle_svm::annotate_files(input, &src, &mut read, &log) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(mut e) => {
+            e.file.get_or_insert_with(|| input.to_string());
+            eprintln!("{}", e.render());
+            ExitCode::FAILURE
+        }
+    }
+}

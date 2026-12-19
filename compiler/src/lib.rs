@@ -6,6 +6,7 @@ pub mod asm;
 pub mod ast;
 pub mod codegen;
 pub mod accounts;
+pub mod annotate;
 pub mod elf;
 pub mod interp;
 pub mod error;
@@ -85,6 +86,14 @@ pub fn compile_files(
         optimize::optimize(&mut out);
     }
     Ok(out)
+}
+
+/// `log`, a program's log, with what its panics, error codes and faults
+/// mean in terms of the program whose root file `root_name` holds `root`.
+pub fn annotate_files(root_name: &str, root: &str, read: &mut dyn FnMut(&str) -> Option<String>, log: &str) -> Result<String, Error> {
+    let (program, files) = modules::load(root_name, root, read);
+    let program = program.map_err(|e| modules::annotate(e, &files))?;
+    Ok(annotate::annotate(log, &program, &files.sources))
 }
 
 /// The program's interface as JSON (docs/IDL.md), named `name`, for the

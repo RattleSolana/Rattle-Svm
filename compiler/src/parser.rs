@@ -53,7 +53,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
         src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors)?);
         items.extend(p.generated(&src, pos)?);
     }
-    Ok(Program { items, interface: p.interface })
+    Ok(Program { items, interface: p.interface, files: Vec::new() })
 }
 
 struct Parser {
@@ -1526,3 +1526,4 @@ mod tests {
         assert!(matches!(lhs.kind, ExprKind::Binary(BinOp::Add, _, _)));
     }
 }
+

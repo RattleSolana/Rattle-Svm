@@ -61,6 +61,7 @@ impl Default for Config {
 /// Runs the program's entry point.
 pub fn run(program: &Program, config: Config) -> Outcome {
     let mut m = Machine {
+        files: &program.files,
         fns: HashMap::new(),
         consts: HashMap::new(),
         structs: HashMap::new(),
@@ -197,6 +198,7 @@ fn mask(ty: Type) -> u128 {
 }
 
 struct Machine<'a> {
+    files: &'a [String],
     fns: HashMap<String, &'a FnDef>,
     consts: HashMap<String, (u128, Type)>,
     structs: HashMap<String, Layout>,
@@ -226,7 +228,7 @@ impl<'a> Machine<'a> {
     }
 
     fn panic(&mut self, pos: crate::error::Pos, what: &str) -> Flow {
-        self.logs.push(format!("panicked at {}:{}: {what}", pos.line, pos.col));
+        self.logs.push(format!("panicked at {}: {what}", crate::codegen::place(self.files, pos)));
         Flow::Stop(Stop::Panic)
     }
 

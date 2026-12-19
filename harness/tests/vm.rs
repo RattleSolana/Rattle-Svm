@@ -535,3 +535,26 @@ fn entrypoint() -> u64 {
         assert!(logs[3].contains("index out of bounds"), "{logs:?}");
     }
 }
+
+/// A panic in a module's file names the file (relative to the root, never
+/// a full path), and `annotate` turns the VM's log into source lines and
+/// error names.
+#[test]
+fn annotate_explains_a_real_log() {
+    let root = "use sol::*;\nmod lib;\n\n#[error]\nenum E { Broke }\n\nfn entrypoint() -> u64 {\n    let x = load_u64(0x3_0000_0000);\n    if x == 1 {\n        return E::Broke;\n    }\n    lib::halve(x)\n}\n";
+    let lib = "pub fn halve(x: u64) -> u64 {\n    10 / x\n}\n";
+    let mut read = |name: &str| (name == "/abs/dir/lib.rt").then(|| lib.to_string());
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_files("/abs/dir/main.rt", root, &mut read, rattle_svm::Options { optimize }).unwrap();
+        let so = rattle_svm::elf::write(&out);
+        assert!(!so.windows(5).any(|w| w == b"/abs/"), "a full path in the program");
+        let r = run(&so, &[]);
+        let log = r.logs.join("\n") + "\n" + &r.err;
+        assert!(log.contains("panicked at lib.rt:2:"), "{log}");
+        let text = rattle_svm::annotate_files("/abs/dir/main.rt", root, &mut read, &log).unwrap();
+        assert!(text.contains(", in `lib::halve`") && text.contains("|     10 / x"), "{text}");
+    }
+    let text = rattle_svm::annotate_files("/abs/dir/main.rt", root, &mut read, "Program X failed: custom program error: 0x1770\nProgram X failed: Access violation reading 8 bytes at address 0x400000010 (in input region)\n").unwrap();
+    assert!(text.contains("error 6000: Broke"), "{text}");
+    assert!(text.contains("is in the input"), "{text}");
+}

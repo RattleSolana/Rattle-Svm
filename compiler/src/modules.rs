@@ -91,6 +91,13 @@ fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> R
     collect(&mut modules, files, read, root.items, Vec::new(), None, &root_dir)?;
     let mut program = resolve(modules)?;
     program.interface = files.interface.clone();
+    // Relative to the root file's directory, so that a panic message
+    // never carries where the files were on the machine that built them.
+    let dir = match files.names[0].rfind('/') {
+        Some(i) => &files.names[0][..=i],
+        None => "",
+    };
+    program.files = files.names.iter().map(|n| n.strip_prefix(dir).unwrap_or(n).to_string()).collect();
     Ok(program)
 }
 
@@ -371,7 +378,7 @@ fn resolve(modules: Vec<Module>) -> Result<Program, Error> {
             items.push(r.item(item)?);
         }
     }
-    Ok(Program { items, interface: Default::default() })
+    Ok(Program { items, interface: Default::default(), files: Vec::new() })
 }
 
 struct Resolver<'a> {

@@ -155,6 +155,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         helpers: Vec::new(),
         structs: HashMap::new(),
         inline,
+        files: program.files.clone(),
     };
 
     // Constants may use each other in any order, as long as none needs itself.
@@ -396,6 +397,8 @@ fn check_entry(f: &FnDef) -> Result<(), Error> {
 }
 
 struct Gen {
+    /// File names by `Pos::file`, for panic messages.
+    files: Vec<String>,
     text: Vec<Insn>,
     fixups: Vec<(usize, Fixup)>,
     /// Instruction index of each label, once placed.
@@ -523,7 +526,7 @@ impl Gen {
 
     /// Logs "panicked at line:col: what" and aborts. Four instructions.
     fn panic_here(&mut self, pos: Pos, what: &str) {
-        let msg = format!("panicked at {}:{}: {what}", pos.line, pos.col);
+        let msg = format!("panicked at {}: {what}", place(&self.files, pos));
         let addr = self.string(msg.as_bytes());
         self.emit(sbpf::MOV64_K, R1, 0, 0, addr as i32);
         self.emit(sbpf::MOV64_K, R2, 0, 0, msg.len() as i32);
@@ -1599,6 +1602,15 @@ impl Gen {
         }
         self.next_slot = slot;
         Ok(Type::Unit)
+    }
+}
+
+/// Where a panic is, as its message says: `line:col` in the root file,
+/// `name:line:col` in another.
+pub fn place(files: &[String], pos: Pos) -> String {
+    match files.get(pos.file as usize) {
+        Some(name) if pos.file != 0 => format!("{name}:{}:{}", pos.line, pos.col),
+        _ => format!("{}:{}", pos.line, pos.col),
     }
 }
 

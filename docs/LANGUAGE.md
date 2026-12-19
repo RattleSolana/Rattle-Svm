@@ -262,6 +262,28 @@ examples/vault.rt:20:21: `fee` returns `u32` but its body gives `u64`
 2 errors
 ```
 
+### Reading a failed program's log
+
+`rattle-svm annotate program.rt [log]` reads a program's log (from the
+file, or standard input) and explains it in terms of the source. After a
+`panicked at` line it shows the source line, a caret and the function;
+after `custom program error: 0x..` the error's name (an `#[error]`
+variant, or an account check's, as in [IDL.md](IDL.md)); after an access
+violation, which memory region the address is in; and what running out of
+compute or calls nested too deep mean.
+
+```text
+Program log: panicked at lib.rt:2:5: attempt to divide by zero
+   = at lib.rt:2:5, in `lib::halve`
+   = |     10 / x
+   = |     ^
+Program 7xKX.. failed: custom program error: 0x7d3
+   = error 2003: NotWritable
+```
+
+A panic in a module's file names the file relative to the root file's
+directory, so a program never carries where it was built.
+
 ## Types
 
 | Type | Words | Values |

@@ -114,6 +114,10 @@ pub struct Program {
     /// The `#[accounts]` structs, `#[instruction]` functions and `#[error]`
     /// enums, as `--idl` describes them.
     pub interface: crate::accounts::Interface,
+    /// The names of the files it was read from, by `Pos::file`, relative
+    /// to the root file's directory; panics in a file other than the root
+    /// (0) name it.
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

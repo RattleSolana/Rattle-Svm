@@ -640,3 +640,13 @@ fn unsupported_rust_says_so() {
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
+
+/// The interpreter's panic in a module's file reads as the compiled one's.
+#[test]
+fn panics_in_module_files_name_the_file() {
+    let root = "mod lib;\nfn entrypoint() -> u64 {\n    lib::halve(0)\n}\n";
+    let mut read = |name: &str| (name == "src/lib.rt").then(|| "pub fn halve(x: u64) -> u64 {\n    10 / x\n}\n".to_string());
+    let (program, _) = rattle_svm::modules::load("src/main.rt", root, &mut read);
+    let o = interp::run(&program.unwrap(), Config::default());
+    assert_eq!(o.logs, ["panicked at lib.rt:2:8: attempt to divide by zero"]);
+}

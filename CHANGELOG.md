@@ -5,6 +5,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- `rattle-svm annotate program.rt [log]`: a program's log explained in
+  source terms (panics with their line and function, error codes with
+  their names, faults with their memory region). Panics in a module's file
+  now name the file, relative to the root.
 - Errors: one run reports up to ten, one per function or item, with a
   count; a missing `;` is shown at the end of the line it belongs on; and
   Rust that Rattle doesn't have yet (`impl`, traits, generics, closures,
