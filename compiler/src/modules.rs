@@ -396,6 +396,7 @@ fn resolve(modules: Vec<Module>) -> Result<Program, Error> {
             items.push(r.item(item)?);
         }
     }
+    crate::ast::size_structs(&mut items, true)?;
     Ok(Program { items, interface: Default::default(), files: Vec::new(), warnings: Vec::new() })
 }
 
@@ -438,9 +439,13 @@ impl Resolver<'_> {
                 let mut s = s.clone();
                 s.name = self.qualified(&s.name);
                 for f in &mut s.fields {
-                    if let FieldTy::Scalar(t) = f.ty {
-                        f.ty = FieldTy::Scalar(r.ty(t, f.pos)?);
-                    }
+                    f.ty = match f.ty {
+                        FieldTy::Scalar(t) => FieldTy::Scalar(r.ty(t, f.pos)?),
+                        FieldTy::Structs(t, n, s, a) => FieldTy::Structs(r.ty(t, f.pos)?, n, s, a),
+                        FieldTy::Embed(t, s, a) => FieldTy::Embed(r.ty(t, f.pos)?, s, a),
+                        FieldTy::List(t, n, s, a) => FieldTy::List(r.ty(t, f.pos)?, n, s, a),
+                        other => other,
+                    };
                 }
                 Item::Struct(s)
             }

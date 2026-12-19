@@ -35,10 +35,16 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
     if let Some(e) = Error::several(std::mem::take(&mut p.errors)) {
         return Err(e);
     }
+    if let Some(e) = internal_calls(&items, &p.made_at) {
+        return Err(e);
+    }
     let mut warnings = Vec::new();
     if !p.interface.instructions.is_empty() || !p.interface.structs.is_empty() {
         warnings = reserved_stores(&items, &p.made_at);
     }
+    // Sizes of the structs held in place, as far as this file knows them;
+    // `modules::load` finishes the job.
+    crate::ast::size_structs(&mut items, false)?;
     // The `#[instruction]` functions get an entry point that dispatches.
     if let Some(first) = p.interface.instructions.first() {
         let pos = first.pos;
@@ -59,6 +65,25 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
         items.extend(p.generated(&src, pos)?);
     }
     Ok(Program { items, interface: p.interface, files: Vec::new(), warnings })
+}
+
+/// A call in the program's own code of one of the builtins only the
+/// compiler's own Rattle uses (`sol::__assert`, `sol::__addr`).
+fn internal_calls(items: &[Item], made_at: &[Pos]) -> Option<Error> {
+    let mut found = None;
+    let mut each = |e: &Expr| {
+        if let ExprKind::Call(path, _) = &e.kind {
+            if path.len() == 2 && path[0] == "sol" && path[1].starts_with("__") && !made_at.contains(&e.pos) && found.is_none() {
+                found = Some(Error::at(e.pos, format!("`sol` has no `{}`", path[1])));
+            }
+        }
+    };
+    for item in items {
+        if let Item::Fn(f) = item {
+            crate::codegen::visit_block(&f.body, &mut each);
+        }
+    }
+    found
 }
 
 /// The stores (`store_u8` to `store_u128`, `memcpy`) the program's own
@@ -938,31 +963,41 @@ impl Parser {
             return Ok(FieldTy::Scalar(Type::struct_ref(&inner, mutable)));
         }
         if self.eat_punct("[") {
-            let inner = self.ident()?;
+            let mut inner = self.ident()?;
+            while self.eat_punct("::") {
+                inner = format!("{inner}::{}", self.ident()?);
+            }
             self.expect_punct(";")?;
             let n = match self.bump().tok {
                 Tok::Int(n, _) => n,
                 _ => return Err(Error::at(pos, "an array field's length must be a number")),
             };
             self.expect_punct("]")?;
-            let elem = if self.is_enum(&inner) { Some(Type::U64) } else { Type::from_name(&inner).filter(|t| t.is_int() || *t == Type::Bool) };
-            let Some(elem) = elem else {
-                let e = Error::at(pos, format!("`[{inner}; N]` fields are not supported yet: an array holds integers or `bool`s"));
-                return Err(if Type::from_name(&inner).is_none() {
-                    e.help(format!("place the `{inner}`s one after another and reach element `i` as `{inner}::at(base + i * {inner}::SIZE)`"))
-                } else {
-                    e
-                });
+            if n == 0 || n > 10240 {
+                return Err(Error::at(pos, "an array field holds 1 to 10,240 bytes"));
+            }
+            let n = n as u64;
+            let elem = if self.is_enum(&inner) { Some(Type::U64) } else { Type::from_name(&inner) };
+            let ft = match elem {
+                Some(Type::U8) => FieldTy::Bytes(n),
+                Some(t) if t.is_int() || t == Type::Bool => FieldTy::Array(t, n),
+                Some(t) => return Err(Error::at(pos, format!("`[{}; N]` fields are not supported: an array holds integers, `bool`s, `Pubkey`s or structs", t.name()))),
+                None if inner == "Pubkey" => FieldTy::Keys(n),
+                None => FieldTy::Structs(Type::struct_ref(&inner, false), n, 0, 0),
             };
-            let ft = if elem == Type::U8 { FieldTy::Bytes(n as u64) } else { FieldTy::Array(elem, n as u64) };
-            if n == 0 || ft.size() > 10240 {
+            if ft.size() > 10240 {
                 return Err(Error::at(pos, "an array field holds 1 to 10,240 bytes"));
             }
             return Ok(ft);
         }
         let mut name = self.ident()?;
+        let mut full = name.clone();
         while self.eat_punct("::") {
             name = self.ident()?;
+            full = format!("{full}::{name}");
+        }
+        if name == "List" && self.eat_punct("<") {
+            return self.list_field(pos);
         }
         if self.is_enum(&name) {
             return Ok(FieldTy::Scalar(Type::U64));
@@ -971,9 +1006,39 @@ impl Parser {
             return Ok(FieldTy::Bytes(32));
         }
         match Type::from_name(&name) {
-            Some(t) => Ok(FieldTy::Scalar(t)),
-            None => Err(Error::at(pos, format!("a field can't be a `{name}`: use an integer, `bool`, `[u8; N]` or `&Struct`"))),
+            Some(t) if t.is_int() || t == Type::Bool => Ok(FieldTy::Scalar(t)),
+            Some(t) => Err(Error::at(pos, format!("a field can't be a `{}`: use an integer, `bool`, `[T; N]`, `List<T, N>`, a struct or `&Struct`", t.name()))),
+            // Another struct, held in place.
+            None => Ok(FieldTy::Embed(Type::struct_ref(&full, false), 0, 0)),
         }
+    }
+
+    /// `List<T, N>`, after the `<`: a `u32` length and room for N `T`s.
+    fn list_field(&mut self, pos: Pos) -> Result<FieldTy, Error> {
+        let mut inner = self.ident()?;
+        while self.eat_punct("::") {
+            inner = format!("{inner}::{}", self.ident()?);
+        }
+        self.expect_punct(",")?;
+        let n = match self.bump().tok {
+            Tok::Int(n, _) if (1..=10240).contains(&n) => n as u64,
+            _ => return Err(Error::at(pos, "a `List`'s capacity is a number from 1 to 10,240")),
+        };
+        self.close_angle()?;
+        let elem = if self.is_enum(&inner) { Some(Type::U64) } else { Type::from_name(&inner) };
+        let ft = match elem {
+            Some(t) if t.is_int() || t == Type::Bool => {
+                let s = FieldTy::Scalar(t);
+                FieldTy::List(t, n, s.size(), s.align())
+            }
+            Some(t) => return Err(Error::at(pos, format!("a `List` holds integers, `bool`s, `Pubkey`s or structs, not `{}`s", t.name()))),
+            None if inner == "Pubkey" => FieldTy::List(Type::Bytes, n, 32, 1),
+            None => FieldTy::List(Type::struct_ref(&inner, false), n, 0, 0),
+        };
+        if ft.size() > 10240 {
+            return Err(Error::at(pos, "a `List` holds at most 10,240 bytes"));
+        }
+        Ok(ft)
     }
 
     fn ty(&mut self) -> Result<Type, Error> {
@@ -1001,29 +1066,37 @@ impl Parser {
             return Ok(t);
         }
         if self.eat_punct("&") {
+            let mut_slice = self.is_ident("mut") && matches!(self.tokens.get(self.i + 1).map(|t| &t.tok), Some(Tok::Punct("[")));
+            if mut_slice {
+                self.i += 1;
+            }
             if self.eat_punct("[") {
-                let inner = self.ident()?;
-                let builtin = Type::from_name(&inner).is_some();
-                if self.is_punct(";") {
-                    // `&[S; N]`: no reference to an array, of structs or
-                    // anything else; say what works instead.
-                    let help = if builtin {
-                        format!("a local array is `let a = [0{inner}; N];`, and one in memory a field `[{inner}; N]` of a struct")
-                    } else {
-                        format!("reach element `i` as `{inner}::at(base + i * {inner}::SIZE)`, or keep the array in a struct field of integers")
-                    };
-                    return Err(Error::at(pos, format!("`&[{inner}; N]`: references to arrays aren't supported")).help(help));
-                }
-                let mut inner = inner;
+                let mut inner = self.ident()?;
                 while self.eat_punct("::") {
                     inner = format!("{inner}::{}", self.ident()?);
                 }
+                let builtin = Type::from_name(&inner).is_some();
+                if self.eat_punct(";") {
+                    // `&[S; N]` of structs or `Pubkey`s is a slice of them, as
+                    // a field `[S; N]` reads; of integers it isn't anything.
+                    if builtin {
+                        return Err(Error::at(pos, format!("`&[{inner}; N]`: references to arrays aren't supported"))
+                            .help(format!("a local array is `let a = [0{inner}; N];`, and one in memory a field `[{inner}; N]` of a struct")));
+                    }
+                    match self.bump().tok {
+                        Tok::Int(..) => {}
+                        _ => return Err(Error::at(pos, "an array's length must be a number")),
+                    }
+                }
                 self.expect_punct("]")?;
+                if mut_slice && (builtin || inner == "Pubkey") {
+                    return Err(Error::at(pos, format!("`&mut [{inner}]` isn't supported: a slice of integers or `Pubkey`s is read only")));
+                }
                 return Ok(match Type::from_name(&inner) {
                     Some(t) => Type::slice(t),
                     None if inner == "Pubkey" => Type::Slice(&Type::Bytes),
-                    // A slice of structs: each element a `&S`.
-                    None => Type::slice(Type::struct_ref(&inner, false)),
+                    // A slice of structs: each element a `&S` (`&mut S`).
+                    None => Type::slice(Type::struct_ref(&inner, mut_slice)),
                 });
             }
             let mutable = self.eat_ident("mut");
@@ -2170,6 +2243,185 @@ pub fn walk_expr(name: &str, pos: Pos) -> Result<Expr, Error> {
     let items = Parser::new(tokens).items(false)?;
     let Some(Item::Fn(f)) = items.into_iter().next() else { unreachable!("the walk's source is a function") };
     Ok(Expr { kind: ExprKind::Block(f.body), pos })
+}
+
+/// The methods of a `List<T, N>`, and what they give.
+pub const LIST_METHODS: [&str; 13] =
+    ["len", "capacity", "is_empty", "is_full", "get", "push", "push_zeroed", "pop", "set", "clear", "swap_remove", "as_slice", "contains"];
+
+/// What a list method (or `__index`, `l[i]`, or `__set`, `l[i] = v`) gives,
+/// before a struct element is made `&mut` as the list is.
+pub fn list_result(l: &crate::ast::ListTy, method: &str) -> Option<Type> {
+    let e = l.elem.with_mut(false);
+    Some(match method {
+        "len" | "capacity" => Type::U64,
+        "is_empty" | "is_full" | "contains" => Type::Bool,
+        "get" | "pop" => Type::option(e),
+        "__index" => e,
+        "push_zeroed" => e,
+        "swap_remove" if e.is_int() || e == Type::Bool => e,
+        "push" | "set" | "clear" | "swap_remove" | "__set" => Type::Unit,
+        "as_slice" => Type::slice(e),
+        _ => return None,
+    }
+    .with_mut(l.mutable))
+}
+
+/// What a list method stands for, in Rattle: loads and stores at the
+/// list's address, every index and the length checked (a length past the
+/// capacity, which only bad account data can hold, stops the program too).
+/// `recv` is the list; `args` the method's arguments (for `__set`, the
+/// index and the value).
+pub fn list_expr(l: &crate::ast::ListTy, method: &str, recv: Expr, args: &[Expr], pos: Pos) -> Result<Expr, Error> {
+    let takes = match method {
+        "get" | "push" | "swap_remove" | "__index" | "contains" => 1,
+        "set" | "__set" => 2,
+        _ => 0,
+    };
+    if args.len() != takes {
+        return Err(Error::at(pos, format!("`{method}` takes {takes} argument{}", if takes == 1 { "" } else { "s" })));
+    }
+    let changes = matches!(method, "push" | "push_zeroed" | "pop" | "set" | "clear" | "swap_remove" | "__set");
+    if changes && !l.mutable {
+        let what = if method == "__set" { "writing an element".to_string() } else { format!("`{method}`") };
+        return Err(Error::at(pos, format!("{what} changes the list, which needs it reached through a `&mut`")));
+    }
+    let elem = l.elem.with_mut(false);
+    let structural = matches!(elem, Type::Struct(..));
+    if method == "push_zeroed" && !structural {
+        return Err(Error::at(pos, "`push_zeroed` is for a list of structs; `push` a value"));
+    }
+    if method == "contains" && structural {
+        return Err(Error::at(pos, "`contains` is for a list of integers, `bool`s or `Pubkey`s"));
+    }
+    let (n, k, z) = (l.cap, crate::ast::list_items(l.align), l.size);
+    // The element's type, a load from `p` and a store of `v` to `p`.
+    let ety = match elem {
+        Type::Bytes => "&[u8]".to_string(),
+        Type::Struct(..) => "&__S".to_string(),
+        t => t.name().to_string(),
+    };
+    let load = |p: &str| match elem {
+        Type::Bool => format!("(sol::load_u8({p}) != 0)"),
+        Type::Bytes => format!("u8::slice_at({p}, 32)"),
+        Type::Struct(..) => format!("__S::at({p})"),
+        t => format!("(sol::load_u{}({p}) as {})", t.bits(), t.name()),
+    };
+    let store = |p: &str, v: &str| match elem {
+        Type::Bool => format!("sol::store_u8({p}, {v} as u8);"),
+        Type::Bytes => format!("let __k: &[u8] = {v}; sol::__assert(__k.len() == 32, \"a `Pubkey` is 32 bytes\"); if __k.as_ptr() != {p} {{ sol::memcpy({p}, __k.as_ptr(), 32); }}"),
+        Type::Struct(..) => format!("let __k: u64 = {v} as u64; if __k != {p} {{ sol::memcpy({p}, __k, {z}); }}"),
+        t => format!("sol::store_u{}({p}, {v} as u{});", t.bits(), t.bits()),
+    };
+    let head = format!(
+        "let __a: u64 = sol::__addr(__l); let __n: u64 = sol::load_u32(__a) as u64; sol::__assert(__n <= {n}, \"a `List`'s length is past its capacity\");"
+    );
+    let at = |i: &str| format!("__a + {k} + {i} * {z}");
+    let body = match method {
+        "len" => format!("{head} __n"),
+        "capacity" => format!("{n}u64"),
+        "is_empty" => format!("{head} __n == 0"),
+        "is_full" => format!("{head} __n == {n}"),
+        "__index" => format!(
+            "let __i: u64 = __a0; {head} sol::__assert(__i < __n, \"index out of bounds\"); let __r: {ety} = {}; __r",
+            load(&at("__i"))
+        ),
+        "get" => format!(
+            "let __i: u64 = __a0; {head} let __r: Option<{ety}> = if __i < __n {{ Some({}) }} else {{ None }}; __r",
+            load(&at("__i"))
+        ),
+        "contains" => format!(
+            "let __v: {ety} = __a0; {head} let mut __j: u64 = 0; let mut __f: bool = false; while __j < __n {{ if {} {{ __f = true; break; }} __j += 1; }} __f",
+            match elem {
+                Type::Bytes => format!(
+                    "__v.len() == 32 && {}",
+                    (0..4).map(|w| format!("sol::load_u64({} + {}) == sol::load_u64(__v.as_ptr() + {})", at("__j"), w * 8, w * 8)).collect::<Vec<_>>().join(" && ")
+                ),
+                _ => format!("{} == __v", load(&at("__j"))),
+            }
+        ),
+        "set" => format!(
+            "let __i: u64 = __a0; let __v: {ety} = __a1; {head} sol::__assert(__i < __n, \"index out of bounds\"); let __p: u64 = {}; {}",
+            at("__i"),
+            store("__p", "__v")
+        ),
+        // `l[i] = v`: the value first, as Rust does.
+        "__set" => format!(
+            "let __v: {ety} = __a1; let __i: u64 = __a0; {head} sol::__assert(__i < __n, \"index out of bounds\"); let __p: u64 = {}; {}",
+            at("__i"),
+            store("__p", "__v")
+        ),
+        "push" => format!(
+            "let __v: {ety} = __a0; {head} sol::__assert(__n < {n}, \"the `List` is full\"); let __p: u64 = {}; {} sol::store_u32(__a, (__n + 1) as u32);",
+            at("__n"),
+            store("__p", "__v")
+        ),
+        "push_zeroed" => format!(
+            "{head} sol::__assert(__n < {n}, \"the `List` is full\"); let __p: u64 = {}; let mut __z: u64 = 0; while __z < {z} {{ sol::store_u8(__p + __z, 0); __z += 1; }} sol::store_u32(__a, (__n + 1) as u32); let __r: {ety} = {}; __r",
+            at("__n"),
+            load("__p")
+        ),
+        "pop" => format!(
+            "{head} let __r: Option<{ety}> = if __n == 0 {{ None }} else {{ sol::store_u32(__a, (__n - 1) as u32); Some({}) }}; __r",
+            load(&at("(__n - 1)"))
+        ),
+        "clear" => format!("{head} sol::store_u32(__a, 0);"),
+        "swap_remove" => {
+            let copy = match elem {
+                Type::Bytes => "sol::memcpy(__p, __q, 32);".to_string(),
+                Type::Struct(..) => format!("sol::memcpy(__p, __q, {z});"),
+                _ => String::new(),
+            };
+            let tail = if copy.is_empty() {
+                format!("let __r: {ety} = {}; {} sol::store_u32(__a, (__n - 1) as u32); __r", load("__p"), store("__p", &load("__q")))
+            } else {
+                format!("if __p != __q {{ {copy} }} sol::store_u32(__a, (__n - 1) as u32);")
+            };
+            format!(
+                "let __i: u64 = __a0; {head} sol::__assert(__i < __n, \"index out of bounds\"); let __p: u64 = {}; let __q: u64 = {}; {tail}",
+                at("__i"),
+                at("(__n - 1)")
+            )
+        }
+        "as_slice" => {
+            let of = match elem {
+                Type::Bytes => "Pubkey".to_string(),
+                Type::Struct(..) => "__S".to_string(),
+                t => t.name().to_string(),
+            };
+            format!("{head} {of}::slice_at(__a + {k}, __n)")
+        }
+        _ => {
+            return Err(Error::at(pos, format!("a `List` has no method `{method}`"))
+                .maybe_help(crate::error::did_you_mean(method, LIST_METHODS)))
+        }
+    };
+    let src = format!("fn f() {{ {body} }}");
+    let mut tokens = crate::lexer::lex(&src)?;
+    let full = if let Type::Struct(s, _) = elem { s } else { "" };
+    for t in &mut tokens {
+        t.pos = pos;
+        if let Tok::Ident(name) = &mut t.tok {
+            if name == "__S" {
+                *name = full.to_string();
+            }
+        }
+    }
+    let items = Parser::new(tokens).items(false)?;
+    let Some(Item::Fn(f)) = items.into_iter().next() else { unreachable!("a list method's source is a function") };
+    let mut block = f.body;
+    let mut lets = vec![Stmt::Let { name: "__l".into(), mutable: false, ty: None, init: recv, pos }];
+    let types: &[Type] = match method {
+        "get" | "__index" | "swap_remove" => &[Type::U64],
+        "push" | "contains" => &[elem],
+        _ => &[Type::U64, elem],
+    };
+    for (i, (a, ty)) in args.iter().zip(types).enumerate() {
+        lets.push(Stmt::Let { name: format!("__a{i}"), mutable: false, ty: Some(*ty), init: a.clone(), pos });
+    }
+    lets.append(&mut block.stmts);
+    block.stmts = lets;
+    Ok(Expr { kind: ExprKind::Block(block), pos })
 }
 
 /// What `sol::rent_minimum(len)` stands for: the runtime's

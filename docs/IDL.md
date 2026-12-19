@@ -79,6 +79,7 @@ which must give the bytes the `borsh` crate gives (`harness/tests/args.rs`).
       ]
     }
   ],
+  "layouts": [],
   "events": [],
   "errors": [
     { "code": 6000, "name": "Slippage", "msg": "The swap would pay out less than the minimum asked for." }
@@ -138,6 +139,16 @@ enum element is `"u64"`), and a reference to a struct as
 bytes that are an address, which a client shows in base58. Sizes: 1, 2, 4, 8, 16, 1 bytes; `bytes` N; `array` N
 times the element's; `ref` 8; `pubkey` 32.
 
+A field can also hold another struct in place, whose layout `layouts`
+gives: one as `{ "defined": "Order" }`, an array of them as
+`{ "array": [{ "defined": "Order" }, N] }` (and `[Pubkey; N]` as
+`{ "array": ["pubkey", N] }`), and a `List<T, N>` as
+`{ "list": [T, N] }`: a little-endian `u32` length, then N slots of `T`
+starting at offset 4, or 8 when `T` aligns to 8, of which the first
+length are in use; the list's size rounds up to its alignment (4, or
+`T`'s when more). For example `List<u64, 3>` is 32 bytes: the length,
+4 bytes of padding, three `u64`s.
+
 An argument can also be (the arguments only):
 
 | Type | Declared | Encoded |
@@ -159,6 +170,16 @@ The structs that arguments name with `defined`: `{ "name": "Params",
 "fields": [{ "name": "fee", "type": "u16" }, ..] }`, each field's type as
 above. The Anchor-format IDL lists them in its `types` too, as Borsh
 structs, so Anchor's and Codama's clients encode them.
+
+### `layouts[]`
+
+The structs account data holds in place, each once, by name: `{ "name":
+"Order", "size": 16, "align": 8, "fields": [{ "name": "price", "type":
+"u64", "offset": 0 }, ..] }`, laid out as `accounts[]` are. The
+Anchor-format IDL lists them in its `types` as `bytemuck` structs with
+their padding, and writes a `List<T, N>` field `x` as three fields:
+`x_len` (`u32`), padding when `T` aligns to 8, and `x`, an array of N
+`T`s; a client reads the first `x_len` of them.
 
 ### `accounts[]`
 

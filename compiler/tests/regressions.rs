@@ -566,7 +566,7 @@ fn entrypoint() -> u64 {
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
     for (src, want) in [
-        ("#[repr(C)]\nstruct S { a: [S; 4] }\nfn entrypoint() -> u64 { 0 }", "an array holds integers or `bool`s"),
+        ("#[repr(C)]\nstruct S { a: [S; 4] }\nfn entrypoint() -> u64 { 0 }", "`S` holds itself"),
         ("#[repr(C)]\nstruct S { a: [u64; 1281] }\nfn entrypoint() -> u64 { 0 }", "1 to 10,240 bytes"),
     ] {
         let e = rattlec::compile(src).unwrap_err().render();
@@ -626,9 +626,6 @@ fn unsupported_rust_says_so() {
         ("fn g() -> (u128, u128, u64) { (0, 0, 0) }", "at most 4 words"),
         ("fn g() -> (u64, &str) { (0, \"a\") }", "a tuple holds integers"),
         ("fn g() -> u64 { let t = (1u64, 2u64); t.2 }", "has no element 2"),
-        ("#[repr(C)] struct P { a: u64 }\nfn g(x: &[P; 4]) -> u64 { 0 }", "`&[P; N]`: references to arrays aren't supported"),
-        ("#[repr(C)] struct P { a: u64 }\nfn g(x: &[P; 4]) -> u64 { 0 }", "`P::at(base + i * P::SIZE)`"),
-        ("#[repr(C)] struct P { a: u64 }\n#[repr(C)] struct Q { ps: [P; 4] }", "`P::at(base + i * P::SIZE)`"),
         ("fn g(x: &[u64; 4]) -> u64 { 0 }", "a local array is `let a = [0u64; N];`"),
         ("fn g() -> u64 { let a = [0u64; 4]; a }", "`a` is an array, `[u64; 4]`; use its elements"),
         ("fn g() -> u64 { let a = [0u64; 4]; a[0] = 1; 0 }", "`a` is not `mut`"),
@@ -724,4 +721,28 @@ fn seed_arguments_are_counted_as_the_dispatcher_lists_them() {
     let src = src.replace(&skipped, &many);
     let e = rattlec::compile(&src).unwrap_err().render();
     assert!(e.contains("only the first 16 arguments that can be seeds"), "{e}");
+}
+
+/// The type of a block's value sees the block's own `let`s: `if let`
+/// binds its value in one, and a compound assignment types its right side
+/// before it runs.
+#[test]
+fn a_block_value_is_typed_with_its_lets() {
+    let src = r#"
+#[repr(C)]
+struct P { v: [u32; 2] }
+#[repr(C)]
+struct S { a: u32 }
+fn entrypoint() -> u64 {
+    let s = S::at(0x300000000);
+    let p = P::at(0x300000010);
+    p.v[1] = 70000;
+    s.a += { let q = p; q.v[1] };
+    let o: Option<u32> = Some(5);
+    s.a += if let Some(x) = o { x } else { 1 };
+    s.a as u64
+}
+"#;
+    let o = compile_and_interpret(src);
+    assert_eq!(o.result, Ok(70005), "{:?}", o.logs);
 }

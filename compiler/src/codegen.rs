@@ -180,6 +180,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         consts: HashMap::new(),
         imports: HashMap::new(),
         scopes: Vec::new(),
+        typing: Default::default(),
         next_slot: 0,
         max_slot: 0,
         loops: Vec::new(),
@@ -458,6 +459,9 @@ struct Gen {
     /// Builtins brought into scope with `use sol::..`.
     imports: HashMap<String, String>,
     scopes: Vec<HashMap<String, Local>>,
+    /// The types of the `let`s of the blocks `type_of` is inside, which
+    /// aren't in `scopes` yet: innermost last.
+    typing: std::cell::RefCell<Vec<(String, Type)>>,
     next_slot: usize,
     max_slot: usize,
     /// For each enclosing loop: the labels of its end and of its next iteration.
@@ -671,6 +675,23 @@ impl Gen {
         Ok(())
     }
 
+    /// The type of a block's value, with its `let`s in view.
+    fn block_type(&self, b: &Block) -> Option<Type> {
+        let Some(tail) = &b.tail else { return Some(Type::Unit) };
+        let mark = self.typing.borrow().len();
+        for s in &b.stmts {
+            if let Stmt::Let { name, ty, init, .. } = s {
+                let t = ty.or_else(|| self.type_of(init));
+                if let Some(t) = t {
+                    self.typing.borrow_mut().push((name.clone(), t));
+                }
+            }
+        }
+        let t = self.type_of(tail);
+        self.typing.borrow_mut().truncate(mark);
+        t
+    }
+
     fn lookup(&self, name: &str) -> Option<&Local> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
@@ -739,16 +760,17 @@ impl Gen {
             ExprKind::Int(_, t) => *t,
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Str(_) => Some(Type::Str),
-            ExprKind::Path(p) if p.len() == 1 => self
-                .lookup(&p[0])
-                .map(|l| l.ty)
-                .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
+            ExprKind::Path(p) if p.len() == 1 => {
+                let pending = self.typing.borrow().iter().rev().find(|l| l.0 == p[0]).map(|l| l.1);
+                pending.or_else(|| self.lookup(&p[0]).map(|l| l.ty)).or_else(|| self.consts.get(&p[0]).map(|c| c.1))
+            }
             ExprKind::Path(p) if p.len() == 2 && self.structs.contains_key(&p[0]) => Some(Type::U64),
             ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
             ExprKind::Call(p, args) if p.len() == 1 && p[0] == "Some" && !self.fns.contains_key("Some") => {
                 self.type_of(args.first()?).map(Type::option)
             }
             ExprKind::Call(p, _) if p.len() == 2 && p[1] == "slice_at" => self.slice_element(&p[0]).map(Type::slice),
+            ExprKind::Call(p, _) if p.len() == 2 && p[0] == "sol" && p[1] == "__addr" => Some(Type::U64),
             ExprKind::Call(p, _) if p.last().is_some_and(|l| l == "__str_unchecked") => Some(Type::Str),
             ExprKind::MethodCall(recv, name, _) if matches!(name.as_str(), "is_some" | "is_none" | "is_empty") => {
                 let _ = recv;
@@ -769,7 +791,7 @@ impl Gen {
                 if let Type::Tuple(_) = t {
                     return t.element(name.parse().ok()?).map(|e| e.0);
                 }
-                self.field_of(t, name, Pos::default()).ok().map(|(_, f)| f.value_type())
+                self.field_of(t, name, Pos::default()).ok().map(|(_, f)| f.value_in(field_mut(t)))
             }
             ExprKind::Tuple(elems) => {
                 let ts: Option<Vec<Type>> = elems.iter().map(|e| self.type_of(e)).collect();
@@ -801,6 +823,14 @@ impl Gen {
                     },
                 }
             }
+            ExprKind::MethodCall(recv, name, _) if matches!(self.type_of(recv), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_of(recv) else { unreachable!() };
+                crate::parser::list_result(l, name)
+            }
+            ExprKind::Index(base, _) if matches!(self.type_of(base), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_of(base) else { unreachable!() };
+                crate::parser::list_result(l, "__index")
+            }
             ExprKind::MethodCall(recv, name, _) => match name.as_str() {
                 "len" | "as_ptr" => Some(Type::U64),
                 "unsigned_abs" => self.type_of(recv).map(unsigned_of),
@@ -808,14 +838,8 @@ impl Gen {
             },
             ExprKind::Index(base, _) => Some(self.array_field(base).or_else(|| self.local_array(base).map(|a| (a.0, a.1))).map_or(Type::U8, |a| a.0)),
             ExprKind::Cast(_, t) => Some(*t),
-            ExprKind::If(_, then, _) => match &then.tail {
-                Some(t) => self.type_of(t),
-                None => Some(Type::Unit),
-            },
-            ExprKind::Block(b) => match &b.tail {
-                Some(t) => self.type_of(t),
-                None => Some(Type::Unit),
-            },
+            ExprKind::If(_, then, _) => self.block_type(then),
+            ExprKind::Block(b) => self.block_type(b),
             _ => Some(Type::Unit),
         }
     }
@@ -900,6 +924,10 @@ impl Gen {
                 self.want_option = expected;
                 self.call(path, args, pos)
             }
+            ExprKind::MethodCall(recv, name, args) if matches!(self.type_of(recv), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_of(recv) else { unreachable!() };
+                self.list(l, name, recv, args, pos)
+            }
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
             ExprKind::Field(base, name) if matches!(self.type_of(base), Some(Type::Tuple(_))) => {
                 // A tuple's element: from its local's slots, or from the
@@ -983,6 +1011,10 @@ impl Gen {
                 Ok(t)
             }
             ExprKind::Index(base, idx) if matches!(self.type_of(base), Some(Type::Slice(_))) => self.slice_index(base, idx, pos),
+            ExprKind::Index(base, idx) if matches!(self.type_of(base), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_of(base) else { unreachable!() };
+                self.list(l, "__index", base, std::slice::from_ref(idx), pos)
+            }
             ExprKind::Index(base, idx) => {
                 let bt = self.expr(base, None)?;
                 if bt != Type::Bytes && bt != Type::Str {
@@ -1493,6 +1525,13 @@ impl Gen {
             return self.write_field(place, base, name, op, value, pos);
         }
         if let ExprKind::Index(array, idx) = &place.kind {
+            if let Some(Type::List(l)) = self.type_of(array) {
+                let value = match op {
+                    None => value.clone(),
+                    Some(op) => Expr { kind: ExprKind::Binary(op, Box::new(place.clone()), Box::new(value.clone())), pos },
+                };
+                return self.list(l, "__set", array, &[(**idx).clone(), value], pos);
+            }
             if let Some((vt, n, slot, mutable)) = self.local_array(array) {
                 let ExprKind::Path(p) = &array.kind else { unreachable!("a local") };
                 if !mutable {
@@ -1675,6 +1714,19 @@ impl Gen {
             self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
             self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
             return Ok(Type::slice(elem));
+        }
+        // For a list's methods (`list_expr`): stops the program with the
+        // message unless the condition holds, and a list's address.
+        if path.len() == 2 && path[0] == "sol" && name == "__assert" {
+            let ExprKind::Str(msg) = &args[1].kind else { unreachable!("a message") };
+            self.expr(&args[0], Some(Type::Bool))?;
+            let msg = String::from_utf8_lossy(msg).into_owned();
+            self.check(sbpf::JNE_K, R0, 0, 0, pos, &msg);
+            return Ok(Type::Unit);
+        }
+        if path.len() == 2 && path[0] == "sol" && name == "__addr" {
+            self.expr(&args[0], None)?;
+            return Ok(Type::U64);
         }
         // The bytes of a `&[u8]` as a `&str`, unchecked: for generated code
         // that has checked them.
@@ -2053,6 +2105,15 @@ impl Gen {
         }
     }
 
+    /// A list's method, or `l[i]` (`__index`) or `l[i] = v` (`__set`), as
+    /// `parser::list_expr` writes it in Rattle.
+    fn list(&mut self, l: &crate::ast::ListTy, method: &str, recv: &Expr, args: &[Expr], pos: Pos) -> Result<Type, Error> {
+        let e = crate::parser::list_expr(l, method, recv.clone(), args, pos)?;
+        self.expr(&e, None)?;
+        // A struct element is `&mut` when the list is.
+        Ok(crate::parser::list_result(l, method).expect("a list method's type"))
+    }
+
     /// `s[i]` for a `&[T]`: checks `i`, then reads the element.
     fn slice_index(&mut self, base: &Expr, idx: &Expr, pos: Pos) -> Result<Type, Error> {
         let Type::Slice(elem) = self.expr(base, None)? else { unreachable!() };
@@ -2199,8 +2260,14 @@ impl Gen {
             FieldTy::Array(t, n) => {
                 return Err(Error::at(pos, format!("`{name}` is an array of {n} `{}`s: use its elements, `{name}[i]`, or `{name}.len()`", t.name())));
             }
+            FieldTy::Keys(n) | FieldTy::Structs(_, n, ..) => {
+                self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32);
+                self.load_imm(R1, n);
+            }
+            FieldTy::Embed(..) => self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32),
+            FieldTy::List(..) => self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32),
         }
-        Ok(ft.value_type())
+        Ok(ft.value_in(field_mut(bt)))
     }
 
     /// For a local array's name: its element type, length, first slot
@@ -2421,6 +2488,12 @@ impl Gen {
         self.next_slot = slot;
         Ok(Type::Unit)
     }
+}
+
+/// Whether a field reached through a reference of type `t` can be
+/// written: through a `&mut`.
+pub fn field_mut(t: Type) -> bool {
+    matches!(t, Type::Struct(_, true))
 }
 
 thread_local! {

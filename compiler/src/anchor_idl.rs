@@ -22,8 +22,57 @@
 
 use crate::json::{n, obj, s, Json};
 
+/// The sizes and alignments of the structs account data holds in place
+/// (the IDL's `layouts`), by name.
+type Layouts = Vec<(String, u64, u64)>;
+
+/// The alignment of a field or element type in rattlec's IDL.
+fn align_of(t: &Json, layouts: &Layouts) -> u64 {
+    match t {
+        Json::Str(name) if name == "pubkey" => 1,
+        Json::Str(_) => size_of(t, layouts).min(8),
+        _ if t.get("defined").str().is_some() => layouts.iter().find(|l| Some(l.0.as_str()) == t.get("defined").str()).map_or(1, |l| l.2),
+        _ => 1,
+    }
+}
+
+/// The fields of a `#[repr(C)]` struct for Anchor's `bytemuck` types: in
+/// order, with the padding made explicit, and a `List<T, N>` field `x` as
+/// `x_len: u32`, padding to `T`'s alignment and `x: [T; N]`.
+fn bytemuck_fields(fields: &[Json], size: Option<u64>, layouts: &Layouts) -> Vec<Json> {
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    let mut pads = 0;
+    for f in fields {
+        let off = f.get("offset").num().unwrap_or(at as f64) as u64;
+        if off > at {
+            out.push(padding(pads, off - at));
+            pads += 1;
+        }
+        let name = f.get("name").str().unwrap_or("");
+        if let [e, count] = f.get("type").get("list").arr() {
+            let items = if align_of(e, layouts) > 4 { 8 } else { 4 };
+            out.push(obj(vec![("name", s(format!("{name}_len"))), ("type", s("u32"))]));
+            if items > 4 {
+                out.push(padding(pads, items - 4));
+                pads += 1;
+            }
+            out.push(obj(vec![("name", s(name)), ("type", obj(vec![("array", Json::Arr(vec![anchor_type(e), count.clone()]))]))]));
+            at = off + items + size_of(e, layouts) * count.num().unwrap_or(0.0) as u64;
+            continue;
+        }
+        out.push(obj(vec![("name", f.get("name").clone()), ("type", anchor_type(f.get("type")))]));
+        at = off + size_of(f.get("type"), layouts);
+    }
+    let size = size.unwrap_or(at);
+    if size > at {
+        out.push(padding(pads, size - at));
+    }
+    out
+}
+
 /// The size of a type in rattlec's IDL.
-fn size_of(t: &Json) -> u64 {
+fn size_of(t: &Json, layouts: &Layouts) -> u64 {
     match t {
         Json::Str(name) => match name.as_str() {
             "u8" | "i8" | "bool" => 1,
@@ -39,7 +88,10 @@ fn size_of(t: &Json) -> u64 {
                 return n as u64;
             }
             if let [e, count] = t.get("array").arr() {
-                return size_of(e) * count.num().unwrap_or(0.0) as u64;
+                return size_of(e, layouts) * count.num().unwrap_or(0.0) as u64;
+            }
+            if let Some(d) = t.get("defined").str() {
+                return layouts.iter().find(|l| l.0 == d).map_or(0, |l| l.1);
             }
             // `{ "ref": .. }`: an address.
             8
@@ -146,29 +198,34 @@ pub fn from_idl(own: &str, address: &str, version: &str) -> Result<String, Strin
         ]));
     }
 
+    let layouts: Layouts = own
+        .get("layouts")
+        .arr()
+        .iter()
+        .map(|l| (l.get("name").str().unwrap_or("").to_string(), l.get("size").num().unwrap_or(0.0) as u64, l.get("align").num().unwrap_or(1.0) as u64))
+        .collect();
     let mut accounts = Vec::new();
     for acc in own.get("accounts").arr() {
         let acc_name = acc.get("name").str().unwrap_or("").replace("::", "_");
         accounts.push(obj(vec![("name", s(&acc_name)), ("discriminator", acc.get("discriminator").clone())]));
-        // The fields in order, with `#[repr(C)]`'s padding made explicit.
-        let mut fields = Vec::new();
-        let mut at = 0u64;
-        let mut pads = 0;
-        for f in acc.get("fields").arr() {
-            let off = f.get("offset").num().unwrap_or(at as f64) as u64;
-            if off > at {
-                fields.push(padding(pads, off - at));
-                pads += 1;
-            }
-            fields.push(obj(vec![("name", f.get("name").clone()), ("type", anchor_type(f.get("type")))]));
-            at = off + size_of(f.get("type"));
-        }
-        let size = acc.get("size").num().unwrap_or(at as f64) as u64;
-        if size > at {
-            fields.push(padding(pads, size - at));
-        }
+        let fields = bytemuck_fields(acc.get("fields").arr(), acc.get("size").num().map(|n| n as u64), &layouts);
         types.push(obj(vec![
             ("name", s(&acc_name)),
+            ("serialization", s("bytemuck")),
+            ("repr", obj(vec![("kind", s("c"))])),
+            ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))])),
+        ]));
+    }
+
+    // The structs account data holds in place, as account data is laid out.
+    for l in own.get("layouts").arr() {
+        let l_name = l.get("name").str().unwrap_or("").replace("::", "_");
+        if types.iter().any(|t: &Json| t.get("name").str() == Some(l_name.as_str())) {
+            continue;
+        }
+        let fields = bytemuck_fields(l.get("fields").arr(), l.get("size").num().map(|n| n as u64), &layouts);
+        types.push(obj(vec![
+            ("name", s(&l_name)),
             ("serialization", s("bytemuck")),
             ("repr", obj(vec![("kind", s("c"))])),
             ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))])),

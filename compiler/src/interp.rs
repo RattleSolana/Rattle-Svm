@@ -349,6 +349,7 @@ impl<'a> Machine<'a> {
             }
             ExprKind::Call(p, _) if p.len() == 2 && p[1] == "slice_at" => self.slice_element(&p[0]).map(Type::slice),
             ExprKind::Call(p, _) if p.last().is_some_and(|l| l == "__str_unchecked") => Some(Type::Str),
+            ExprKind::Call(p, _) if p.len() == 2 && p[0] == "sol" && p[1] == "__addr" => Some(Type::U64),
             ExprKind::MethodCall(_, name, _) if matches!(name.as_str(), "is_some" | "is_none" | "is_empty") => Some(Type::Bool),
             ExprKind::MethodCall(recv, name, _) if matches!(name.as_str(), "unwrap" | "expect" | "__some" | "unwrap_or") => {
                 match self.type_in(recv, locals)? {
@@ -362,7 +363,7 @@ impl<'a> Machine<'a> {
             },
             ExprKind::Field(base, name) => match self.type_in(base, locals)? {
                 t @ Type::Tuple(_) => t.element(name.parse().ok()?).map(|e| e.0),
-                t => self.field(t, name).map(|f| f.1.value_type()),
+                t => self.field(t, name).map(|f| f.1.value_in(crate::codegen::field_mut(t))),
             },
             ExprKind::Tuple(elems) => {
                 let ts: Option<Vec<Type>> = elems.iter().map(|e| self.type_in(e, locals)).collect();
@@ -397,6 +398,14 @@ impl<'a> Machine<'a> {
                     "generated_loading" => Type::Bool,
                     _ => Type::Unit,
                 })
+            }
+            ExprKind::MethodCall(recv, name, _) if matches!(self.type_in(recv, locals), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_in(recv, locals) else { unreachable!() };
+                crate::parser::list_result(l, name)
+            }
+            ExprKind::Index(base, _) if matches!(self.type_in(base, locals), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_in(base, locals) else { unreachable!() };
+                crate::parser::list_result(l, "__index")
             }
             ExprKind::MethodCall(recv, name, _) => match name.as_str() {
                 "len" | "as_ptr" => Some(Type::U64),
@@ -504,7 +513,12 @@ impl<'a> Machine<'a> {
                 let b = self.expr(base, None)?;
                 let Some((off, ft)) = self.field(b.ty(), name) else { return unsupported("an unknown field") };
                 let at = b.word().wrapping_add(off);
+                let m = crate::codegen::field_mut(b.ty());
                 match ft {
+                    FieldTy::Keys(n) => Ok(V::Slice(at, n, Type::Bytes)),
+                    FieldTy::Structs(t, n, ..) => Ok(V::Slice(at, n, t.with_mut(m))),
+                    FieldTy::Embed(t, ..) => Ok(V::Int(at as u128, t.with_mut(m))),
+                    FieldTy::List(..) => Ok(V::Int(at as u128, ft.value_in(m))),
                     FieldTy::Bytes(n) => Ok(V::Mem(at, n)),
                     FieldTy::Array(..) => unsupported("an array field used whole"),
                     FieldTy::Scalar(Type::Bool) => Ok(V::Bool(self.read(at, 1)?[0] != 0)),
@@ -521,6 +535,15 @@ impl<'a> Machine<'a> {
             {
                 let block = crate::ast::compound_assign(place, *op, value, &|e| self.type_of(e)).unwrap();
                 self.expr(&block, Some(Type::Unit))
+            }
+            ExprKind::Assign(place, op, value) if matches!(&place.kind, ExprKind::Index(a, _) if matches!(self.type_of(a), Some(Type::List(_)))) => {
+                let ExprKind::Index(array, idx) = &place.kind else { unreachable!() };
+                let Some(Type::List(l)) = self.type_of(array) else { unreachable!() };
+                let value = match op {
+                    None => (**value).clone(),
+                    Some(op) => Expr { kind: ExprKind::Binary(*op, place.clone(), value.clone()), pos },
+                };
+                self.list(l, "__set", array, &[(**idx).clone(), value], pos)
             }
             ExprKind::Assign(place, op, value) if matches!(place.kind, ExprKind::Field(..)) => {
                 let ExprKind::Field(base, name) = &place.kind else { unreachable!() };
@@ -602,6 +625,14 @@ impl<'a> Machine<'a> {
             ExprKind::Call(path, args) => {
                 self.want_option = expected;
                 self.call(path, args, pos)
+            }
+            ExprKind::MethodCall(recv, name, args) if matches!(self.type_of(recv), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_of(recv) else { unreachable!() };
+                self.list(l, name, recv, args, pos)
+            }
+            ExprKind::Index(base, idx) if matches!(self.type_of(base), Some(Type::List(_))) => {
+                let Some(Type::List(l)) = self.type_of(base) else { unreachable!() };
+                self.list(l, "__index", base, std::slice::from_ref(idx), pos)
             }
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
             ExprKind::Index(base, idx) if self.local_array(base).is_some() => {
@@ -920,8 +951,41 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// A list's method, `l[i]` or `l[i] = v`, as `parser::list_expr` writes
+    /// it: the same Rattle the compiler compiles.
+    fn list(&mut self, l: &ListTy, method: &str, recv: &Expr, args: &[Expr], pos: crate::error::Pos) -> R {
+        let Ok(e) = crate::parser::list_expr(l, method, recv.clone(), args, pos) else { return unsupported("a list method that doesn't compile") };
+        let v = self.expr(&e, None)?;
+        // A struct element is `&mut` when the list is.
+        let want = crate::parser::list_result(l, method).unwrap_or(Type::Unit);
+        Ok(match v {
+            V::Int(a, Type::Struct(..)) => V::Int(a, want),
+            V::Slice(a, n, _) => match want {
+                Type::Slice(t) => V::Slice(a, n, *t),
+                _ => V::Slice(a, n, Type::Unit),
+            },
+            V::Opt(x, _) => V::Opt(x.map(|b| Box::new(match *b {
+                V::Int(a, Type::Struct(..)) => V::Int(a, l.elem),
+                other => other,
+            })), want),
+            v => v,
+        })
+    }
+
     fn call(&mut self, path: &[String], args: &[Expr], pos: crate::error::Pos) -> R {
         let name = path.last().unwrap();
+        if path.len() == 2 && path[0] == "sol" && name == "__assert" {
+            let ExprKind::Str(msg) = &args[1].kind else { return unsupported("an `__assert` without a message") };
+            let msg = String::from_utf8_lossy(msg).into_owned();
+            if self.expr(&args[0], Some(Type::Bool))?.int() == 0 {
+                return Err(self.panic(pos, &msg));
+            }
+            return Ok(V::Unit);
+        }
+        if path.len() == 2 && path[0] == "sol" && name == "__addr" {
+            let at = self.expr(&args[0], None)?.word();
+            return Ok(V::Int(at as u128, Type::U64));
+        }
         if path.len() == 1 && name == "Some" && !self.fns.contains_key("Some") {
             let want = match self.want_option {
                 Some(Type::Option(t)) => Some(*t),

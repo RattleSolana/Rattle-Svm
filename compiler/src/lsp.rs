@@ -592,7 +592,7 @@ fn type_name(t: Type) -> String {
         Type::Struct(name, m) => format!("&{}{name}", if m { "mut " } else { "" }),
         Type::Tuple(ts) => format!("({})", ts.iter().map(|t| type_name(*t)).collect::<Vec<_>>().join(", ")),
         Type::Option(t) => format!("Option<{}>", type_name(*t)),
-        Type::Slice(_) => t.name().to_string(),
+        Type::Slice(_) | Type::List(_) => t.name().to_string(),
     }
 }
 
@@ -602,6 +602,10 @@ fn field_type(f: FieldTy, pubkey: bool) -> String {
         FieldTy::Scalar(t) => type_name(t),
         FieldTy::Bytes(n) => format!("[u8; {n}]"),
         FieldTy::Array(t, n) => format!("[{}; {n}]", type_name(t)),
+        FieldTy::Keys(n) => format!("[Pubkey; {n}]"),
+        FieldTy::Structs(t, n, ..) => format!("[{}; {n}]", type_name(t).trim_start_matches('&')),
+        FieldTy::Embed(t, ..) => type_name(t).trim_start_matches('&').to_string(),
+        FieldTy::List(..) => f.value_in(false).name().trim_start_matches('&').to_string(),
     }
 }
 

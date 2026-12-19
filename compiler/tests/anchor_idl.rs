@@ -126,3 +126,51 @@ fn an_event_that_is_an_argument_is_one_type() {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     assert_eq!(compact.matches(r#""name":"Moved","type":"#).count(), 1, "{text}");
 }
+
+/// Structs held in place and `List`s, in both IDLs: rattlec's own lists the
+/// held structs in `layouts` and a list as `{ "list": [T, N] }`; Anchor's
+/// has a `bytemuck` type for each, and a list as its length, padding and
+/// slots, every type's fields adding up to its size.
+#[test]
+fn lists_and_structs_held_in_place() {
+    let src = r#"
+#[repr(C)]
+struct Order { price: u64, size: u32, bid: bool }
+#[repr(C, packed)]
+struct Leg { a: u64, b: bool }
+#[repr(C)]
+struct Book { tag: u8, orders: List<Order, 3>, legs: List<Leg, 2>, best: Order, pair: [Leg; 2], admins: [Pubkey; 2], xs: List<u64, 2> }
+#[accounts]
+struct Use { #[writable] book: Account<Book> }
+#[instruction(0)]
+fn f(a: &Use) -> u64 { a.book.orders.push_zeroed().price = 1; 0 }
+"#;
+    let own = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    for want in [
+        r#"{ "name": "orders", "type": { "list": [{ "defined": "Order" }, 3] }, "offset": 8 }"#,
+        r#"{ "name": "legs", "type": { "list": [{ "defined": "Leg" }, 2] }, "offset": 64 }"#,
+        r#"{ "name": "best", "type": { "defined": "Order" }, "offset": 88 }"#,
+        r#"{ "name": "pair", "type": { "array": [{ "defined": "Leg" }, 2] }, "offset": 104 }"#,
+        r#"{ "name": "admins", "type": { "array": ["pubkey", 2] }, "offset": 122 }"#,
+        r#"{ "name": "xs", "type": { "list": ["u64", 2] }, "offset": 192 }"#,
+        r#""size": 216"#,
+        r#"{ "name": "Leg", "size": 9, "align": 1, "fields": [{ "name": "a", "type": "u64", "offset": 0 }, { "name": "b", "type": "bool", "offset": 8 }] }"#,
+        r#"{ "name": "Order", "size": 16, "align": 8, "fields": ["#,
+    ] {
+        assert!(own.contains(want), "no {want} in\n{own}");
+    }
+    let v = idl(src);
+    let types = v.get("types").arr();
+    let book = types.iter().find(|t| t.get("name").str() == Some("Book")).expect("Book");
+    let names: Vec<&str> = book.get("type").get("fields").arr().iter().map(|f| f.get("name").str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["tag", "_padding0", "orders_len", "_padding1", "orders", "legs_len", "legs", "_padding2", "best", "pair", "admins", "_padding3", "xs_len", "_padding4", "xs"]
+    );
+    for (name, size) in [("Book", 216), ("Order", 16), ("Leg", 9)] {
+        let t = types.iter().find(|t| t.get("name").str() == Some(name)).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(t.get("serialization").str(), Some("bytemuck"));
+        let sum: u64 = t.get("type").get("fields").arr().iter().map(|f| type_size(f.get("type"), types)).sum();
+        assert_eq!(sum, size, "{name}");
+    }
+}

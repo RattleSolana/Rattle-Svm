@@ -37,6 +37,23 @@ pub enum Type {
     /// element read as a reference) or `Bytes` for `&[Pubkey]` (32 bytes
     /// each, read as a `&[u8]`).
     Slice(&'static Type),
+    /// A `List<T, N>` field of a struct, by its address: a `u32` length,
+    /// then the elements.
+    List(&'static ListTy),
+}
+
+/// What a `List<T, N>` holds, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListTy {
+    /// An integer, a `bool`, `Bytes` (a `Pubkey`) or a struct reference,
+    /// `&mut` when the list is.
+    pub elem: Type,
+    pub cap: u64,
+    /// Each element's size; the first is at `list_items(align)`.
+    pub size: u64,
+    pub align: u64,
+    /// Reached through a `&mut`: it can change.
+    pub mutable: bool,
 }
 
 /// How an `#[instruction]` argument is laid out in the instruction data,
@@ -101,6 +118,23 @@ impl Type {
         }
     }
 
+    /// A list of `elem`s, `&mut` or not.
+    pub fn list(elem: Type, cap: u64, size: u64, align: u64, mutable: bool) -> Type {
+        let elem = elem.with_mut(mutable);
+        Type::List(Box::leak(Box::new(ListTy { elem, cap, size, align, mutable })))
+    }
+
+    /// A struct reference made `&mut` or not, as `mutable` says; inside an
+    /// `Option` or a slice too. Other types are as they are.
+    pub fn with_mut(self, mutable: bool) -> Type {
+        match self {
+            Type::Struct(s, _) => Type::Struct(s, mutable),
+            Type::Option(t) => Type::option(t.with_mut(mutable)),
+            Type::Slice(t @ Type::Struct(..)) => Type::slice(t.with_mut(mutable)),
+            t => t,
+        }
+    }
+
     /// A reference to a struct, `&mut` or not, by its struct's name.
     pub fn struct_ref(name: &str, mutable: bool) -> Type {
         Type::Struct(Box::leak(name.to_string().into_boxed_str()), mutable)
@@ -112,6 +146,9 @@ impl Type {
         self == got
             || matches!((self, got), (Type::Struct(a, false), Type::Struct(b, true)) if a == b)
             || matches!((self, got), (Type::Option(a), Type::Option(b)) if a.accepts(*b))
+            || matches!((self, got), (Type::Slice(a), Type::Slice(b)) if a.accepts(*b))
+            || matches!((self, got), (Type::List(a), Type::List(b))
+                if a.cap == b.cap && a.size == b.size && a.elem.with_mut(false) == b.elem.with_mut(false) && (!a.mutable || b.mutable))
     }
 
     pub fn is_int(self) -> bool {
@@ -203,6 +240,14 @@ impl Type {
             Type::Slice(Type::Bytes) => "&[Pubkey]",
             Type::Slice(Type::Struct(s, _)) => Box::leak(format!("&[{s}]").into_boxed_str()),
             Type::Slice(t) => Box::leak(format!("&[{}]", t.name()).into_boxed_str()),
+            Type::List(l) => {
+                let e = match l.elem {
+                    Type::Bytes => "Pubkey",
+                    Type::Struct(s, _) => s,
+                    t => t.name(),
+                };
+                Box::leak(format!("&{}List<{e}, {}>", if l.mutable { "mut " } else { "" }, l.cap).into_boxed_str())
+            }
         }
     }
 
@@ -302,6 +347,25 @@ pub enum FieldTy {
     /// `[T; N]` of another integer type or `bool`, used by element:
     /// `s.f[i]`, `s.f[i] = v` and `s.f.len()`.
     Array(Type, u64),
+    /// `[Pubkey; N]`: reading the field gives a `&[Pubkey]` over it.
+    Keys(u64),
+    /// `[S; N]` of a struct (`Type::Struct`), its size and alignment
+    /// (filled in by `size_structs` once every struct is known): reading
+    /// the field gives a `&[S]` (or `&mut [S]`) over it.
+    Structs(Type, u64, u64, u64),
+    /// A struct `S` held in place, its size and alignment: reading the
+    /// field gives a `&S` (or `&mut S`) to it.
+    Embed(Type, u64, u64),
+    /// `List<T, N>`: a `u32` length, then (at `list_items`) room for N
+    /// elements of an integer, `bool`, `Pubkey` (`Type::Bytes`) or struct
+    /// type, with the element's size and alignment.
+    List(Type, u64, u64, u64),
+}
+
+/// Where a `List`'s elements start: after its `u32` length, at the
+/// element's alignment.
+pub fn list_items(align: u64) -> u64 {
+    if align > 4 { 8 } else { 4 }
 }
 
 impl FieldTy {
@@ -311,6 +375,13 @@ impl FieldTy {
             FieldTy::Scalar(t) => t.bits() as u64 / 8,
             FieldTy::Bytes(n) => n,
             FieldTy::Array(t, n) => FieldTy::Scalar(t).size() * n,
+            FieldTy::Keys(n) => 32 * n,
+            FieldTy::Structs(_, n, size, _) => size * n,
+            FieldTy::Embed(_, size, _) => size,
+            FieldTy::List(_, n, size, align) => {
+                let a = align.max(4);
+                (list_items(align) + n * size).div_ceil(a) * a
+            }
         }
     }
 
@@ -319,7 +390,7 @@ impl FieldTy {
         match self {
             FieldTy::Bytes(n) => Some((Type::U8, n)),
             FieldTy::Array(t, n) => Some((t, n)),
-            FieldTy::Scalar(_) => None,
+            _ => None,
         }
     }
 
@@ -328,7 +399,63 @@ impl FieldTy {
         match self {
             FieldTy::Bytes(_) => 1,
             FieldTy::Array(t, _) => FieldTy::Scalar(t).align(),
+            FieldTy::Keys(_) => 1,
+            FieldTy::Structs(_, _, _, align) | FieldTy::Embed(_, _, align) => align,
+            FieldTy::List(_, _, _, align) => align.max(4),
             t => t.size().min(8),
+        }
+    }
+
+    /// The type of the field's value, read through a reference that is
+    /// `&mut` or not.
+    pub fn value_in(self, mutable: bool) -> Type {
+        match self {
+            FieldTy::List(e, c, s, a) => Type::list(e, c, s, a, mutable),
+            // What the struct holds in place can change when it can.
+            FieldTy::Structs(..) | FieldTy::Embed(..) => self.value_type().with_mut(mutable),
+            // A reference is as it was declared.
+            ft => ft.value_type(),
+        }
+    }
+
+    /// The struct this field holds in place (`[S; N]`, `S`, `List<S, N>`).
+    pub fn held_struct(self) -> Option<&'static str> {
+        match self {
+            FieldTy::Structs(Type::Struct(s, _), ..) | FieldTy::Embed(Type::Struct(s, _), ..) | FieldTy::List(Type::Struct(s, _), ..) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The type as it's written, such as `List<u64, 8>` or `[Order; 4]`.
+    pub fn written(self) -> String {
+        let elem = |t: Type| match t {
+            Type::Struct(s, _) => s.to_string(),
+            Type::Bytes => "Pubkey".to_string(),
+            t => t.name().to_string(),
+        };
+        match self {
+            FieldTy::Scalar(t) => t.name().to_string(),
+            FieldTy::Bytes(n) => format!("[u8; {n}]"),
+            FieldTy::Array(t, n) => format!("[{}; {n}]", t.name()),
+            FieldTy::Keys(n) => format!("[Pubkey; {n}]"),
+            FieldTy::Structs(t, n, ..) => format!("[{}; {n}]", elem(t)),
+            FieldTy::Embed(t, ..) => elem(t),
+            FieldTy::List(t, n, ..) => format!("List<{}, {n}>", elem(t)),
+        }
+    }
+
+    /// Whether this holds a struct in place that isn't sized yet.
+    pub fn needs_size(self) -> bool {
+        matches!(self, FieldTy::Structs(_, _, _, 0) | FieldTy::Embed(_, _, 0) | FieldTy::List(Type::Struct(..), _, _, 0))
+    }
+
+    /// The same field with the struct it holds in place sized as given.
+    pub fn sized(self, size: u64, align: u64) -> FieldTy {
+        match self {
+            FieldTy::Structs(t, n, _, _) => FieldTy::Structs(t, n, size, align),
+            FieldTy::Embed(t, _, _) => FieldTy::Embed(t, size, align),
+            FieldTy::List(t @ Type::Struct(..), n, _, _) => FieldTy::List(t, n, size, align),
+            other => other,
         }
     }
 
@@ -337,7 +464,64 @@ impl FieldTy {
         match self {
             FieldTy::Scalar(t) => t,
             FieldTy::Bytes(_) => Type::Bytes,
-            FieldTy::Array(..) => Type::Unit,
+            FieldTy::Keys(_) => Type::slice(Type::Bytes),
+            FieldTy::Structs(t, ..) => Type::slice(t),
+            FieldTy::Embed(t, ..) => t,
+            FieldTy::Array(..) | FieldTy::List(..) => Type::Unit,
+        }
+    }
+}
+
+/// Fills in the size and alignment of every struct that a struct holds in
+/// place (`[S; N]`, `S`, `List<S, N>`), in an order where each is sized
+/// before the structs that hold it. `strict`: a struct that isn't among
+/// `items`, or that holds itself, is an error (else it waits for a later
+/// pass, once modules are resolved).
+pub fn size_structs(items: &mut [Item], strict: bool) -> Result<(), crate::error::Error> {
+    use crate::error::Error;
+    loop {
+        let mut progress = false;
+        let mut waiting = None;
+        for i in 0..items.len() {
+            let Item::Struct(s) = &items[i] else { continue };
+            for k in 0..s.fields.len() {
+                let Item::Struct(s) = &items[i] else { unreachable!() };
+                let f = &s.fields[k];
+                let Some(held) = f.ty.held_struct() else { continue };
+                if !f.ty.needs_size() {
+                    continue;
+                }
+                let found = items.iter().find_map(|it| match it {
+                    Item::Struct(d) if d.name == held => Some(d),
+                    _ => None,
+                });
+                let Some(d) = found else {
+                    if strict {
+                        return Err(Error::at(f.pos, format!("unknown struct `{held}`")));
+                    }
+                    continue;
+                };
+                if d.fields.iter().any(|g| g.ty.needs_size()) {
+                    waiting = Some((f.pos, held.to_string(), s.name.clone()));
+                    continue;
+                }
+                if d.fields.iter().any(|g| matches!(g.ty, FieldTy::Scalar(Type::Struct(..)))) {
+                    return Err(Error::at(f.pos, format!("`{held}` holds a reference, so it can't be held in place in `{}`", s.name))
+                        .help("a struct held in place, or in an array or `List`, holds plain data: integers, `bool`s, arrays and other such structs"));
+                }
+                let l = d.layout();
+                let align = if d.packed { 1 } else { d.fields.iter().map(|g| g.ty.align()).max().unwrap_or(1) };
+                let Item::Struct(s) = &mut items[i] else { unreachable!() };
+                s.fields[k].ty = s.fields[k].ty.sized(l.size.max(1), align);
+                progress = true;
+            }
+        }
+        if !progress {
+            if let (Some((pos, held, holder)), true) = (waiting, strict) {
+                let what = if holder == held { format!("`{held}` holds itself") } else { format!("`{holder}` and `{held}` hold each other") };
+                return Err(Error::at(pos, format!("{what}, so it would have no end")).help("hold a reference, `&S`, instead"));
+            }
+            return Ok(());
         }
     }
 }
@@ -348,6 +532,8 @@ pub struct Layout {
     /// Each field: name, byte offset, type.
     pub fields: Vec<(String, u64, FieldTy)>,
     pub size: u64,
+    /// The largest field alignment (1 when packed).
+    pub align: u64,
 }
 
 impl StructDef {
@@ -364,7 +550,7 @@ impl StructDef {
             at += f.ty.size();
             max_align = max_align.max(align);
         }
-        Layout { fields, size: at.div_ceil(max_align) * max_align }
+        Layout { fields, size: at.div_ceil(max_align) * max_align, align: max_align }
     }
 }
 

@@ -63,12 +63,33 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   loading's table and say whether it ran; with each account's starting
   data length at its header + 4, they are now a documented, tested,
   stable interface for libraries (LANGUAGE.md, "For libraries").
+- `List<T, N>` fields: a `u32` length and N slots in place, for account
+  data of a fixed size that holds a varying number of integers, `bool`s,
+  `Pubkey`s or structs. `len`, `capacity`, `is_empty`, `is_full`, `l[i]`
+  (read, write, compound), `get`, `set`, `push`, `push_zeroed`, `pop`,
+  `swap_remove`, `clear`, `contains`, `as_slice`; every index is checked
+  against the length, and a stored length past the capacity (bad data)
+  stops the program before any read. Changing a list needs a `&mut`.
+  Written in Rattle by the compiler, so the interpreter runs the same
+  code. Tested in the VM: layout, `#[realloc]`, a full list, an index
+  past the length, a corrupt length.
+- Structs held in place: a field `S`, `[S; N]` (a bounds-checked slice
+  of `&S`, `&mut` through a `&mut`) and `[Pubkey; N]`; a parameter
+  `&[S; N]`, `&[S]` or `&mut [S]` takes such a slice. A struct that holds
+  itself, or one with a reference field, is refused. Argument structs
+  and events refuse these fields.
+- Fixed: the type of a block's value now sees the block's own `let`s, so
+  a compound assignment whose right side is an `if let` or a block that
+  binds a struct reference compiles (it was typed as `u8`).
 
 ### Tests
 - The differential test counts a VM run that used all its compute units
   as out of compute even when the log limit dropped the runtime's
   message (it had reported a difference); the case that showed it is
   now a test.
+- The differential generator makes `List`s of integers and of structs,
+  and structs held in place (one, arrays, lists), read and changed
+  through every method, safely and not; 2 x 100k cases, 0 differ.
 
 ### IDL
 - The new arguments in both formats: `pubkey`, `{ "bytes": N }`,
@@ -76,6 +97,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   for argument structs. `scripts/anchor-idl-check` encodes an
   instruction with each kind with Anchor's coder and checks it against
   the `borsh` crate's bytes, which the program decodes.
+- Account fields that hold structs in place or `List`s: `{ "defined":
+  S }`, `{ "array": [{ "defined": S }, N] }`, `{ "list": [T, N] }`, and
+  a `layouts` section with each held struct's layout. Anchor's format
+  has a `bytemuck` type for each held struct, and splits a list `x` into
+  `x_len`, padding and `x: [T; N]`; each type's fields add up to its
+  size (tested).
 
 ### Optimizer
 - A product of two u128 values that are each a cast from an unsigned

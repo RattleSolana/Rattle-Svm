@@ -89,11 +89,17 @@ enum Ty {
     Ref(usize),
 }
 
-/// A generated struct's field: an integer or `bool`, or an array of one.
+/// A generated struct's field: an integer or `bool`, an array or a
+/// `List` of them, or an earlier struct held in place: one, an array of
+/// them, or a `List` of them.
 #[derive(Clone, Copy)]
 enum Fld {
     Scalar(Ty),
     Array(Ty, u64),
+    List(Ty, u64),
+    Embed(usize),
+    Structs(usize, u64),
+    Lists(usize, u64),
 }
 
 const INTS: [Ty; 5] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128];
@@ -536,24 +542,95 @@ impl Gen {
         if ty == Ty::U64 && self.rng.chance(10) {
             return Some(format!("S{i}::SIZE"));
         }
-        let mut options = Vec::new();
-        for (k, f) in self.structs[i].clone().iter().enumerate() {
-            match *f {
-                Fld::Scalar(t) if t == ty => options.push(format!("f{k}")),
-                Fld::Array(t, n) if t == ty => {
-                    let idx = self.index(n);
-                    options.push(format!("f{k}[{idx}]"));
-                }
-                Fld::Array(_, _) if ty == Ty::U64 => options.push(format!("f{k}.len()")),
-                _ => {}
-            }
+        let read = self.read_in(i, ty, 0)?;
+        let base = self.struct_ref(i);
+        Some(read.replace("@B", &base))
+    }
+
+    /// Whether field `f` can give a `ty`, at most `2 - depth` structs down.
+    fn yields(&self, f: Fld, ty: Ty, depth: u32) -> bool {
+        let inner = |j: usize| depth < 2 && self.structs[j].iter().any(|g| self.yields(*g, ty, depth + 1));
+        match f {
+            Fld::Scalar(t) => t == ty,
+            Fld::Array(t, _) => t == ty || ty == Ty::U64,
+            Fld::List(t, _) => t == ty || ty == Ty::U64 || ty == Ty::Bool,
+            Fld::Embed(j) => inner(j),
+            Fld::Structs(j, _) | Fld::Lists(j, _) => ty == Ty::U64 || inner(j),
         }
-        if options.is_empty() {
+    }
+
+    /// A read of a `ty` within struct `i`, as Rattle with `@B` where the
+    /// reference to the struct goes.
+    fn read_in(&mut self, i: usize, ty: Ty, depth: u32) -> Option<String> {
+        let fields = self.structs[i].clone();
+        let ks: Vec<usize> = (0..fields.len()).filter(|&k| self.yields(fields[k], ty, depth)).collect();
+        if ks.is_empty() {
             return None;
         }
-        let field = self.rng.pick(&options).clone();
-        let base = self.struct_ref(i);
-        Some(format!("{base}.{field}"))
+        let k = *self.rng.pick(&ks);
+        let danger = self.danger;
+        Some(match fields[k] {
+            Fld::Scalar(_) => format!("@B.f{k}"),
+            Fld::Array(t, n) if t == ty && (ty != Ty::U64 || self.rng.chance(70)) => format!("@B.f{k}[{}]", self.index(n)),
+            Fld::Array(..) => format!("@B.f{k}.len()"),
+            Fld::List(t, n) => {
+                let opts = [t == ty, t == ty, ty == Ty::U64, ty == Ty::Bool, t == ty && ty != Ty::Bool];
+                let picks: Vec<usize> = (0..opts.len()).filter(|&o| opts[o]).collect();
+                match *self.rng.pick(&picks) {
+                    0 | 1 if self.rng.chance(danger) => format!("@B.f{k}[{}]", self.index(n)),
+                    0 => {
+                        let alt = self.expr(ty, 0, true);
+                        format!("@B.f{k}.get({}).unwrap_or({alt})", self.index(n))
+                    }
+                    1 => {
+                        let (e, alt) = (format!("el{}", self.rng.below(1_000_000)), self.expr(ty, 0, true));
+                        format!("(if let Some({e}) = @B.f{k}.get({}) {{ {e} }} else {{ {alt} }})", self.index(n))
+                    }
+                    2 => format!("@B.f{k}.{}()", self.rng.pick(&["len", "capacity", "len"])),
+                    3 => match self.rng.below(3) {
+                        0 => format!("@B.f{k}.is_empty()"),
+                        1 => format!("@B.f{k}.is_full()"),
+                        _ => {
+                            let v = self.expr(t, 0, true);
+                            format!("@B.f{k}.contains({v})")
+                        }
+                    },
+                    _ => {
+                        let alt = self.expr(ty, 0, true);
+                        format!("@B.f{k}.pop().unwrap_or({alt})")
+                    }
+                }
+            }
+            Fld::Embed(j) => self.read_in(j, ty, depth + 1)?.replace("@B", &format!("@B.f{k}")),
+            Fld::Structs(_, _) | Fld::Lists(_, _) if ty == Ty::U64 && (self.rng.chance(30) || !self.yields(fields[k], ty, 2)) => {
+                let inner = match fields[k] {
+                    Fld::Structs(j, _) | Fld::Lists(j, _) => j,
+                    _ => unreachable!(),
+                };
+                if depth < 2 && self.structs[inner].iter().any(|g| self.yields(*g, ty, depth + 1)) && self.rng.chance(50) {
+                    let sub = self.read_in(inner, ty, depth + 1)?;
+                    let n = match fields[k] {
+                        Fld::Structs(_, n) | Fld::Lists(_, n) => n,
+                        _ => unreachable!(),
+                    };
+                    return Some(sub.replace("@B", &format!("@B.f{k}[{}]", self.index(n))));
+                }
+                format!("@B.f{k}.len()")
+            }
+            Fld::Structs(j, n) => {
+                let sub = self.read_in(j, ty, depth + 1)?;
+                sub.replace("@B", &format!("@B.f{k}[{}]", self.index(n)))
+            }
+            Fld::Lists(j, n) => {
+                let sub = self.read_in(j, ty, depth + 1)?;
+                if self.rng.chance(danger) {
+                    sub.replace("@B", &format!("@B.f{k}[{}]", self.index(n)))
+                } else {
+                    let (e, alt) = (format!("el{}", self.rng.below(1_000_000)), self.expr(ty, 0, true));
+                    format!("(if let Some({e}) = @B.f{k}.get({}) {{ {} }} else {{ {alt} }})", self.index(n), sub.replace("@B", &e))
+                }
+            }
+        })
     }
 
     /// An index into an array of `n`: mostly in range, sometimes just past
@@ -598,22 +675,114 @@ impl Gen {
             return None;
         }
         let i = self.rng.below(self.structs.len() as u64) as usize;
-        let fields = self.structs[i].clone();
-        let k = self.rng.below(fields.len() as u64) as usize;
-        let (place, t) = match fields[k] {
-            Fld::Scalar(t) => (format!("f{k}"), t),
-            Fld::Array(t, n) => (format!("f{k}[{}]", self.index(n)), t),
-        };
+        let w = self.write_in(i, 0);
         let base = self.struct_ref(i);
+        Some(w.replace("@B", &base))
+    }
+
+    /// An assignment to `place`, of type `t`, sometimes compound.
+    fn assign(&mut self, place: &str, t: Ty) -> String {
         let depth = self.max_depth;
-        let k = place;
         if t != Ty::Bool && !matches!(t, Ty::Ref(_)) && self.rng.chance(40) {
             let op = *self.rng.pick(&["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]);
             let value = self.ticked(t, depth);
-            Some(format!("{base}.{k} {op} {value};"))
+            format!("{place} {op} {value};")
         } else {
             let value = self.expr(t, depth, true);
-            Some(format!("{base}.{k} = {value};"))
+            format!("{place} = {value};")
+        }
+    }
+
+    /// A statement that changes struct `i`, with `@B` for its reference.
+    fn write_in(&mut self, i: usize, depth: u32) -> String {
+        let fields = self.structs[i].clone();
+        let k = self.rng.below(fields.len() as u64) as usize;
+        let danger = self.danger;
+        match fields[k] {
+            Fld::Scalar(t) => self.assign(&format!("@B.f{k}"), t),
+            Fld::Array(t, n) => {
+                let idx = self.index(n);
+                self.assign(&format!("@B.f{k}[{idx}]"), t)
+            }
+            Fld::List(t, n) => {
+                let l = format!("@B.f{k}");
+                match self.rng.below(8) {
+                    0 | 1 if self.rng.chance(danger) => {
+                        let v = self.expr(t, self.max_depth, true);
+                        format!("{l}.push({v});")
+                    }
+                    0 | 1 => {
+                        let v = self.expr(t, self.max_depth, true);
+                        format!("if !{l}.is_full() {{ {l}.push({v}); }}")
+                    }
+                    2 => format!("{l}.pop();"),
+                    3 if self.rng.chance(30) => format!("{l}.clear();"),
+                    3 | 4 if self.rng.chance(danger) => {
+                        let idx = self.index(n);
+                        self.assign(&format!("{l}[{idx}]"), t)
+                    }
+                    3 | 4 => {
+                        let idx = self.index(n);
+                        let a = self.assign(&format!("{l}[{idx}]"), t);
+                        format!("if {idx} < {l}.len() {{ {a} }}")
+                    }
+                    5 => {
+                        let (idx, v) = (self.index(n), self.expr(t, self.max_depth, true));
+                        if self.rng.chance(danger) {
+                            format!("{l}.set({idx}, {v});")
+                        } else {
+                            format!("if {idx} < {l}.len() {{ {l}.set({idx}, {v}); }}")
+                        }
+                    }
+                    6 => {
+                        let idx = self.index(n);
+                        if self.rng.chance(danger) {
+                            format!("{l}.swap_remove({idx});")
+                        } else {
+                            format!("if {idx} < {l}.len() {{ {l}.swap_remove({idx}); }}")
+                        }
+                    }
+                    _ => {
+                        let v = self.expr(t, self.max_depth, true);
+                        format!("if !{l}.is_full() {{ {l}.push({v}); }}")
+                    }
+                }
+            }
+            Fld::Embed(j) if depth < 2 => self.write_in(j, depth + 1).replace("@B", &format!("@B.f{k}")),
+            Fld::Structs(j, n) if depth < 2 => {
+                let idx = self.index(n);
+                self.write_in(j, depth + 1).replace("@B", &format!("@B.f{k}[{idx}]"))
+            }
+            Fld::Lists(j, n) if depth < 2 => {
+                let l = format!("@B.f{k}");
+                match self.rng.below(6) {
+                    0 if self.rng.chance(danger) => format!("{l}.push_zeroed();"),
+                    0 => format!("if !{l}.is_full() {{ {l}.push_zeroed(); }}"),
+                    1 => format!("{l}.pop();"),
+                    2 => {
+                        let idx = self.index(n);
+                        if self.rng.chance(danger) {
+                            format!("{l}.swap_remove({idx});")
+                        } else {
+                            format!("if {idx} < {l}.len() {{ {l}.swap_remove({idx}); }}")
+                        }
+                    }
+                    3 if !self.rng.chance(danger) => {
+                        let sub = self.write_in(j, depth + 1).replace("@B", "@E");
+                        format!("if !{l}.is_full() {{ let e = {l}.push_zeroed(); {} }}", sub.replace("@E", "e"))
+                    }
+                    _ => {
+                        let idx = self.index(n);
+                        let sub = self.write_in(j, depth + 1).replace("@B", &format!("{l}[{idx}]"));
+                        if self.rng.chance(danger) {
+                            sub
+                        } else {
+                            format!("if {idx} < {l}.len() {{ {sub} }}")
+                        }
+                    }
+                }
+            }
+            _ => format!("@B.f{k}.len();"),
         }
     }
 
@@ -1494,12 +1663,23 @@ fn generate(seed: u64) -> String {
         }
     }
     // Structs over the heap, which the program also reads and writes raw.
+    // Which structs hold no reference, so others can hold them in place.
+    let mut holdable: Vec<usize> = Vec::new();
     for i in 0..g.rng.below(3) {
         let packed = g.rng.chance(25);
         let mut fields = Vec::new();
         let mut text = format!("{}\nstruct S{i} {{\n", if packed { "#[repr(C, packed)]" } else { "#[repr(C)]" });
         for k in 0..1 + g.rng.below(6) {
-            let f = if i > 0 && g.rng.chance(15) {
+            let f = if !holdable.is_empty() && g.rng.chance(35) {
+                let j = *g.rng.pick(&holdable);
+                match g.rng.below(3) {
+                    0 => Fld::Embed(j),
+                    1 => Fld::Structs(j, 1 + g.rng.below(3)),
+                    _ => Fld::Lists(j, 1 + g.rng.below(4)),
+                }
+            } else if g.rng.chance(12) {
+                Fld::List(g.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]), 1 + g.rng.below(5))
+            } else if i > 0 && g.rng.chance(15) {
                 // A reference to an earlier struct.
                 Fld::Scalar(Ty::Ref(g.rng.below(i) as usize))
             } else if g.rng.chance(20) {
@@ -1512,12 +1692,19 @@ fn generate(seed: u64) -> String {
             let ty = match f {
                 Fld::Scalar(t) => t.name().to_string(),
                 Fld::Array(t, n) => format!("[{}; {n}]", t.name()),
+                Fld::List(t, n) => format!("List<{}, {n}>", t.name()),
+                Fld::Embed(j) => format!("S{j}"),
+                Fld::Structs(j, n) => format!("[S{j}; {n}]"),
+                Fld::Lists(j, n) => format!("List<S{j}, {n}>"),
             };
             text.push_str(&format!("    f{k}: {ty},\n"));
             fields.push(f);
         }
         text.push_str("}\n\n");
         g.out.push_str(&text);
+        if !fields.iter().any(|f| matches!(f, Fld::Scalar(Ty::Ref(_)))) {
+            holdable.push(i as usize);
+        }
         g.structs.push(fields);
     }
     let helpers = g.rng.below(4);
@@ -1771,6 +1958,17 @@ fn the_generator_covers_its_constructs() {
         ".unwrap_or(",
         "if let Some(x)",
         "::slice_at(",
+        ": List<u",
+        ": List<S0, ",
+        ": [S0; ",
+        ": S0,",
+        ".push_zeroed()",
+        ".swap_remove(",
+        ".is_full()",
+        ".contains(",
+        ".pop()",
+        ".get(",
+        ".capacity()",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }

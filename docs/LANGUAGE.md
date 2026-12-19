@@ -436,9 +436,9 @@ fn entrypoint() -> u64 {
 }
 ```
 
-There are no references to arrays or slices of structs (`&[S; N]`,
-`&[S]`): the error says to reach element `i` as
-`S::at(base + i * S::SIZE)`.
+A parameter `&[S; N]` or `&[S]` of structs is a slice of them (see
+[Slices](#slices)), which an array field `[S; N]` passes as it is; of
+integers, `&[u64; N]` isn't anything, and the error says what to write.
 
 ### Tuples
 
@@ -544,8 +544,11 @@ makes one over memory you have checked, and stops the program with
 `slice too long` if `len` elements past `address` would run past the end
 of the address space. `s[i]` reads element `i` after checking it is
 below `s.len()` (`index out of bounds` otherwise), `s.is_empty()` says
-whether there are none, and `s.as_ptr()` is the address. Slices are read
-only.
+whether there are none, and `s.as_ptr()` is the address. A slice's
+elements can't be assigned; a struct element of a `&mut [S]` (from an
+array field `[S; N]` or a `List<S, N>` reached through a `&mut`, or a
+parameter declared `&mut [S]` or `&mut [S; N]`) is a `&mut S`, so its
+fields can.
 
 ```rust
 use sol::*;
@@ -603,7 +606,10 @@ fn entrypoint() -> u64 {
 }
 ```
 
-- Fields are integers, `bool`, arrays of either (`[u64; 8]`), or a reference to another
+- Fields are integers, `bool`, arrays of either (`[u64; 8]`), `Pubkey`
+  and arrays of them, another struct held in place (`S`, `[S; N]`; see
+  [Structs inside structs](#structs-inside-structs)), a `List<T, N>`
+  (see [Lists](#lists)), or a reference to another
   struct, `&S` or `&mut S` (8 bytes: its address). Reading a reference
   field gives a reference you can read fields through, so
   `pair.left.balance` works; writing through a `&S` field is an error, as
@@ -675,8 +681,10 @@ fn entrypoint() -> u64 {
 **Layout** is that of `#[repr(C)]` on sBPF: fields in order, each at the
 next offset that is a multiple of its alignment, and the size rounded up to
 the largest alignment. A field's alignment is its size, at most 8 (so a
-`u128` aligns to 8, as on sBPF); a `bool` aligns to 1, and an array as its
-element.
+`u128` aligns to 8, as on sBPF); a `bool` aligns to 1, an array as its
+element, a `Pubkey` to 1, a struct held in place as its largest field
+(1 when packed), and a `List` as its length, 4, or its element when
+that is more.
 `#[repr(C, packed)]` leaves no padding. Without a `repr` attribute
 rattlec uses the `#[repr(C)]` layout; write it, since Rust would
 otherwise be free to reorder the fields. Solana's own account header has
@@ -711,6 +719,139 @@ fn entrypoint() -> u64 {
     c.total
 }
 ```
+
+### Structs inside structs
+
+A field can hold another struct in place, its bytes inside the outer
+struct's: one (`head: Order`), or an array of them (`levels: [Order; 8]`),
+as Anchor's `zero_copy` accounts and `bytemuck` structs do. `r.head` is a
+reference to the inner struct (a `&mut Order` when `r` is a `&mut`), so
+`r.head.price = 5` writes through it. `r.levels` is a slice of
+`&Order`s (`&mut` through a `&mut`): `r.levels[i]` checks `i` against N,
+`r.levels.len()` is N, and the slice can be passed to a parameter
+`&[Order]` or `&[Order; N]`. `[Pubkey; N]` is a slice of N 32-byte
+addresses, each a `&[u8]`.
+
+A struct can't hold itself, or one that holds it, which would have no
+end; nor one with a reference field, whose address would mean nothing
+in account data.
+
+```rust
+use sol::*;
+
+#[repr(C)]
+struct Order { price: u64, size: u32, bid: bool }
+
+#[repr(C)]
+struct Market { admins: [Pubkey; 2], best: Order, levels: [Order; 4] }
+
+fn total(levels: &[Order]) -> u64 {
+    let mut sum = 0;
+    for i in 0..levels.len() {
+        sum += levels[i].price * levels[i].size as u64;
+    }
+    sum
+}
+
+fn entrypoint() -> u64 {
+    let m = Market::at(0x3_0000_0000);
+    m.levels[1].price = 7;
+    m.levels[1].size = 3;
+    m.best.price = m.levels[1].price;
+    log_u64(total(m.levels), m.best.price, m.admins.len(), Market::SIZE, Order::SIZE);
+    0
+}
+```
+
+```rust,compile_fail
+// error: `Node` holds itself, so it would have no end
+#[repr(C)]
+struct Node { value: u64, next: Node }
+
+fn entrypoint() -> u64 {
+    0
+}
+```
+
+### Lists
+
+`List<T, N>` is a vector with room for N elements, kept in place in a
+struct: a `u32` length, then N slots of `T` (at `T`'s alignment, so a
+`List<u64, N>` has 4 bytes of padding after its length). `T` is an
+integer, `bool`, `Pubkey` or a struct with no references. Its size is
+fixed, so an account that holds one is the same size however many
+elements it has: room for the most it will hold is paid for once.
+
+| Method | Does |
+|---|---|
+| `l.len()`, `l.capacity()` | the length; N |
+| `l.is_empty()`, `l.is_full()` | whether the length is 0; N |
+| `l[i]`, `l[i] = v`, `l[i] += v` | element `i`, checked against the length (`index out of bounds`) |
+| `l.get(i)` | `Some(element)` when `i` is below the length, else `None` |
+| `l.set(i, v)` | `l[i] = v` |
+| `l.push(v)` | adds `v` at the end (`the `List` is full` when it is) |
+| `l.push_zeroed()` | adds a zeroed element and gives it, a `&mut S` for a struct list, to fill in |
+| `l.pop()` | removes the last element and gives `Some` of it, or `None` when empty |
+| `l.swap_remove(i)` | removes element `i`, moving the last into its place (gives it for integers) |
+| `l.clear()` | sets the length to 0 |
+| `l.contains(v)` | whether an element equals `v` (integers, `bool`s, `Pubkey`s) |
+| `l.as_slice()` | the elements as a `&[T]` of the length |
+
+A struct element is a reference into the list, as an element of `[S; N]`
+is; `pop` gives a reference to the slot it vacated, which the next
+`push` overwrites. The methods that change a list need it through a
+`&mut`. Each method first checks the stored length against N, so a list
+whose length is past its capacity, which only bad data (an account
+written by another program, say) can hold, stops the program with
+``a `List`'s length is past its capacity`` instead of reading past it.
+
+```rust
+use sol::*;
+
+#[repr(C)]
+struct Order { price: u64, size: u32 }
+
+#[repr(C)]
+struct Book { orders: List<Order, 8>, makers: List<Pubkey, 4> }
+
+#[accounts]
+struct Place {
+    #[signer]
+    user: Account,
+    #[writable]
+    book: Account<Book>,
+}
+
+#[instruction(0)]
+fn place(a: &Place, price: u64, size: u32) -> u64 {
+    let o = a.book.orders.push_zeroed();
+    o.price = price;
+    o.size = size;
+    if !a.book.makers.contains(a.user.key) && !a.book.makers.is_full() {
+        a.book.makers.push(a.user.key);
+    }
+    log_u64(a.book.orders.len(), a.book.makers.len(), Book::SIZE, 0, 0);
+    0
+}
+```
+
+```rust,compile_fail
+// error: `push` changes the list, which needs it reached through a `&mut`
+#[repr(C)]
+struct Book { prices: List<u64, 8> }
+
+fn add(b: &Book, p: u64) {
+    b.prices.push(p);
+}
+
+fn entrypoint() -> u64 {
+    0
+}
+```
+
+An `#[instruction]`'s struct argument can't hold a `List` or a struct in
+place (its bytes are Borsh's, packed); pass a `Vec` instead. The IDL
+describes both (docs/IDL.md: `{ "list": [T, N] }` and `layouts`).
 
 ## Enums and match
 
@@ -1673,8 +1814,8 @@ fn entrypoint() -> u64 {
 }
 ```
 
-Also not supported yet: structs by value (a field can hold a
-reference to one), enum variants with data, arrays of other than integers
-and `bool`s or passed as values, tuples as parameters or fields, closures, traits, generics, `pub(crate)` and other restricted
+Also not supported yet: structs by value (a field can hold one in place,
+or a reference to one), enum variants with data, local arrays of other
+than integers and `bool`s, arrays passed as values, tuples as parameters or fields, closures, traits, generics, `pub(crate)` and other restricted
 visibility, re-exports with `pub use`, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

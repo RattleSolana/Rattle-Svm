@@ -984,6 +984,10 @@ impl Decoder<'_> {
             if matches!(f.ty, crate::ast::FieldTy::Scalar(Type::Struct(..))) {
                 return Err(Error::at(self.pos, format!("`{}`: `{name}.{}` is a reference, which an argument can't hold", self.ins, f.name)));
             }
+            if matches!(f.ty, crate::ast::FieldTy::List(..)) || f.ty.held_struct().is_some() {
+                return Err(Error::at(self.pos, format!("`{}`: `{name}.{}` is a `{}`, which an argument can't hold", self.ins, f.name, f.ty.written()))
+                    .help("an argument struct holds integers, `bool`s, `Pubkey`s and arrays of them; pass a `Vec` or more arguments instead"));
+            }
             n += f.ty.size();
         }
         Ok(n)
@@ -1410,6 +1414,20 @@ fn json_type(t: crate::ast::FieldTy) -> String {
         FieldTy::Array(t, n) => format!("{{ \"array\": [{}, {n}] }}", json_str(t.name())),
         FieldTy::Scalar(Type::Struct(s, _)) => format!("{{ \"ref\": {} }}", json_str(s.rsplit("::").next().unwrap_or(s))),
         FieldTy::Scalar(t) => json_str(t.name()),
+        FieldTy::Keys(n) => format!("{{ \"array\": [\"pubkey\", {n}] }}"),
+        FieldTy::Structs(t, n, ..) => format!("{{ \"array\": [{}, {n}] }}", element_json(t)),
+        FieldTy::Embed(t, ..) => element_json(t),
+        FieldTy::List(t, n, ..) => format!("{{ \"list\": [{}, {n}] }}", element_json(t)),
+    }
+}
+
+/// What a struct holds in place, an array's or a list's element, as the
+/// IDL writes it: `"u64"`, `"pubkey"`, `{ "defined": "S" }`.
+fn element_json(t: Type) -> String {
+    match t {
+        Type::Struct(s, _) => format!("{{ \"defined\": {} }}", json_str(s.rsplit("::").next().unwrap_or(s))),
+        Type::Bytes => "\"pubkey\"".to_string(),
+        t => json_str(t.name()),
     }
 }
 
@@ -1937,6 +1955,49 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         out.push_str("\n      ]\n    }");
     }
     out.push_str(if data_types.is_empty() { "],\n" } else { "\n  ],\n" });
+    // The structs account data holds in place (`[S; N]`, `List<S, N>`, a
+    // field `S`), each once, with their `#[repr(C)]` layouts.
+    let mut held: Vec<&crate::ast::StructDef> = Vec::new();
+    let mut todo: Vec<&crate::ast::StructDef> = data_types.iter().filter_map(|(d, _)| {
+        program.items.iter().find_map(|i| match i {
+            Item::Struct(s) if s.name == *d => Some(s),
+            _ => None,
+        }).or_else(|| find(d))
+    }).collect();
+    while let Some(s) = todo.pop() {
+        for f in &s.fields {
+            let Some(name) = f.ty.held_struct() else { continue };
+            if held.iter().any(|h| h.name == name) {
+                continue;
+            }
+            if let Some(h) = program.items.iter().find_map(|i| match i {
+                Item::Struct(s) if s.name == name => Some(s),
+                _ => None,
+            }) {
+                held.push(h);
+                todo.push(h);
+            }
+        }
+    }
+    held.sort_by(|a, b| a.name.cmp(&b.name));
+    out.push_str("  \"layouts\": [");
+    for (k, s) in held.iter().enumerate() {
+        out.push_str(if k == 0 { "\n" } else { ",\n" });
+        let layout = s.layout();
+        let fields: Vec<String> = layout.fields.iter().map(|(fname, off, ft)| {
+            let pubkey = s.fields.iter().any(|f| &f.name == fname && f.pubkey);
+            let ty = if pubkey { json_str("pubkey") } else { json_type(*ft) };
+            format!("{{ \"name\": {}, \"type\": {ty}, \"offset\": {off} }}", json_str(fname))
+        }).collect();
+        out.push_str(&format!(
+            "    {{ \"name\": {}, \"size\": {}, \"align\": {}, \"fields\": [{}] }}",
+            json_str(s.name.rsplit("::").next().unwrap_or(&s.name)),
+            layout.size,
+            layout.align,
+            fields.join(", ")
+        ));
+    }
+    out.push_str(if held.is_empty() { "],\n" } else { "\n  ],\n" });
     out.push_str("  \"events\": [");
     let events: Vec<&crate::ast::StructDef> = program.items.iter().filter_map(|i| match i {
         Item::Struct(s) if program.items.iter().any(|g| matches!(g, Item::Fn(f) if f.name.strip_prefix(&s.name).is_some_and(|r| r.starts_with("__emit__")))) => Some(s),

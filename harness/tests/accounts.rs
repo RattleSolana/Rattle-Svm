@@ -1002,3 +1002,101 @@ fn f(a: &A) -> u64 {
     let plain = "use sol::*;\nfn entrypoint(input: u64) -> u64 {\n    if generated_loading() { 5 } else { walk_table() - 0x3_0000_7df0 }\n}\n";
     assert_eq!(run_with(plain, &[other]), 0);
 }
+
+/// `List<T, N>` and `[S; N]` in account data, in the VM: a little order
+/// book. Each method keeps the length within the capacity, and an account
+/// whose stored length is past it (which only bad data can hold) stops the
+/// program instead of reading past the list.
+#[test]
+fn lists_and_arrays_of_structs_in_account_data() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Order { price: u64, size: u32, side: bool }
+#[repr(C)]
+struct Book { admin: Pubkey, orders: List<Order, 4>, makers: List<Pubkey, 4>, best: [Order; 2] }
+#[accounts]
+struct Use {
+    #[signer] #[writable] user: Account,
+    #[writable] #[realloc(space = 8 + Book::SIZE + 64, payer = user, zero)] book: Account<Book>,
+    #[address("11111111111111111111111111111111")] system: Account,
+}
+#[instruction(0)]
+fn place(a: &Use, price: u64, size: u32) -> u64 {
+    let o = a.book.orders.push_zeroed();
+    o.price = price;
+    o.size = size;
+    o.side = true;
+    if !a.book.makers.contains(a.user.key) {
+        a.book.makers.push(a.user.key);
+    }
+    if price > a.book.best[0].price {
+        a.book.best[1].price = a.book.best[0].price;
+        a.book.best[0].price = price;
+    }
+    0
+}
+#[instruction(1)]
+fn cancel(a: &Use, i: u64) -> u64 {
+    a.book.orders.swap_remove(i);
+    0
+}
+#[instruction(2)]
+fn total(a: &Use, i: u64) -> u64 {
+    let s = a.book.orders.as_slice();
+    let mut sum = 0;
+    for k in 0..s.len() {
+        sum += s[k].price;
+    }
+    sum + a.book.orders[i].size as u64
+}
+"#;
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
+    let user = s.user.pubkey();
+    let book = Address::new_unique();
+    // `#[realloc]` grows it 64 bytes past the `Book`, zeroed.
+    let mut data = vec![0u8; 8 + 272];
+    data[..8].copy_from_slice(&rattlec::accounts::discriminator("Book").to_le_bytes());
+    s.svm.set_account(book, Account { lamports: 1_000_000_000, data, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    let metas = || vec![AccountMeta::new(user, true), AccountMeta::new(book, false), AccountMeta::new_readonly(Address::default(), false)];
+    let place = |p: u64, n: u32| [vec![0u8], p.to_le_bytes().to_vec(), n.to_le_bytes().to_vec()].concat();
+    let arg = |tag: u8, i: u64| [vec![tag], i.to_le_bytes().to_vec()].concat();
+    for (p, n) in [(10, 1), (30, 2), (20, 3)] {
+        send(&mut s, metas(), place(p, n)).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    }
+    // Book: admin 0..32, orders (len at 32, items at 40, 16 bytes each),
+    // makers (len at 104, items at 108), best at 240; 272 bytes.
+    let d = s.svm.get_account(&book).unwrap().data;
+    assert_eq!(d.len(), 8 + 272 + 64);
+    let u32_at = |d: &[u8], o: usize| u32::from_le_bytes(d[8 + o..12 + o].try_into().unwrap());
+    let u64_at = |d: &[u8], o: usize| u64::from_le_bytes(d[8 + o..16 + o].try_into().unwrap());
+    assert_eq!(u32_at(&d, 32), 3);
+    assert_eq!([u64_at(&d, 40), u64_at(&d, 56), u64_at(&d, 72)], [10, 30, 20]);
+    assert_eq!([u32_at(&d, 48), u32_at(&d, 64), u32_at(&d, 80)], [1, 2, 3]);
+    assert_eq!(d[8 + 52], 1);
+    assert_eq!(u32_at(&d, 104), 1);
+    assert_eq!(&d[8 + 108..8 + 140], user.as_ref());
+    assert_eq!([u64_at(&d, 240), u64_at(&d, 256)], [30, 10]);
+    // swap_remove(0): the last order takes its place.
+    send(&mut s, metas(), arg(1, 0)).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    let d = s.svm.get_account(&book).unwrap().data;
+    assert_eq!(u32_at(&d, 32), 2);
+    assert_eq!([u64_at(&d, 40), u64_at(&d, 56)], [20, 30]);
+    let fails = |s: &mut Setup, data: Vec<u8>, why: &str| {
+        let (_, logs) = send(s, metas(), data).expect_err(why);
+        assert!(logs.iter().any(|l| l.contains(why)), "{why}: {logs:#?}");
+    };
+    fails(&mut s, arg(2, 2), "index out of bounds");
+    fails(&mut s, arg(1, 2), "index out of bounds");
+    send(&mut s, metas(), place(1, 1)).unwrap();
+    send(&mut s, metas(), place(2, 2)).unwrap();
+    fails(&mut s, place(3, 3), "the `List` is full");
+    // A stored length past the capacity: every use stops.
+    let mut acc = s.svm.get_account(&book).unwrap();
+    acc.data[8 + 32..8 + 36].copy_from_slice(&5u32.to_le_bytes());
+    s.svm.set_account(book, acc).unwrap();
+    for data in [arg(2, 0), arg(1, 0), place(4, 4)] {
+        fails(&mut s, data, "a `List`'s length is past its capacity");
+    }
+}
