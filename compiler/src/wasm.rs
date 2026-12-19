@@ -11,7 +11,8 @@
 //!    | .so bytes | asm listing (UTF-8) | error text (UTF-8)
 //!    ```
 //!
-//!    An error's text starts with `line:col: `.
+//!    An error's text starts with `line:col: ` and goes on with the source
+//!    line, a caret under the column, and a suggestion if there is one.
 //! 3. `dealloc(ptr, len)` frees the source buffer. The result stays valid
 //!    until the next `compile`.
 //!
@@ -51,7 +52,7 @@ pub unsafe extern "C" fn compile(ptr: *const u8, len: usize) -> *const u8 {
     let src = std::slice::from_raw_parts(ptr, len);
     let result = match std::str::from_utf8(src) {
         Err(_) => Err("1:1: source is not valid UTF-8".to_string()),
-        Ok(src) => crate::compile_to_output(src).map_err(|e| e.to_string()),
+        Ok(src) => crate::compile_to_output(src).map_err(|e| e.render()),
     };
     finish(result)
 }
@@ -91,7 +92,7 @@ pub unsafe extern "C" fn compile_files(ptr: *const u8, len: usize) -> *const u8 
         None => Err("1:1: malformed file list (or a file that is not valid UTF-8)".to_string()),
         Some(files) => {
             let mut read = |name: &str| files.iter().find(|f| f.0 == name).map(|f| f.1.clone());
-            crate::compile_files(&files[0].0, &files[0].1, &mut read, crate::Options::default()).map_err(|e| e.to_string())
+            crate::compile_files(&files[0].0, &files[0].1, &mut read, crate::Options::default()).map_err(|e| e.render())
         }
     };
     finish(result)

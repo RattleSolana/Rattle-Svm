@@ -49,6 +49,12 @@ the first release is tagged.
   `compileFiles(root, files)`, for programs of several files; `compile`
   works as before.
 
+- Errors show the source line with a caret under the column, and suggest
+  fixes: the closest name for a misspelling (by edit distance), the `use`
+  a builtin needs, `let mut`, `==` for `=` in a condition, and other common
+  mistakes. The command line and the WebAssembly build give the same text,
+  and the playground shows it in full.
+
 ### Examples
 - `lib/cpi.rt` is a module that `cpi.rt` and `token.rt` import, instead of
   each carrying a copy of it.

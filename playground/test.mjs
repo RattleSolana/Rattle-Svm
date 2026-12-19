@@ -40,8 +40,12 @@ for (const file of readdirSync(join(root, "examples")).filter((f) => f.endsWith(
 
 // Errors come back with their position.
 const bad = compiler.compile("#[entrypoint]\nfn entrypoint() -> u64 {\n    1 +\n}\n");
-const errOk = !bad.ok && /^4:1: /.test(bad.error);
-console.log(`${errOk ? "ok  " : "FAIL"} errors carry line:col: ${bad.error}`);
+const errOk = !bad.ok && /^4:1: /.test(bad.error) && bad.error.includes("\n  |\n4 | }\n  | ^");
+console.log(`${errOk ? "ok  " : "FAIL"} errors carry line:col and the line, with a caret: ${bad.error.split("\n")[0]}`);
+const typo = compiler.compile("use sol::*;\nfn entrypoint() -> u64 {\n    let amount: u64 = 1;\n    ammount\n}\n");
+const typoOk = !typo.ok && typo.error.endsWith("^^^^^^^ did you mean `amount`?");
+console.log(`${typoOk ? "ok  " : "FAIL"} errors suggest names: ${typo.error.split("\n").pop()}`);
+if (!typoOk) failed++;
 if (!errOk) failed++;
 
 // The single-file and multi-file entry points agree, and an error in a

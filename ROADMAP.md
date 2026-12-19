@@ -34,8 +34,9 @@ of work from here. Each step lands with tests, in small commits.
 7. **Modules.** Done: `mod name;`, `#[path]`, inline modules and `use`
    with Rust's paths and visibility; `lib/cpi.rt` is a library the examples
    import; the playground's compiler takes several files.
-8. **Better errors.** The offending source line with the error underlined,
-   and suggestions; the same in the playground.
+8. **Better errors.** Done: the source line with a caret under the column,
+   suggestions for misspellings and common mistakes; the same text from the
+   command line, the WebAssembly build and the playground.
 9. **Releases.** Tagged versions with notes and prebuilt binaries.
 
 ## Later

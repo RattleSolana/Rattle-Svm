@@ -227,6 +227,25 @@ fn entrypoint() -> u64 {
 }
 ```
 
+## Errors
+
+An error names its place and shows it, with a suggestion when there is a
+likely one, on the command line and in the playground alike:
+
+```text
+examples/vault.rt:12:5: unknown name `ammount`
+   |
+12 |     ammount + fee
+   |     ^^^^^^^ did you mean `amount`?
+```
+
+Suggestions cover misspelt names (the closest variable, constant,
+function, builtin, field, method or module item), builtins used without
+`use sol::..`, assigning to a variable that isn't `mut`, `=` in a
+condition, a `;` after a function's last expression, `++`, signed and
+other unsupported types, `println!`-style macros, mixed integer types, and
+`fn main` without an entry point.
+
 ## Types
 
 | Type | Words | Values |

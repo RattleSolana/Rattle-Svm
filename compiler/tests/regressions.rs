@@ -149,3 +149,29 @@ fn modules_resolve_like_rust() {
     let e = err("m.rt", &[("m.rt", "mod a { pub fn f() -> u64 { 0 } }\nfn f() -> u64 { 1 }\nuse a::f;\nfn entrypoint() -> u64 { 0 }")]);
     assert!(e.contains("`f` is defined twice"), "{e}");
 }
+
+/// Errors show their line with a caret, and suggest a fix where they can.
+#[test]
+fn errors_show_the_line_and_suggest() {
+    let render = |src: &str| rattle_svm::compile(src).unwrap_err().render();
+    let e = render("fn entrypoint() -> u64 {\n    let amount: u64 = 5;\n    ammount + 1\n}");
+    assert_eq!(e, "3:5: unknown name `ammount`\n  |\n3 |     ammount + 1\n  |     ^^^^^^^ did you mean `amount`?");
+    let cases = [
+        ("fn entrypoint() -> u64 {\n    log(\"hi\");\n    0\n}", "add `use sol::log;`"),
+        ("use sol::*;\nfn entrypoint() -> u64 {\n    lgo(\"hi\");\n    0\n}", "did you mean `log`?"),
+        ("fn entrypoint() -> u64 {\n    let x: u64 = 1;\n    x = 2;\n    x\n}", "let mut x"),
+        ("fn entrypoint() -> u64 {\n    let x: i64 = 1;\n    0\n}", "use `u64`"),
+        ("fn entrypoint() -> u64 {\n    let mut i: u64 = 0;\n    i++;\n    i\n}", "write `x += 1`"),
+        ("fn f() -> u64 {\n    5;\n}\nfn entrypoint() -> u64 { f() }", "remove the `;`"),
+        ("fn main() -> u64 { 0 }", "rename `main`"),
+        ("fn entrypoint() -> u64 {\n    let a: u8 = 1;\n    if a = 1 { 0 } else { 1 }\n}", "write `==`"),
+        ("fn entrypoint() -> u64 {\n    println!(\"hi\");\n    0\n}", "sol::log"),
+        ("#[repr(C)] struct C { count: u64 }\nfn entrypoint() -> u64 {\n    C::at(0).cuont\n}", "did you mean `count`?"),
+        ("mod m { pub fn helper() -> u64 { 1 } }\nfn entrypoint() -> u64 {\n    m::helpr()\n}", "did you mean `helper`?"),
+    ];
+    for (src, want) in cases {
+        let e = render(src);
+        assert!(e.contains(want), "{src}\n---\n{e}");
+        assert!(e.contains('^') || !e.contains(" | "), "{e}");
+    }
+}

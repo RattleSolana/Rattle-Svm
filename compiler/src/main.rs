@@ -46,12 +46,10 @@ fn main() -> ExitCode {
     let mut read = |name: &str| std::fs::read_to_string(name).ok();
     let out = match rattle_svm::compile_files(input, &src, &mut read, options) {
         Ok(o) => o,
-        Err(e) if e.file.is_some() => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            eprintln!("{input}:{e}");
+        Err(mut e) => {
+            // Name the file, as `examples/x.rt:3:5: ...`.
+            e.file.get_or_insert_with(|| input.to_string());
+            eprintln!("{}", e.render());
             return ExitCode::FAILURE;
         }
     };

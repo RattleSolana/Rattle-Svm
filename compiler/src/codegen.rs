@@ -212,7 +212,10 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
     }
     let entry_name = entry_name
         .or_else(|| g.fns.contains_key("entrypoint").then(|| "entrypoint".to_string()))
-        .ok_or_else(|| Error::at(Pos::default(), "no entry point: mark a function `#[entrypoint]`"))?;
+        .ok_or_else(|| {
+            let e = Error::at(Pos::default(), "no entry point: mark a function `#[entrypoint]`");
+            if g.fns.contains_key("main") { e.help("Solana programs start at `entrypoint`: rename `main`, or mark it `#[entrypoint]`") } else { e }
+        })?;
 
     let mut functions = Vec::new();
     for item in &program.items {
@@ -471,7 +474,9 @@ impl Gen {
             return Err(Error::at(f.body.pos, format!("`{}` returns `{}` but its body gives `{}`", f.name, f.ret.name(), ty.name())));
         }
         if ty == Type::Unit && f.ret != Type::Unit && !ends_in_return(&f.body) {
-            return Err(Error::at(f.body.pos, format!("`{}` must return a `{}`", f.name, f.ret.name())));
+            let e = Error::at(f.body.pos, format!("`{}` must return a `{}`", f.name, f.ret.name()));
+            let semicolon = f.body.tail.is_none() && matches!(f.body.stmts.last(), Some(Stmt::Expr(_)));
+            return Err(if semicolon { e.help("remove the `;` after the last expression to return its value") } else { e });
         }
         self.emit(sbpf::EXIT, 0, 0, 0, 0);
         Ok(())
@@ -629,7 +634,8 @@ impl Gen {
                         return Ok(Type::U64);
                     }
                 }
-                Err(Error::at(pos, format!("unknown name `{}`", path.join("::"))))
+                let help = if path.len() == 1 { self.name_help(&path[0], false) } else { None };
+                Err(Error::at(pos, format!("unknown name `{}`", path.join("::"))).maybe_help(help))
             }
             ExprKind::Unary(op, x) => self.unary(*op, x, expected, pos),
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, expected, pos),
@@ -721,9 +727,19 @@ impl Gen {
 
     /// Evaluates a condition, which must be a `bool`, into r0.
     fn condition(&mut self, cond: &Expr) -> Result<(), Error> {
+        if matches!(cond.kind, ExprKind::Assign(_, None, _)) {
+            return Err(Error::at(cond.pos, "a condition must be a `bool`, not an assignment").help("`=` assigns; to compare, write `==`"));
+        }
         let t = self.expr(cond, Some(Type::Bool))?;
         if t != Type::Bool {
-            return Err(Error::at(cond.pos, format!("a condition must be a `bool`, not `{}`", t.name())));
+            let e = Error::at(cond.pos, format!("a condition must be a `bool`, not `{}`", t.name()));
+            return Err(if matches!(cond.kind, ExprKind::Assign(_, None, _)) {
+                e.help("`=` assigns; to compare, write `==`")
+            } else if t.is_int() {
+                e.help("compare it: `x != 0`")
+            } else {
+                e
+            });
         }
         Ok(())
     }
@@ -842,7 +858,8 @@ impl Gen {
                 return Err(Error::at(pos, "shifts need integers"));
             }
         } else if lt != rt || !(lt.is_int() || (bitwise && lt == Type::Bool)) {
-            return Err(Error::at(pos, format!("can't apply `{op:?}` to `{}` and `{}`", lt.name(), rt.name())));
+            return Err(Error::at(pos, format!("can't apply `{op:?}` to `{}` and `{}`", lt.name(), rt.name()))
+                .help(format!("convert one side with `as`, such as `x as {}`", if lt.bits() >= rt.bits() { lt.name() } else { rt.name() })));
         }
         self.arith(op, lt, pos);
         self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
@@ -927,10 +944,14 @@ impl Gen {
         };
         let local = match (path.len(), self.lookup(&path[0]).cloned()) {
             (1, Some(l)) => l,
-            _ => return Err(Error::at(pos, format!("unknown variable `{}`", path.join("::")))),
+            _ => {
+                let help = if path.len() == 1 { self.name_help(&path[0], false) } else { None };
+                return Err(Error::at(pos, format!("unknown variable `{}`", path.join("::"))).maybe_help(help));
+            }
         };
         if !local.mutable {
-            return Err(Error::at(pos, format!("`{}` is not `mut`", path[0])));
+            return Err(Error::at(pos, format!("`{}` is not `mut`", path[0]))
+                .help(format!("declare it `let mut {}` to change it (a parameter: copy it with `let mut {0} = {0};`)", path[0])));
         }
         match op {
             None => {
@@ -1019,13 +1040,15 @@ impl Gen {
         let is_builtin = (path.len() == 2 && path[0] == BUILTIN_MODULE)
             || (path.len() == 1 && self.imports.contains_key(name) && !self.fns.contains_key(name));
         if is_builtin {
-            let b = builtin(name).ok_or_else(|| Error::at(pos, format!("`{BUILTIN_MODULE}` has no `{name}`")))?;
+            let b = builtin(name).ok_or_else(|| {
+                Error::at(pos, format!("`{BUILTIN_MODULE}` has no `{name}`")).maybe_help(crate::error::did_you_mean(name, BUILTIN_NAMES))
+            })?;
             return self.call_builtin(b, args, pos);
         }
         if path.len() != 1 {
             return Err(Error::at(pos, format!("unknown function `{}`", path.join("::"))));
         }
-        let sig = self.fns.get(name).ok_or_else(|| Error::at(pos, format!("unknown function `{name}`")))?;
+        let sig = self.fns.get(name).ok_or_else(|| Error::at(pos, format!("unknown function `{name}`")).maybe_help(self.name_help(name, true)))?;
         let (params, ret) = (sig.params.clone(), sig.ret);
         if params.len() != args.len() {
             return Err(Error::at(pos, format!("`{name}` takes {} arguments but is given {}", params.len(), args.len())));
@@ -1166,8 +1189,30 @@ impl Gen {
                 self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
                 Ok(t)
             }
-            _ => Err(Error::at(pos, format!("method `{name}` is not supported yet"))),
+            _ => Err(Error::at(pos, format!("method `{name}` is not supported yet")).maybe_help(crate::error::did_you_mean(
+                name,
+                ["len", "as_ptr", "wrapping_add", "wrapping_sub", "wrapping_mul", "min", "max"],
+            ))),
         }
+    }
+}
+
+// ---------------------------------------------------------------- errors
+
+impl Gen {
+    /// A suggestion for an unknown name: the import a builtin needs, or the
+    /// closest name in scope.
+    fn name_help(&self, name: &str, call: bool) -> Option<String> {
+        if call && builtin(name).is_some() {
+            return Some(format!("`{name}` is a builtin: add `use {BUILTIN_MODULE}::{name};` or write `{BUILTIN_MODULE}::{name}`"));
+        }
+        let mut names: Vec<&str> = self.scopes.iter().flat_map(|s| s.keys().map(String::as_str)).collect();
+        names.extend(self.consts.keys().map(String::as_str));
+        if call {
+            names.extend(self.fns.keys().map(String::as_str));
+            names.extend(BUILTIN_NAMES);
+        }
+        crate::error::did_you_mean(name, names)
     }
 }
 
@@ -1195,7 +1240,10 @@ impl Gen {
             .iter()
             .find(|f| f.0 == name)
             .map(|f| (f.1, f.2))
-            .ok_or_else(|| Error::at(pos, format!("`{s}` has no field `{name}`")))
+            .ok_or_else(|| {
+                Error::at(pos, format!("`{s}` has no field `{name}`"))
+                    .maybe_help(crate::error::did_you_mean(name, layout.fields.iter().map(|f| f.0.as_str())))
+            })
     }
 
     /// `base.name`: reads the field into r0 (and r1).

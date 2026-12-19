@@ -69,12 +69,7 @@ pub fn compile_files(
     options: Options,
 ) -> Result<codegen::Output, Error> {
     let (program, files) = modules::load(root_name, root, read);
-    let name_file = |mut e: Error| {
-        if e.pos.file != 0 && e.file.is_none() {
-            e.file = files.names.get(e.pos.file as usize).cloned();
-        }
-        e
-    };
+    let name_file = |e: Error| modules::annotate(e, &files);
     let program = program?;
     let mut out = codegen::compile(&program).map_err(name_file)?;
     if options.optimize {

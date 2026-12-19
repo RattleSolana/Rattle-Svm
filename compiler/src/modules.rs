@@ -62,13 +62,21 @@ pub fn load(
     read: &mut dyn FnMut(&str) -> Option<String>,
 ) -> (Result<Program, Error>, Files) {
     let mut files = Files { names: vec![root_name.to_string()], sources: vec![root.to_string()] };
-    let result = load_in(&mut files, read).map_err(|mut e| {
-        if e.pos.file != 0 {
-            e.file = files.names.get(e.pos.file as usize).cloned();
-        }
-        e
-    });
+    let result = load_in(&mut files, read).map_err(|e| annotate(e, &files));
     (result, files)
+}
+
+/// Fills in an error's file name (outside the root file) and the text of
+/// its line, for `Error::render`.
+pub fn annotate(mut e: Error, files: &Files) -> Error {
+    let f = e.pos.file as usize;
+    if f != 0 && e.file.is_none() {
+        e.file = files.names.get(f).cloned();
+    }
+    if e.line_text.is_none() && e.pos.line > 0 {
+        e.line_text = files.sources.get(f).and_then(|s| s.lines().nth(e.pos.line as usize - 1)).map(str::to_string);
+    }
+    e
 }
 
 fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> Result<Program, Error> {
@@ -223,7 +231,14 @@ fn follow(modules: &[Module], scopes: &Scopes, from: usize, path: &[String], pos
             Some(p) => Target::Module(p, true),
             None => return Err(Error::at(pos, "the root file has no `super`")),
         },
-        name => scopes[from].get(name).cloned().ok_or_else(|| Error::at(pos, format!("unknown name `{name}`")))?,
+        name => scopes[from].get(name).cloned().ok_or_else(|| {
+            let e = Error::at(pos, format!("unknown name `{name}`"));
+            if BUILTIN_NAMES.contains(&name) {
+                e.help(format!("`{name}` is a builtin: add `use sol::{name};` to this module, or write `sol::{name}`"))
+            } else {
+                e.maybe_help(crate::error::did_you_mean(name, scopes[from].keys().map(String::as_str)))
+            }
+        })?,
     };
     for (k, seg) in path.iter().enumerate().skip(1) {
         let Target::Module(m, _) = at else {
@@ -240,7 +255,10 @@ fn follow(modules: &[Module], scopes: &Scopes, from: usize, path: &[String], pos
                     .defs
                     .get(seg)
                     .cloned()
-                    .ok_or_else(|| Error::at(pos, format!("module `{}` has no `{seg}`", name_of(modules, m))))?;
+                    .ok_or_else(|| {
+                        Error::at(pos, format!("module `{}` has no `{seg}`", name_of(modules, m)))
+                            .maybe_help(crate::error::did_you_mean(seg, modules[m].defs.keys().map(String::as_str)))
+                    })?;
                 if !visible(modules, &t, m, from) {
                     return Err(Error::at(pos, format!("`{seg}` is private to module `{}`; mark it `pub`", name_of(modules, m))));
                 }

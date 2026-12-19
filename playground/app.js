@@ -42,9 +42,11 @@ function compile() {
   } else {
     last = null;
     status.className = "status error";
-    status.textContent = `✕ ${r.error}`;
+    // The first line in the status; the whole error, with the source line,
+    // a caret under the column and any suggestion, where the listing goes.
+    status.textContent = `✕ ${r.error.split("\n")[0]}`;
     status.title = "Click to go to the error";
-    $("asm").textContent = "";
+    $("asm").textContent = r.error;
   }
   $("download").disabled = !r.ok;
   $("deploy").disabled = !r.ok || !wallet;

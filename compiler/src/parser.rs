@@ -102,7 +102,16 @@ impl Parser {
             Tok::Other(c) => format!("`{c}`"),
             Tok::Eof => "the end of the file".to_string(),
         };
-        Error::at(self.pos(), format!("expected {wanted}, found {found}"))
+        let e = Error::at(self.pos(), format!("expected {wanted}, found {found}"));
+        let prev = |k: usize| self.i.checked_sub(k).map(|i| &self.tokens[i].tok);
+        match (self.peek(), prev(1)) {
+            (Tok::Punct(p @ ("+" | "-" | ";" | ")")), Some(Tok::Punct(q @ ("+" | "-")))) if (*p == *q) || prev(2) == Some(&Tok::Punct(q)) => {
+                e.help(format!("Rattle has no `{q}{q}`; write `x {q}= 1`"))
+            }
+            (Tok::Eof, _) => e.help("a closing `}` or `)` may be missing"),
+            _ if wanted == "`;`" => e.help("end the previous statement with `;`"),
+            _ => e,
+        }
     }
 
     /// Skips a balanced group that starts at the current `(`, `[` or `{`, and
@@ -359,7 +368,16 @@ impl Parser {
             return Ok(Type::struct_ref(&inner, mutable));
         }
         let name = self.ident()?;
-        Type::from_name(&name).ok_or_else(|| Error::at(pos, format!("type `{name}` is not supported yet")))
+        Type::from_name(&name).ok_or_else(|| {
+            let e = Error::at(pos, format!("type `{name}` is not supported yet"));
+            match name.as_str() {
+                "usize" | "isize" => e.help("use `u64`, the machine word"),
+                "i8" | "i16" | "i32" | "i64" | "i128" => e.help(format!("signed integers aren't supported yet; use `u{}`", &name[1..])),
+                "String" => e.help("use `&str`"),
+                "Vec" | "Pubkey" => e.help("use `&[u8]`, or an address as a `u64`"),
+                _ => e.maybe_help(crate::error::did_you_mean(&name, ["u8", "u16", "u32", "u64", "u128", "bool"])),
+            }
+        })
     }
 
     fn block(&mut self) -> Result<Block, Error> {
@@ -613,7 +631,12 @@ impl Parser {
                         path.push(self.ident()?);
                     }
                     if self.is_punct("!") {
-                        return Err(Error::at(pos, format!("macro `{}!` is not supported", path.join("::"))));
+                        let e = Error::at(pos, format!("macro `{}!` is not supported", path.join("::")));
+                        return Err(match path.last().map(String::as_str) {
+                            Some("println" | "print" | "msg" | "eprintln") => e.help("log with `sol::log(\"..\")` or `sol::log_u64(..)`"),
+                            Some("panic" | "assert" | "require") => e.help("log a message and call `sol::abort()`, or return an error code"),
+                            _ => e,
+                        });
                     }
                     if self.is_punct("(") {
                         let args = self.args()?;
