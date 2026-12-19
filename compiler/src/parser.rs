@@ -158,7 +158,15 @@ fn stack_addresses(items: &[Item], made_at: &[Pos]) -> Option<Error> {
         if !(builtin || at) || made_at.contains(&e.pos) || found.is_some() {
             return;
         }
-        for a in args {
+        // The arguments that are addresses: a stored value, `memset`'s byte
+        // and a length are numbers, whatever they are.
+        let addresses: &[usize] = match name {
+            n if n.starts_with("load_") || n.starts_with("store_") => &[0],
+            "memcpy" | "memcmp" => &[0, 1],
+            "memset" | "at" | "slice_at" => &[0],
+            _ => &[0, 1, 2, 3, 4, 5, 6, 7],
+        };
+        for a in addresses.iter().filter_map(|&i| args.get(i)) {
             if let Some(v) = constant(a, &named, 0).filter(|v| (FROM..TO).contains(v)) {
                 found = Some(
                     Error::at(a.pos, format!("`{name}` is given {v:#x}, which is in the stack (0x2_0000_0000 up to 0x2_0004_0000), the compiler's own"))

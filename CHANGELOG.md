@@ -11,6 +11,9 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   an error. The stack is the compiler's own, and since the optimizer keeps
   more slots in registers a store there could be lost or change a local.
   A computed stack address stays undefined behaviour (documented). Tested.
+  Only arguments that are addresses are checked: a value stored, a length
+  or a byte that happens to be in that range is a number (found by the
+  differential test: `store_u64(heap, 8589934592)` was refused). Tested.
 - Audit of 482d38e, R2: a test that the optimizer's range analysis never
   removes a local array's index check while the index can be out of bounds
   (`harness/tests/bounds.rs`: eight programs over every byte of input,

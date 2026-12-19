@@ -951,6 +951,16 @@ fn a_constant_stack_address_is_refused() {
     // stack's frames, where nothing is mapped (it faults when run).
     rattlec::compile("use sol::*;\nfn entrypoint() -> u64 { store_u64(0x3_0000_0000, 1); load_u64(0x4_0000_0000) }").unwrap();
     rattlec::compile("use sol::*;\nfn entrypoint() -> u64 { store_u128(0x2_a737_ea27, 1); 0 }").unwrap();
+    // Only addresses are checked: a value, a byte or a length that happens
+    // to be in the stack's range is just a number.
+    for src in [
+        "use sol::*;\nfn entrypoint() -> u64 { store_u64(0x3_0000_0000 + 24, 8589934592u64); 0 }",
+        "use sol::*;\nfn entrypoint() -> u64 { store_u128(0x3_0000_0000, 0x2_0000_0010); 0 }",
+        "use sol::*;\nfn entrypoint() -> u64 { memcpy(0x3_0000_0000, 0x3_0000_0100, 0x2_0000_0000); 0 }",
+        "use sol::*;\nfn entrypoint() -> u64 { let x = u64::slice_at(0x3_0000_0000, 0x2_0000_0000); x.len() }",
+    ] {
+        rattlec::compile(src).unwrap_or_else(|e| panic!("{src}\n---\n{}", e.render()));
+    }
 }
 
 /// 0.5.0's struct values: what is refused, and with what message.
