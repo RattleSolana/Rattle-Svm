@@ -49,12 +49,14 @@ pub struct Config {
     pub input: Vec<u8>,
     /// What `sol::slot()` returns.
     pub slot: u64,
+    /// The rent sysvar's lamports per byte-year and exemption threshold.
+    pub rent: (u64, f64),
     pub step_limit: u64,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { input: Vec::new(), slot: 0, step_limit: 10_000_000 }
+        Config { input: Vec::new(), slot: 0, rent: (3480, 2.0), step_limit: 10_000_000 }
     }
 }
 
@@ -72,6 +74,7 @@ pub fn run(program: &Program, config: Config) -> Outcome {
         heap: vec![0; HEAP_SIZE],
         input: config.input,
         slot: config.slot,
+        rent: config.rent,
         steps: 0,
         step_limit: config.step_limit,
     };
@@ -133,10 +136,11 @@ pub fn run(program: &Program, config: Config) -> Outcome {
     m.finish(result)
 }
 
-const BUILTINS: [&str; 20] = [
+const BUILTINS: [&str; 23] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
-    "try_find_program_address", "memcpy", "log_pubkey", "memcmp",
+    "try_find_program_address", "memcpy", "log_pubkey", "memcmp", "rent_lamports_per_byte_year",
+    "rent_exemption_threshold_bits", "rent_minimum",
 ];
 
 /// A value. Integers carry their type, which decides their width.
@@ -210,6 +214,7 @@ struct Machine<'a> {
     heap: Vec<u8>,
     input: Vec<u8>,
     slot: u64,
+    rent: (u64, f64),
     steps: u64,
     step_limit: u64,
 }
@@ -344,7 +349,8 @@ impl<'a> Machine<'a> {
                     "load_u16" => Type::U16,
                     "load_u32" => Type::U32,
                     "load_u128" => Type::U128,
-                    "load_u64" | "slot" | "invoke_signed" | "create_program_address" | "try_find_program_address" => Type::U64,
+                    "load_u64" | "slot" | "invoke_signed" | "create_program_address" | "try_find_program_address" | "rent_lamports_per_byte_year"
+                    | "rent_exemption_threshold_bits" | "rent_minimum" => Type::U64,
                     _ => Type::Unit,
                 })
             }
@@ -702,6 +708,12 @@ impl<'a> Machine<'a> {
             }
             "abort" => stop(Stop::Abort),
             "slot" => Ok(V::Int(self.slot as u128, Type::U64)),
+            "rent_lamports_per_byte_year" => Ok(V::Int(self.rent.0 as u128, Type::U64)),
+            "rent_exemption_threshold_bits" => Ok(V::Int(self.rent.1.to_bits() as u128, Type::U64)),
+            "rent_minimum" => {
+                let Ok(e) = crate::parser::rent_minimum_expr(args[0].clone()) else { return unsupported("rent_minimum") };
+                self.expr(&e, Some(Type::U64))
+            }
             n if n.starts_with("load_u") => {
                 let bits = width(n);
                 let addr = self.expr(&args[0], Some(Type::U64))?.word();

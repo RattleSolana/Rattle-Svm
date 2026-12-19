@@ -773,11 +773,19 @@ of the runtime's syscalls.
 | `load_u8/u16/u32/u64/u128(addr: u64) -> uN` | reads memory, little-endian | `ldxb/h/w/dw` (two for `u128`) |
 | `store_u8/u16/u32/u64/u128(addr: u64, value: uN)` | writes memory, little-endian | `stxb/h/w/dw` (two for `u128`) |
 | `slot() -> u64` | the current slot, from the clock sysvar | `sol_get_clock_sysvar` |
+| `rent_minimum(len: u64) -> u64` | the lamports an account of `len` data bytes needs to be rent-exempt, as the runtime's `minimum_balance`, from the rent sysvar | `sol_get_rent_sysvar` |
+| `rent_lamports_per_byte_year() -> u64` | the rent sysvar's lamports per byte-year | `sol_get_rent_sysvar` |
+| `rent_exemption_threshold_bits() -> u64` | the rent sysvar's exemption threshold, an `f64`, as its bits | `sol_get_rent_sysvar` |
 | `memcpy(to, from, len: u64)` | copies `len` bytes | `sol_memcpy_` |
 | `memcmp(a, b, len, out: u64)` | compares `len` bytes; writes 0 as an `i32` at `out` when equal | `sol_memcmp_` |
 | `invoke_signed(ix, infos, n_infos, seeds, n_seeds: u64) -> u64` | calls another program | `sol_invoke_signed_c` |
 | `create_program_address(seeds, n, program, out: u64) -> u64` | derives a program address | `sol_create_program_address` |
 | `try_find_program_address(seeds, n, program, out, bump_out: u64) -> u64` | finds a program address and its bump | `sol_try_find_program_address` |
+
+Don't hard-code rent: clusters change it. `rent_minimum` reads the sysvar
+each time and computes `(128 + len) * lamports_per_byte_year * threshold`
+in integers, which is exact while the threshold is a power of two (2.0,
+and 1.0 since it was retired).
 
 Builtins returning `u64` from syscalls return the runtime's status: `0` for
 success. Memory is checked by the VM: a load or store outside a mapped region,

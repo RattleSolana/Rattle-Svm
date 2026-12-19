@@ -384,6 +384,17 @@ impl Gen {
             if ty == Ty::U64 && !self.enums.is_empty() && self.rng.chance(12) {
                 return self.variant().0;
             }
+            if ty == Ty::U64 && self.rng.chance(3) {
+                // The rent sysvar, read through the builtins.
+                return match self.rng.below(3) {
+                    0 => format!("{}()", self.builtin("rent_lamports_per_byte_year")),
+                    1 => format!("{}()", self.builtin("rent_exemption_threshold_bits")),
+                    _ => {
+                        let len = self.rng.below(20_000);
+                        format!("{}({len})", self.builtin("rent_minimum"))
+                    }
+                };
+            }
             let vars = self.vars_of(ty);
             if !vars.is_empty() && self.rng.chance(65) {
                 return self.rng.pick(&vars).name.clone();
@@ -1029,7 +1040,8 @@ fn generate(seed: u64) -> String {
             g.out.push_str("use sol::*;\n\n");
         } else {
             g.out.push_str("use sol::{log, log_u64, load_u8, load_u16, load_u32, load_u64, load_u128};\n");
-            g.out.push_str("use sol::{store_u8, store_u16, store_u32, store_u64, store_u128};\n\n");
+            g.out.push_str("use sol::{store_u8, store_u16, store_u32, store_u64, store_u128};\n");
+            g.out.push_str("use sol::{rent_lamports_per_byte_year, rent_exemption_threshold_bits, rent_minimum};\n\n");
         }
     }
     // Structs over the heap, which the program also reads and writes raw.
@@ -1170,7 +1182,8 @@ fn check(src: &str) -> Verdict {
     // The input of a call with no accounts and no instruction data.
     let mut input = vec![0u8; 16];
     input.extend_from_slice(&PROGRAM_ID);
-    let want = interp::run(&ast, interp::Config { input, ..interp::Config::default() });
+    // The rent sysvar as the VM below has it.
+    let want = interp::run(&ast, interp::Config { input, rent: (2575, 1.0), ..interp::Config::default() });
     let got = run_vm(&program);
     if got.logs.iter().any(|l| l.contains("exceeded CUs")) || got.err.contains("ComputationalBudgetExceeded") {
         return Verdict::OutOfCompute;
@@ -1251,6 +1264,7 @@ fn the_generator_covers_its_constructs() {
         ": [u16; ",
         ": [u128; ",
         ": [bool; ",
+        "rent_minimum(",
         "] = ",
         ") % ",
         "for _ in",

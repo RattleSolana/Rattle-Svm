@@ -650,3 +650,16 @@ fn panics_in_module_files_name_the_file() {
     let o = interp::run(&program.unwrap(), Config::default());
     assert_eq!(o.logs, ["panicked at lib.rt:2:8: attempt to divide by zero"]);
 }
+
+/// `rent_minimum` in the interpreter, for rent as configured: 2.0 and 1.0
+/// thresholds, and one that isn't a power of two (rounded down).
+#[test]
+fn rent_minimum_in_the_interpreter() {
+    let src = "use sol::*;\nfn entrypoint() -> u64 {\n    log_u64(rent_minimum(0), rent_minimum(165), rent_lamports_per_byte_year(), 0, 0);\n    0\n}\n";
+    let program = rattle_svm::parse_program(src).unwrap();
+    rattle_svm::compile(src).unwrap();
+    for (rent, want) in [((3480, 2.0), (890_880u64, 2_039_280u64)), ((2575, 1.0), (329_600, 754_475)), ((1000, 1.5), (192_000, 439_500))] {
+        let o = interp::run(&program, Config { rent, ..Config::default() });
+        assert_eq!(o.logs, [format!("{:#x}, {:#x}, {:#x}, 0x0, 0x0", want.0, want.1, rent.0)]);
+    }
+}

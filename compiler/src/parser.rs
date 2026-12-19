@@ -1527,3 +1527,39 @@ mod tests {
     }
 }
 
+/// What `sol::rent_minimum(len)` stands for: the runtime's
+/// `Rent::minimum_balance(len)`, `((128 + len) * lamports_per_byte_year)`
+/// times the exemption threshold, from the rent sysvar. The threshold is an
+/// f64; this multiplies by its significand and shifts by its exponent, in
+/// `u128`, which is exact when the threshold is a power of two (2.0, and 1.0
+/// once the threshold is retired) and otherwise rounds down where the
+/// runtime's f64 product may round to nearest.
+pub fn rent_minimum_expr(len: Expr) -> Result<Expr, Error> {
+    const SRC: &str = "fn f() -> u64 {
+    let __rent_len: u64 = 0;
+    let __rent_bits: u64 = sol::rent_exemption_threshold_bits();
+    let __rent_exp: u64 = (__rent_bits >> 52) & 0x7ff;
+    let __rent_base: u128 = ((128 + __rent_len) as u128) * (sol::rent_lamports_per_byte_year() as u128)
+        * (((__rent_bits & 0xfffffffffffff) | 0x10000000000000) as u128);
+    if __rent_bits == 0 || __rent_exp + 128 <= 1075 {
+        0
+    } else if __rent_exp >= 1075 {
+        (__rent_base << (__rent_exp - 1075)) as u64
+    } else {
+        (__rent_base >> (1075 - __rent_exp)) as u64
+    }
+}";
+    let pos = len.pos;
+    let mut tokens = crate::lexer::lex(SRC)?;
+    for t in &mut tokens {
+        t.pos = pos;
+    }
+    let mut p = Parser::new(tokens);
+    let items = p.items(false)?;
+    let Some(Item::Fn(f)) = items.into_iter().next() else { unreachable!("rent_minimum's source is a function") };
+    let mut body = f.body;
+    if let Some(Stmt::Let { init, .. }) = body.stmts.first_mut() {
+        *init = len;
+    }
+    Ok(Expr { kind: ExprKind::Block(body), pos })
+}

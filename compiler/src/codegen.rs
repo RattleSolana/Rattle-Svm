@@ -42,16 +42,21 @@ enum Builtin {
     /// Writes 1, 2, 4 or 8 bytes of memory.
     Store(u32),
     Slot,
+    /// A word of the rent sysvar: its byte offset, 0 or 8.
+    Rent(i16),
+    /// `rent_minimum(len)`, which expands to Rattle (`rent_minimum_expr`).
+    RentMinimum,
     /// A syscall taking `args` u64 arguments; `returns` says whether its
     /// result (a status code, 0 for success) is the call's value.
     Syscall { name: &'static str, args: usize, returns: bool },
 }
 
 /// Every builtin's name, for `use sol::*`.
-pub const BUILTIN_NAMES: [&str; 20] = [
+pub const BUILTIN_NAMES: [&str; 23] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
-    "try_find_program_address", "memcpy", "log_pubkey", "memcmp",
+    "try_find_program_address", "memcpy", "log_pubkey", "memcmp", "rent_lamports_per_byte_year",
+    "rent_exemption_threshold_bits", "rent_minimum",
 ];
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -71,6 +76,9 @@ fn builtin(name: &str) -> Option<Builtin> {
         "store_u64" => Builtin::Store(64),
         "store_u128" => Builtin::Store(128),
         "slot" => Builtin::Slot,
+        "rent_lamports_per_byte_year" => Builtin::Rent(0),
+        "rent_exemption_threshold_bits" => Builtin::Rent(8),
+        "rent_minimum" => Builtin::RentMinimum,
         // (instruction, account infos, count, signer seeds, count) -> status
         "invoke_signed" => sys("sol_invoke_signed_c", 5, true),
         // (seeds, count, program id, address out) -> status
@@ -712,7 +720,7 @@ impl Gen {
                     _ if self.fns.contains_key(name) => self.fns.get(name).map(|s| s.ret),
                     _ => match builtin(name) {
                         Some(Builtin::Load(bits)) => Some(width_type(bits)),
-                        Some(Builtin::Slot) | Some(Builtin::Syscall { returns: true, .. }) => Some(Type::U64),
+                        Some(Builtin::Slot | Builtin::Rent(_) | Builtin::RentMinimum) | Some(Builtin::Syscall { returns: true, .. }) => Some(Type::U64),
                         _ => Some(Type::Unit),
                     },
                 }
@@ -1282,6 +1290,28 @@ impl Gen {
                 }
                 self.emit(opc, R0, R0, 0, 0);
                 return Ok(width_type(bits));
+            }
+            Builtin::Rent(off) => {
+                // The rent sysvar is 24 bytes: lamports per byte-year, the
+                // exemption threshold (an f64) and the burn percentage.
+                if !args.is_empty() {
+                    return Err(Error::at(pos, "the rent sysvar's words take no arguments"));
+                }
+                let base = self.alloc(3, pos)?;
+                self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
+                self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(base + 2) as i32);
+                self.syscall("sol_get_rent_sysvar");
+                self.load(R0, base + 2 - (off as usize / 8));
+                self.next_slot = base;
+                return Ok(Type::U64);
+            }
+            Builtin::RentMinimum => {
+                if args.len() != 1 {
+                    return Err(Error::at(pos, "`rent_minimum` takes an account's data length"));
+                }
+                let e = crate::parser::rent_minimum_expr(args[0].clone())?;
+                let t = self.expr(&e, Some(Type::U64))?;
+                return Ok(t);
             }
             Builtin::Slot => {
                 // The clock sysvar is 40 bytes; its first word is the slot.

@@ -558,3 +558,27 @@ fn annotate_explains_a_real_log() {
     assert!(text.contains("error 6000: Broke"), "{text}");
     assert!(text.contains("is in the input"), "{text}");
 }
+
+/// `sol::rent_minimum(len)` reads the rent sysvar and gives what the
+/// runtime's `minimum_balance` gives, for any length.
+#[test]
+fn rent_minimum_matches_the_runtime() {
+    let lens = [0u64, 1, 24, 82, 165, 1000, 10_240, 10_000_000];
+    let mut src = String::from("use sol::*;\nfn entrypoint() -> u64 {\n    log_u64(rent_lamports_per_byte_year(), rent_exemption_threshold_bits(), 0, 0, 0);\n");
+    for l in lens {
+        src += &format!("    log_u64({l}, rent_minimum({l}), 0, 0, 0);\n");
+    }
+    src += "    0\n}\n";
+    let svm = LiteSVM::new().with_mainnet_features();
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_with(&src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattle_svm::elf::write(&out), &[]);
+        assert!(r.ok, "{}", r.err);
+        let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
+        println!("{}", logs[0]);
+        for (i, l) in lens.iter().enumerate() {
+            let want = svm.minimum_balance_for_rent_exemption(*l as usize);
+            assert_eq!(logs[i + 1], format!("{l:#x}, {want:#x}, 0x0, 0x0, 0x0"), "len {l}");
+        }
+    }
+}
