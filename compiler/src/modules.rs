@@ -53,6 +53,8 @@ pub struct Files {
     pub sources: Vec<String>,
     /// What each file's interface declarations add up to.
     pub interface: crate::accounts::Interface,
+    /// The root file's warnings (`Program::warnings`).
+    pub warnings: Vec<Error>,
 }
 
 /// Loads the program whose root file is `root` (named `root_name`), reading
@@ -63,7 +65,7 @@ pub fn load(
     root: &str,
     read: &mut dyn FnMut(&str) -> Option<String>,
 ) -> (Result<Program, Error>, Files) {
-    let mut files = Files { names: vec![root_name.to_string()], sources: vec![root.to_string()], interface: Default::default() };
+    let mut files = Files { names: vec![root_name.to_string()], sources: vec![root.to_string()], interface: Default::default(), warnings: Vec::new() };
     let result = load_in(&mut files, read).map_err(|e| annotate(e, &files));
     (result, files)
 }
@@ -86,6 +88,7 @@ fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> R
     let tokens = crate::lexer::lex_file(&files.sources[0], 0)?;
     let root = crate::parser::parse(tokens)?;
     files.interface = root.interface;
+    files.warnings = root.warnings;
     let mut modules = Vec::new();
     let root_dir = dir_of(&files.names[0]);
     collect(&mut modules, files, read, root.items, Vec::new(), None, &root_dir)?;
@@ -393,7 +396,7 @@ fn resolve(modules: Vec<Module>) -> Result<Program, Error> {
             items.push(r.item(item)?);
         }
     }
-    Ok(Program { items, interface: Default::default(), files: Vec::new() })
+    Ok(Program { items, interface: Default::default(), files: Vec::new(), warnings: Vec::new() })
 }
 
 struct Resolver<'a> {

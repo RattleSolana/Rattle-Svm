@@ -102,6 +102,10 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    for mut w in rattlec::warnings_files(input, &src, &mut read) {
+        w.file.get_or_insert_with(|| input.to_string());
+        eprintln!("warning: {}", w.render());
+    }
     if emit_asm {
         print!("{}", rattlec::asm::listing_with_lines(&out));
     }

@@ -1466,9 +1466,16 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
 }
 ```
 
-The accounts API uses the last 2 KiB of the heap (from `0x3_0000_7800`),
-and `emit!` the KiB before it;
-the rest is the program's.
+With `#[instruction]`s or `#[accounts]` loading, the generated code keeps
+its state in the heap's last 4 KiB, which the program must leave alone:
+the walk table and the loaded struct in the last 2 KiB (from
+`0x3_0000_7800`), `emit!`'s event in the KiB before it (from
+`0x3_0000_7400`), and copies of padded struct arguments in the KiB before
+that (from `0x3_0000_7000`), which the handler's `&S` points to, so a store
+there changes the argument under it. `rattlec build` warns of a store
+(`store_u8` to `store_u128`, `memcpy`) to a constant address in that range.
+The calls' buffers use the heap's start while a call is made, and are
+zeroed again after it. The rest is the program's.
 
 ## Cross-program calls
 

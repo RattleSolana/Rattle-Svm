@@ -95,6 +95,16 @@ pub fn compile_files(
     Ok(out)
 }
 
+/// What compiles in the program but is likely a mistake, each with its
+/// place (and file) for `Error::render`; empty when it doesn't compile.
+pub fn warnings_files(root_name: &str, root: &str, read: &mut dyn FnMut(&str) -> Option<String>) -> Vec<Error> {
+    let (program, files) = modules::load(root_name, root, read);
+    if program.is_err() {
+        return Vec::new();
+    }
+    files.warnings.iter().map(|w| modules::annotate(w.clone(), &files)).collect()
+}
+
 /// A profile of a run of the program whose root file `root_name` holds
 /// `root`, from its register trace (see `profile`), as text: the `top`
 /// costliest lines, the functions, and an annotated listing. `reported` is

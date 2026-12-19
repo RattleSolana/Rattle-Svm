@@ -13,6 +13,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   line on standard error saying the name changed, then works the same,
   byte for byte (tested). Entries below keep the old name.
 
+### Security
+- Audit L1: a padded struct argument is copied to the heap at
+  `0x3_0000_7000`, which LANGUAGE.md still called the program's: a store
+  there changed the argument after its checks. The memory map now lists
+  the generated code's last 4 KiB, and `rattlec build` warns of a store to
+  a constant address in it (`rattlec::warnings_files`).
+
 ### Language
 - Instruction arguments beyond integers and `bool`, in Borsh's layout:
   `Pubkey`, `[u8; N]`, `&[u8]` (or `Vec<u8>`), `&str`, `Option<T>`,

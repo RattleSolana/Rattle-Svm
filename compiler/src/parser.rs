@@ -35,6 +35,10 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
     if let Some(e) = Error::several(std::mem::take(&mut p.errors)) {
         return Err(e);
     }
+    let mut warnings = Vec::new();
+    if !p.interface.instructions.is_empty() || !p.interface.structs.is_empty() {
+        warnings = reserved_stores(&items, &p.made_at);
+    }
     // The `#[instruction]` functions get an entry point that dispatches.
     if let Some(first) = p.interface.instructions.first() {
         let pos = first.pos;
@@ -54,7 +58,51 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
         src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors, &structs)?);
         items.extend(p.generated(&src, pos)?);
     }
-    Ok(Program { items, interface: p.interface, files: Vec::new() })
+    Ok(Program { items, interface: p.interface, files: Vec::new(), warnings })
+}
+
+/// The stores (`store_u8` to `store_u128`, `memcpy`) the program's own
+/// code makes to a constant address in the heap's last 4 KiB, which the
+/// generated code keeps its state in when the program has instructions or
+/// loads `#[accounts]` (LANGUAGE.md, the memory map): each a warning.
+/// `made_at` are the places generated code was made at, which is exempt.
+fn reserved_stores(items: &[Item], made_at: &[Pos]) -> Vec<Error> {
+    const FROM: u128 = 0x3_0000_7000;
+    const TO: u128 = 0x3_0000_8000;
+    fn constant(e: &Expr) -> Option<u128> {
+        match &e.kind {
+            ExprKind::Int(v, _) => Some(*v),
+            ExprKind::Binary(BinOp::Add, a, b) => Some(constant(a)?.checked_add(constant(b)?)?),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut each = |e: &Expr| {
+        let ExprKind::Call(path, args) = &e.kind else { return };
+        let name = path.last().map(String::as_str).unwrap_or("");
+        let store = name.starts_with("store_u") || name == "memcpy";
+        if !store || made_at.contains(&e.pos) || (path.len() == 2 && path[0] != "sol") || path.len() > 2 {
+            return;
+        }
+        if let Some(at) = args.first().and_then(constant) {
+            if (FROM..TO).contains(&at) {
+                out.push(
+                    Error::at(e.pos, format!("`{name}` writes at {at:#x}, in 0x3_0000_7000 to 0x3_0000_8000, where the generated code keeps instruction arguments, events, loaded accounts and its table"))
+                        .help("use the heap below 0x3_0000_7000, or account data"),
+                );
+            }
+        }
+    };
+    let mut nested = Vec::new();
+    for item in items {
+        match item {
+            Item::Fn(f) => crate::codegen::visit_block(&f.body, &mut each),
+            Item::Mod(m) => nested.extend(m.items.as_deref().map_or(Vec::new(), |inner| reserved_stores(inner, made_at))),
+            _ => {}
+        }
+    }
+    out.extend(nested);
+    out
 }
 
 struct Parser {
@@ -70,6 +118,8 @@ struct Parser {
     /// For each module being parsed, innermost last: whether it already
     /// has the helpers an `#[accounts]` struct needs.
     helpers: Vec<bool>,
+    /// The places generated source was made at (`generated`).
+    made_at: Vec<Pos>,
     /// Whether the file's top level got them.
     top_helpers: bool,
     interface: accounts::Interface,
@@ -87,7 +137,7 @@ struct Parser {
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
         let enums = scan_enums(&tokens);
-        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new() }
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new(), made_at: Vec::new() }
     }
 
     fn is_enum(&self, name: &str) -> bool {
@@ -97,6 +147,7 @@ impl Parser {
     /// Parses generated source as items, every token placed at `pos` so that
     /// an error in it points at what it was generated from.
     fn generated(&mut self, src: &str, pos: Pos) -> Result<Vec<Item>, Error> {
+        self.made_at.push(pos);
         let mut tokens = crate::lexer::lex(src)?;
         for t in &mut tokens {
             t.pos = pos;

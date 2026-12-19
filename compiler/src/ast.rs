@@ -245,6 +245,8 @@ pub struct Program {
     /// to the root file's directory; panics in a file other than the root
     /// (0) name it.
     pub files: Vec<String>,
+    /// What compiles but is likely a mistake: `rattlec` prints these.
+    pub warnings: Vec<crate::error::Error>,
 }
 
 #[derive(Clone, Debug)]

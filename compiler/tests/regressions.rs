@@ -683,3 +683,19 @@ fn loops_left_only_by_return_diverge() {
     let e = rattlec::compile("fn f(n: u64) -> u64 {\n    loop {\n        if n > 2 { break; }\n    }\n}\nfn entrypoint() -> u64 { f(3) }\n").unwrap_err();
     assert!(e.render().contains("`f` must return a `u64`"), "{}", e.render());
 }
+
+/// Audit L1: the last 4 KiB of the heap hold what the generated code
+/// keeps (argument copies, events, the loaded struct, the walk table); a
+/// program with instructions that stores at a constant address there is
+/// warned.
+#[test]
+fn stores_into_the_generated_heap_are_warned() {
+    let src = "use sol::*;\n#[accounts]\nstruct A {}\n#[instruction(0)]\nfn f(a: &A, x: u64) -> u64 {\n    store_u64(0x3_0000_7000, x);\n    memcpy(0x3_0000_7f00, 0x3_0000_0000, 8);\n    store_u64(0x3_0000_6ff8, x);\n    0\n}\n";
+    let w = rattlec::warnings_files("p.rt", src, &mut |_| None);
+    let lines: Vec<u32> = w.iter().map(|e| e.pos.line).collect();
+    assert_eq!(lines, [6, 7], "{w:?}");
+    assert!(w[0].render().contains("0x3_0000_7000 to 0x3_0000_8000"), "{}", w[0].render());
+    // Without generated loading the heap is the program's own.
+    let plain = "use sol::*;\nfn entrypoint() -> u64 {\n    store_u64(0x3_0000_7000, 1);\n    0\n}\n";
+    assert!(rattlec::warnings_files("p.rt", plain, &mut |_| None).is_empty());
+}
