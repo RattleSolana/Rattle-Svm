@@ -802,3 +802,31 @@ fn internal_builtins_are_refused_everywhere() {
         assert!(e.contains("`sol` has no `__"), "{src}\n---\n{e}");
     }
 }
+
+/// Audit of e53de27, LOW: a list method's own names can't capture a
+/// program's (`__a0`, `__l` were bound over the arguments), and `l[i] = v`
+/// evaluates the value before the index, as Rust does.
+#[test]
+fn list_methods_capture_no_names() {
+    let src = r#"
+use sol::*;
+#[repr(C)]
+struct B { prices: List<u64, 4> }
+fn tick(k: u64, v: u64) -> u64 { log_u64(k, 0, 0, 0, 0); v }
+fn entrypoint() -> u64 {
+    let b = B::at(0x300000000);
+    let __l: u64 = 5;
+    b.prices.push(__l);
+    let __a0: u64 = 42;
+    b.prices.set(0, __a0);
+    let __a1: u64 = 0;
+    b.prices.push(__a1 + 9);
+    b.prices[tick(1, 1)] = tick(2, 7);
+    log_u64(b.prices[0], b.prices[1], b.prices.len(), 0, 0);
+    0
+}
+"#;
+    let o = compile_and_interpret(src);
+    assert_eq!(o.result, Ok(0), "{:?}", o.logs);
+    assert_eq!(o.logs, ["0x2, 0x0, 0x0, 0x0, 0x0", "0x1, 0x0, 0x0, 0x0, 0x0", "0x2a, 0x7, 0x2, 0x0, 0x0"]);
+}

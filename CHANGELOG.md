@@ -14,6 +14,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of e53de27, LOW (miscompile): a `List` method bound its
+  receiver and arguments to names a program could also use (`__l`,
+  `__a0`), so `let __a0 = 42; b.prices.set(0, __a0)` stored 0. Its names
+  are now ones the lexer can't produce. `l[i] = v` now evaluates the
+  value before the list and the index, as Rust does (it bound the index
+  first). Tested in the interpreter and the VM.
 - Audit of e53de27, LOW: `sol::__addr` and `sol::__assert`, which only
   the compiler's own Rattle may use, could be called from an inline
   module, and wrong arguments to them crashed the compiler. Every

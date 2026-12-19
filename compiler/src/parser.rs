@@ -2315,6 +2315,11 @@ pub fn list_result(l: &crate::ast::ListTy, method: &str) -> Option<Type> {
 /// capacity, which only bad account data can hold, stops the program too).
 /// `recv` is the list; `args` the method's arguments (for `__set`, the
 /// index and the value).
+/// A list method's own name for `name`: one no program can write.
+fn hidden(name: &str) -> String {
+    format!("{name}#list")
+}
+
 pub fn list_expr(l: &crate::ast::ListTy, method: &str, recv: Expr, args: &[Expr], pos: Pos) -> Result<Expr, Error> {
     let takes = match method {
         "get" | "push" | "swap_remove" | "__index" | "contains" => 1,
@@ -2388,7 +2393,7 @@ pub fn list_expr(l: &crate::ast::ListTy, method: &str, recv: Expr, args: &[Expr]
             at("__i"),
             store("__p", "__v")
         ),
-        // `l[i] = v`: the value first, as Rust does.
+        // `l[i] = v`: its value is bound first, below.
         "__set" => format!(
             "let __v: {ety} = __a1; let __i: u64 = __a0; {head} sol::__assert(__i < __n, \"index out of bounds\"); let __p: u64 = {}; {}",
             at("__i"),
@@ -2442,25 +2447,37 @@ pub fn list_expr(l: &crate::ast::ListTy, method: &str, recv: Expr, args: &[Expr]
     let src = format!("fn f() {{ {body} }}");
     let mut tokens = crate::lexer::lex(&src)?;
     let full = if let Type::Struct(s, _) = elem { s } else { "" };
+    let mut after_path = false;
     for t in &mut tokens {
         t.pos = pos;
         if let Tok::Ident(name) = &mut t.tok {
             if name == "__S" {
                 *name = full.to_string();
+            } else if name.starts_with("__") && !after_path {
+                // A name no program can write (the lexer never puts `#`
+                // in one), so it can't capture the program's.
+                *name = hidden(name);
             }
         }
+        after_path = matches!(t.tok, Tok::Punct("::"));
     }
     let items = Parser::new(tokens).items(false)?;
     let Some(Item::Fn(f)) = items.into_iter().next() else { unreachable!("a list method's source is a function") };
     let mut block = f.body;
-    let mut lets = vec![Stmt::Let { name: "__l".into(), mutable: false, ty: None, init: recv, pos }];
+    let mut lets = vec![Stmt::Let { name: hidden("__l"), mutable: false, ty: None, init: recv, pos }];
     let types: &[Type] = match method {
         "get" | "__index" | "swap_remove" => &[Type::U64],
         "push" | "contains" => &[elem],
         _ => &[Type::U64, elem],
     };
     for (i, (a, ty)) in args.iter().zip(types).enumerate() {
-        lets.push(Stmt::Let { name: format!("__a{i}"), mutable: false, ty: Some(*ty), init: a.clone(), pos });
+        lets.push(Stmt::Let { name: hidden(&format!("__a{i}")), mutable: false, ty: Some(*ty), init: a.clone(), pos });
+    }
+    // `l[i] = v`: the value first, then the place, as Rust evaluates an
+    // assignment.
+    if method == "__set" {
+        let value = lets.pop().expect("the value");
+        lets.insert(0, value);
     }
     lets.append(&mut block.stmts);
     block.stmts = lets;
