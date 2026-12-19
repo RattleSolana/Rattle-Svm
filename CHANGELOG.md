@@ -5,6 +5,9 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- `Pubkey`: a 32-byte struct field, or an `#[instruction]` argument read as
+  a `&[u8]` over the instruction data, that the IDL types as `"pubkey"` so
+  generated clients encode and decode addresses.
 - `sol::sha256(data, out)`: the SHA-256 digest of a `&[u8]` or `&str`, through
   `sol_sha256`; the interpreter has its own implementation, and the VM
   tests and differential tests check that they agree.

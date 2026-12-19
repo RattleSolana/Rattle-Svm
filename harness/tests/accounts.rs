@@ -272,3 +272,37 @@ fn a_client_built_from_the_idl_works() {
     assert!(names.contains(&(5, "Slippage".to_string())));
     assert!(names.contains(&(7, "NoLiquidity".to_string())));
 }
+
+/// `Pubkey`: a 32-byte field, and an instruction argument read as a
+/// 32-byte `&[u8]` over the instruction data; the IDL calls both "pubkey".
+#[test]
+fn pubkey_fields_and_arguments() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Vault { tag: u64, owner: Pubkey }
+#[accounts]
+struct SetOwner { #[signer] user: Account, #[writable] vault: Account<Vault> }
+#[instruction(0)]
+fn set_owner(a: &SetOwner, owner: Pubkey, amount: u64) -> u64 {
+    memcpy(a.vault.owner.as_ptr(), owner.as_ptr(), owner.len());
+    a.vault.tag = amount + owner[31] as u64;
+    0
+}
+"#;
+    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    assert!(json.contains(r#"{ "name": "owner", "type": "pubkey" }"#), "{json}");
+    assert!(json.contains(r#"{ "name": "owner", "type": "pubkey", "offset": 8 }"#), "{json}");
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.set_account(s.pool, Account { lamports: 1_000_000_000, data: vec![0; 40], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    let key = Address::new_unique();
+    let mut d = vec![0u8];
+    d.extend_from_slice(key.as_ref());
+    d.extend_from_slice(&7u64.to_le_bytes());
+    let accounts = usual(&s);
+    send(&mut s, accounts, d).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    let data = s.svm.get_account(&s.pool).unwrap().data;
+    assert_eq!(&data[8..40], key.as_ref());
+    assert_eq!(u64::from_le_bytes(data[0..8].try_into().unwrap()), 7 + key.as_ref()[31] as u64);
+}

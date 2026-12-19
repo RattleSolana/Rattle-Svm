@@ -305,6 +305,8 @@ fn arg(t: Type, at: &str) -> Option<(u64, String)> {
         Type::U64 => (8, format!("sol::load_u64({at})")),
         Type::U128 => (16, format!("sol::load_u128({at})")),
         Type::Bool => (1, format!("sol::load_u8({at}) == 1")),
+        // A `Pubkey`: the 32 bytes in the instruction data, as a `&[u8]`.
+        Type::Bytes => (32, format!("__RattleKey::at({at}).key")),
         _ => return None,
     })
 }
@@ -317,7 +319,12 @@ pub fn dispatcher(instrs: &[Instr], errors: &[(String, u64)]) -> Result<String, 
         }
     }
     let mut s = String::from(
-        "#[entrypoint]
+        "#[repr(C)]
+struct __RattleKey {
+    key: [u8; 32],
+}
+
+#[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let ix = __rattle_walk(input);
     let len = sol::load_u64(ix);
@@ -454,7 +461,8 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         out.push_str("      \"args\": [");
         for (j, (n, t)) in ins.args.iter().enumerate() {
             out.push_str(if j == 0 { "\n" } else { ",\n" });
-            out.push_str(&format!("        {{ \"name\": {}, \"type\": {} }}", json_str(n), json_str(t.name())));
+            let ty = if *t == Type::Bytes { "pubkey" } else { t.name() };
+            out.push_str(&format!("        {{ \"name\": {}, \"type\": {} }}", json_str(n), json_str(ty)));
         }
         out.push_str(if ins.args.is_empty() { "]\n    }" } else { "\n      ]\n    }" });
     }
@@ -471,7 +479,9 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         out.push_str(&format!("    {{\n      \"name\": {},\n      \"size\": {},\n      \"fields\": [", json_str(short), layout.size));
         for (j, (fname, off, ft)) in layout.fields.iter().enumerate() {
             out.push_str(if j == 0 { "\n" } else { ",\n" });
-            out.push_str(&format!("        {{ \"name\": {}, \"type\": {}, \"offset\": {off} }}", json_str(fname), json_type(*ft)));
+            let pubkey = s.fields.iter().any(|f| &f.name == fname && f.pubkey);
+            let ty = if pubkey { json_str("pubkey") } else { json_type(*ft) };
+            out.push_str(&format!("        {{ \"name\": {}, \"type\": {ty}, \"offset\": {off} }}", json_str(fname)));
         }
         out.push_str("\n      ]\n    }");
     }

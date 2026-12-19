@@ -90,8 +90,9 @@ No account may appear twice among an instruction's declared accounts.
 `u8`, `u16`, `u32`, `u64`, `u128`, `bool`; for fields also `[u8; N]` as
 `{ "bytes": N }`, another array `[T; N]` as `{ "array": ["T", N] }` (an
 enum element is `"u64"`), and a reference to a struct as
-`{ "ref": "Name" }`. Sizes: 1, 2, 4, 8, 16, 1 bytes; `bytes` N; `array` N
-times the element's; `ref` 8.
+`{ "ref": "Name" }`. A field or argument declared `Pubkey` is `"pubkey"`: 32
+bytes that are an address, which a client shows in base58. Sizes: 1, 2, 4, 8, 16, 1 bytes; `bytes` N; `array` N
+times the element's; `ref` 8; `pubkey` 32.
 
 ### `accounts[]`
 

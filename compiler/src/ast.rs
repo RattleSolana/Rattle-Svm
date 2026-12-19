@@ -159,6 +159,8 @@ pub struct FieldDef {
     pub name: String,
     pub ty: FieldTy,
     pub pos: Pos,
+    /// Declared `Pubkey`: 32 bytes the IDL calls an address.
+    pub pubkey: bool,
 }
 
 /// What a struct field can hold.

@@ -435,6 +435,9 @@ fn entrypoint() -> u64 {
 ```
 - A `bool` field reads as `true` for any non-zero byte and is written as 0
   or 1.
+- A `Pubkey` field is 32 bytes, as `[u8; 32]`, that the IDL marks as an
+  address. As an `#[instruction]` argument, `Pubkey` is the 32 bytes in the
+  instruction data, as a `&[u8]`; elsewhere it is a `&[u8]`.
 - A reference casts to its address: `r as u64`.
 
 **Layout** is that of `#[repr(C)]` on sBPF: fields in order, each at the

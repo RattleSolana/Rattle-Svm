@@ -439,7 +439,8 @@ impl Parser {
                 let fname = self.ident()?;
                 self.expect_punct(":")?;
                 let ty = self.field_ty()?;
-                fields.push(FieldDef { name: fname, ty, pos: fpos });
+                let pubkey = matches!(self.tokens[self.i - 1].tok, Tok::Ident(ref w) if w == "Pubkey");
+                fields.push(FieldDef { name: fname, ty, pos: fpos, pubkey });
                 if !self.eat_punct(",") {
                     self.expect_punct("}")?;
                     break;
@@ -725,6 +726,9 @@ impl Parser {
         if self.is_enum(&name) {
             return Ok(FieldTy::Scalar(Type::U64));
         }
+        if name == "Pubkey" {
+            return Ok(FieldTy::Bytes(32));
+        }
         match Type::from_name(&name) {
             Some(t) => Ok(FieldTy::Scalar(t)),
             None => Err(Error::at(pos, format!("a field can't be a `{name}`: use an integer, `bool`, `[u8; N]` or `&Struct`"))),
@@ -769,6 +773,10 @@ impl Parser {
         }
         if self.is_enum(&name) {
             return Ok(Type::U64);
+        }
+        // An address: 32 bytes, as a `&[u8]`.
+        if name == "Pubkey" {
+            return Ok(Type::Bytes);
         }
         Type::from_name(&name).ok_or_else(|| {
             let e = Error::at(pos, format!("type `{name}` is not supported yet"));
