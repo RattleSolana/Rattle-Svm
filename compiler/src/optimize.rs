@@ -260,6 +260,10 @@ fn removable(n: &Node) -> bool {
 /// the address can't have wrapped around past zero into the read-only
 /// region there, so `base` is below 2^35 + 2^15 < 2^36. (With `off > 0` it
 /// could have, so nothing is learned.)
+///
+/// This depends on the runtime's memory layout: if a future input layout
+/// put regions at or above 2^35 (say, one region per account at
+/// 0x4_0000_0000 + k * 2^32), this bound must change with it.
 fn accessed(st: &mut State, base: Reg, off: i16) {
     if base != R10 && off <= 0 {
         st.narrow(base, (0, 36));

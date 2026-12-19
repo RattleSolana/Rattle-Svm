@@ -592,11 +592,19 @@ The memory a program can reach:
 
 | Region | Address | Access |
 |---|---|---|
-| Read-only data (string literals) | `0x0` | read |
+| Read-only data (string literals) | `0x0` | the compiler's own |
 | The program's code | `0x1_0000_0000` | none |
 | The stack | `0x2_0000_0000` | the compiler's own |
 | The heap, 32 KiB | `0x3_0000_0000` | read and write |
 | The input: accounts and instruction data | `0x4_0000_0000` (the entry point's `input`) | read; write to writable accounts |
+
+**The compiler's own regions are off limits.** Reading or writing the stack,
+or reading the read-only data, by address (`load_u64(0x2_0000_0f00)`,
+`store_u64(..)` into a frame, `load_u8(0)`) is undefined behaviour: the
+VM allows it, but what it finds there depends on how the compiler laid out
+the program, and the optimizer relies on no program doing it (it keeps
+locals in registers and removes stores nobody reads). Use string literals
+and locals by name, and the heap or account data for anything addressed.
 
 ```rust
 use sol::{load_u64, store_u64, log_u64};
