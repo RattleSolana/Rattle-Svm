@@ -82,6 +82,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   created in the same transaction) or `#[seeds(..)]`, and all of the
   account's data must be zeros. examples/amm_accounts.rt's pool signs its
   `init`.
+- Two `#[error]` enums in different files could give one code two
+  meanings, and the IDL gave both the same message. A code used twice
+  anywhere in the program is now a compile error, so each code (and its
+  IDL message) belongs to one variant.
 
 ### Compiler
 - Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with

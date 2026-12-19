@@ -831,3 +831,18 @@ fn init_needs_a_signer_or_seeds_and_zeroed_data() {
     s.svm.set_account(config, Account { lamports: 1_000_000_000, data: vec![0; 16], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
     send(&mut s, metas, vec![0]).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
 }
+
+/// Two `#[error]` enums in different modules can't give one code two
+/// meanings: a client reading the code, or the IDL's message for it,
+/// couldn't tell them apart.
+#[test]
+fn error_codes_are_unique_across_modules() {
+    let root = "use sol::*;\nmod a;\nmod b;\n#[accounts]\nstruct S { #[signer] user: Account }\n#[instruction(0)]\nfn f(x: &S) -> u64 { 0 }\n";
+    let mut read = |name: &str| match name {
+        "a.rt" => Some("#[error]\npub enum E {\n    /// Out of funds\n    Broke = 6000,\n}\n".to_string()),
+        "b.rt" => Some("#[error]\npub enum F {\n    /// Not allowed\n    Denied = 6000,\n}\n".to_string()),
+        _ => None,
+    };
+    let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("6000 twice").to_string();
+    assert!(e.contains("error code 6000 is both `Broke` and `Denied`"), "{e}");
+}

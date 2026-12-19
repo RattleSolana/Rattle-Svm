@@ -680,6 +680,15 @@ pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> 
 /// resolved.
 pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
     let iface = &program.interface;
+    // Each error code one meaning, across modules (a file's own enums are
+    // checked as it is parsed); the IDL's message for a code is then its
+    // only variant's.
+    for (i, (name, code)) in iface.errors.iter().enumerate() {
+        if let Some((other, _)) = iface.errors[..i].iter().find(|e| e.1 == *code) {
+            return Err(Error::at(Pos::default(), format!("error code {code} is both `{other}` and `{name}`, in different `#[error]` enums"))
+                .help("give each variant its own code"));
+        }
+    }
     // Each `Account<T>` type its own discriminator. The one a name gives
     // (Anchor's "account:T") is shared by structs of one name in different
     // modules, so those need their own.
