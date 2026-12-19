@@ -5,6 +5,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Accounts
+- `#[realloc(space = N, payer = p, zero)]`: loading resizes the account,
+  the payer topping its rent up through the system program or getting
+  the excess back, `zero` zeroing new bytes; error 2019
+  `ReallocTooLarge` beyond 10,240 bytes of growth or below the type. The
+  IDL gives `realloc`.
 - `#[has_one(f)]` and `#[constraint(cond)]`, each with an optional error
   (`#[constraint(!vault.locked, VaultError::Locked)]`), checked once the
   accounts are loaded, before the instruction: errors 2017

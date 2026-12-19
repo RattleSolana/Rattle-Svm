@@ -1028,6 +1028,7 @@ whose data is a `T`), with attributes for what to check:
 | `#[init]` | for a `#[writable]` `Account<T>` being created, which is also `#[signer]` (a new keypair account) or `#[seeds(..)]` (a PDA): all its data is still 0, and once every check passes, loading writes the discriminator (else 2014 `DiscriminatorAlreadySet`) |
 | `#[has_one(f)]`, `#[has_one(f, E::X)]` | for an `Account<T>`: `T`'s `[u8; 32]` field `f` is the key of the account named `f` (else 2017 `HasOneMismatch`, or `E::X`) |
 | `#[constraint(cond)]`, `#[constraint(cond, E::X)]` | `cond` holds once the accounts are loaded, before the instruction runs (else 2018 `ConstraintFailed`, or `E::X`) |
+| `#[realloc(space = N, payer = p, zero)]` | loading resizes the account to `N` bytes, `p` paying the rent it then needs or getting back what it no longer needs; `zero` zeroes new bytes (else 2019 `ReallocTooLarge`) |
 | `#[close(to = d)]` | once the instruction succeeds, its lamports go to `d`, its data is zeroed and it is the system program's |
 | `#[init(payer = p, space = N)]` | as `#[init]`, and loading creates the account first, paid by `p` (else 2015 `AccountInUse`) |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes, another account's name (its key), or `args.name`, an argument of the instruction (its bytes in the instruction data, little-endian: what `to_le_bytes()` gives), up to 15 seeds (the bump makes 16, the runtime's limit) |
@@ -1167,6 +1168,16 @@ fn withdraw(a: &mut Withdraw, n: u64) -> u64 {
 
 An instruction that fails these, or any account check, has its error
 logged by name like one it returns.
+
+`#[realloc(space = N, payer = p)]` resizes a `#[writable]` `Account<T>`
+while loading, before the instruction: to at least `8 + T::SIZE` bytes
+and at most 10,240 more than it had when the transaction's instruction
+began (else 2019 `ReallocTooLarge`). A bigger account that is no longer
+rent-exempt gets the difference from `p` (another `#[signer]`
+`#[writable]` account) through the system program, which the struct must
+list; a smaller one gives `p` what it holds beyond the rent minimum.
+`zero` zeroes the new bytes, which otherwise may hold what a shrink
+earlier in the instruction left.
 
 `#[close(to = d)]` on a `#[writable]` `Account<T>` closes it once the
 instruction returns 0: all its lamports go to `d` (another `#[writable]`

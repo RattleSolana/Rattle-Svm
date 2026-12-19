@@ -639,6 +639,7 @@ impl Parser {
                 close: None,
                 has_one: Vec::new(),
                 constraints: Vec::new(),
+                realloc: None,
                 seeds: None,
                 token: None,
                 mint: false,
@@ -743,6 +744,21 @@ impl Parser {
                             f.constraints.push((head, err));
                         }
                     }
+                    "realloc" => {
+                        let (mut space, mut payer, mut zero) = (None, None, false);
+                        for part in split_args(&args) {
+                            match part.split_once('=').map(|(k, v)| (k.trim(), v.trim().to_string())) {
+                                Some(("payer", v)) if !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_') => payer = Some(v),
+                                Some(("space", v)) if !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || " _:+*()".contains(c)) => space = Some(v),
+                                None if part == "zero" => zero = true,
+                                _ => return Err(Error::at(apos, "`#[realloc(..)]` takes `space = bytes`, `payer = account` and `zero`")),
+                            }
+                        }
+                        match (space, payer) {
+                            (Some(s), Some(p)) => f.realloc = Some((s, p, zero)),
+                            _ => return Err(Error::at(apos, "`#[realloc(..)]` needs `space = bytes` and `payer = account`")),
+                        }
+                    }
                     "mint" if args.is_empty() => f.mint = true,
                     "mint" if args == "no_extensions" => {
                         f.mint = true;
@@ -763,7 +779,7 @@ impl Parser {
                     }
                     other => {
                         return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))
-                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint", "close", "has_one", "constraint"])));
+                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint", "close", "has_one", "constraint", "realloc"])));
                     }
                 }
             }

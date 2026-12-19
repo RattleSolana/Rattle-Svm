@@ -34,7 +34,7 @@ pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
 /// Each: the code, its name and what it means.
-pub const ERRORS: [(u64, &str, &str); 21] = [
+pub const ERRORS: [(u64, &str, &str); 22] = [
     (100, "UnknownInstruction", "The first byte of the instruction data names no instruction"),
     (101, "InstructionDataLength", "The instruction data's length isn't what the arguments need"),
     (2000, "NotEnoughAccounts", "Fewer accounts than the instruction declares"),
@@ -56,6 +56,7 @@ pub const ERRORS: [(u64, &str, &str); 21] = [
     (2016, "CloseIntoItself", "An account to close is also the one to receive its lamports"),
     (2017, "HasOneMismatch", "An account's data doesn't hold the key of the account it names"),
     (2018, "ConstraintFailed", "An account's #[constraint] doesn't hold"),
+    (2019, "ReallocTooLarge", "An account would grow by more than 10,240 bytes in one instruction, or shrink below its type"),
 ];
 
 /// The system program, all zeros.
@@ -182,6 +183,10 @@ pub struct AccField {
     /// `#[constraint(expr)]`, `#[constraint(expr, Error::X)]`: a condition
     /// on the loaded accounts, and the error if it fails (else 2018).
     pub constraints: Vec<(String, Option<String>)>,
+    /// `#[realloc(space = N, payer = p, zero)]`: the size loading resizes
+    /// the account to, who pays its rent (and gets back what a smaller
+    /// one no longer needs), and whether new bytes are zeroed.
+    pub realloc: Option<(String, String, bool)>,
     /// `#[seeds(..)]`: the account is this program's address for them, with
     /// the canonical bump, which the struct holds as `name_bump`.
     pub seeds: Option<Vec<Seed>>,
@@ -566,6 +571,54 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
                 out_at + 32,
                 same_key(&format!("a{k} + 8"), &format!("{out_at:#x}")),
                 out_at + 32,
+            ));
+        }
+        if let Some((space, payer, zero)) = &f.realloc {
+            let j = index(payer, "`#[realloc(payer = ..)]`")?;
+            if !fields[j].signer || !fields[j].writable || j == k || f.data.is_none() || !f.writable || f.init || f.close.is_some() {
+                return Err(Error::at(f.pos, format!("`{}`: `#[realloc(..)]` is for a `#[writable]` `Account<T>` (not `#[init]` or closed), its payer another `#[signer]` `#[writable]` account", f.name)));
+            }
+            let sys = fields.iter().position(|g| g.address.as_ref().is_some_and(|a| a.0 == SYSTEM_PROGRAM)).ok_or_else(|| {
+                Error::at(f.pos, format!("`{}`: resizing an account may call the system program for its rent, which `{name}` must list", f.name))
+                    .help(format!("add `#[address(\"{SYSTEM_PROGRAM}\")] system: Account`"))
+            })?;
+            let t = f.data.as_deref().unwrap();
+            let zeroing = if *zero {
+                format!("        let mut z{k}: u64 = old{k};\n        while z{k} < new{k} {{\n            sol::store_u8(a{k} + 88 + z{k}, 0);\n            z{k} = z{k} + 1;\n        }}\n")
+            } else {
+                String::new()
+            };
+            second.push_str(&format!(
+                "    let new{k}: u64 = {space};
+    let old{k} = sol::load_u64(a{k} + 80);
+    if new{k} < 8 + {t}::SIZE || new{k} > sol::load_u32(a{k} + 4) as u64 + 10240 {{
+        sol::log(\"{who}: can't be resized to that\");
+        return 2019;
+    }}
+    let rent{k} = sol::rent_minimum(new{k});
+    let have{k} = sol::load_u64(a{k} + 72);
+    if have{k} < rent{k} {{
+        __rattle_info(0, a{j});
+        __rattle_info(1, a{k});
+        __rattle_meta(0, a{j}, true);
+        __rattle_meta(1, a{k}, false);
+        sol::store_u32({CPI_DATA:#x}, 2);
+        sol::store_u64({:#x}, rent{k} - have{k});
+        let c{k} = __rattle_system(a{sys}, 2, 12, 0);
+        __rattle_cpi_clear();
+        if c{k} != 0 {{
+            sol::log(\"{who}: its payer couldn't pay the rent\");
+            return c{k};
+        }}
+    }} else if have{k} > rent{k} && new{k} < old{k} {{
+        sol::store_u64(a{k} + 72, rent{k});
+        sol::store_u64(a{j} + 72, sol::load_u64(a{j} + 72) + have{k} - rent{k});
+    }}
+    sol::store_u64(a{k} + 80, new{k});
+    if new{k} > old{k} {{
+{zeroing}    }}
+",
+                CPI_DATA + 4,
             ));
         }
         if let Some(payer) = &f.payer {
@@ -1123,6 +1176,16 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             if !f.has_one.is_empty() {
                 let list: Vec<String> = f.has_one.iter().map(|h| json_str(&h.0)).collect();
                 parts.push(format!("\"hasOne\": [{}]", list.join(", ")));
+            }
+            if let Some((space, p, zero)) = &f.realloc {
+                let mut r = vec![format!("\"payer\": {}", json_str(p))];
+                if let Ok(n) = space.parse::<u64>() {
+                    r.push(format!("\"space\": {n}"));
+                }
+                if *zero {
+                    r.push("\"zero\": true".into());
+                }
+                parts.push(format!("\"realloc\": {{ {} }}", r.join(", ")));
             }
             if let Some(p) = &f.payer {
                 parts.push(format!("\"payer\": {}", json_str(p)));
