@@ -50,7 +50,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
         if !p.top_helpers {
             src.push_str(&accounts::helpers(false));
         }
-        src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors)?);
+        src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.structs, &p.interface.errors)?);
         items.extend(p.generated(&src, pos)?);
     }
     Ok(Program { items, interface: p.interface, files: Vec::new() })
@@ -656,12 +656,17 @@ impl Parser {
                     "seeds" => {
                         let mut seeds = Vec::new();
                         for part in split_args(&args) {
+                            // `args . seed`, as the attribute's tokens print, is `args.seed`.
+                            let part = if part.starts_with('"') { part } else { part.split_whitespace().collect::<String>() };
                             let seed = match part.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
                                 Some(text) if text.contains(['\\', '"']) => return Err(Error::at(apos, "a seed is plain text, without escapes")),
                                 Some(text) if text.len() <= 32 => accounts::Seed::Str(text.to_string()),
                                 Some(_) => return Err(Error::at(apos, "a seed is at most 32 bytes")),
                                 None if !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_') => accounts::Seed::Account(part),
-                                None => return Err(Error::at(apos, "`#[seeds(..)]` takes strings in quotes and the names of other accounts")),
+                                None if part.strip_prefix("args.").is_some_and(|a| !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_')) => {
+                                    accounts::Seed::Arg(part["args.".len()..].to_string())
+                                }
+                                None => return Err(Error::at(apos, "`#[seeds(..)]` takes strings in quotes, the names of other accounts and instruction arguments as `args.name`")),
                             };
                             seeds.push(seed);
                         }

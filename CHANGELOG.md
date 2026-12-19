@@ -52,6 +52,9 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   non-transferable mints); the language reference now says so.
 
 ### Compiler
+- `#[seeds(..)]` can use instruction arguments, as `args.name`: an escrow
+  declares `#[seeds("escrow", maker, args.seed)]` and its address is
+  checked, not computed by hand. The IDL lists them as `{ "arg": .. }`.
 - IDL errors carry messages: an `#[error]` variant's `///` doc comment is
   its `msg`, and the generated check codes have theirs.
 - Declared PDAs and token accounts in `#[accounts]` structs:

@@ -591,3 +591,51 @@ fn token_2022_extensions_can_be_refused() {
     let extended_account = [plain[0].clone(), (t, owned(token_data(&mint, &user, 1, true), TOKEN_2022), false)];
     assert_eq!(run_with(src, &extended_account), 2011);
 }
+
+/// `#[seeds(.., args.name)]`: an address derived from instruction
+/// arguments, as an escrow's.
+#[test]
+fn seeds_from_instruction_arguments() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Escrow { amount: u64, bump: u64 }
+#[accounts]
+struct Make {
+    #[signer] maker: Account,
+    #[seeds("escrow", maker, args.seed, args.taker)] #[init] #[writable] escrow: Account<Escrow>,
+}
+#[instruction(0)]
+fn make(a: &Make, seed: u64, taker: Pubkey, amount: u64) -> u64 {
+    a.escrow.amount = amount;
+    a.escrow.bump = a.escrow_bump;
+    0
+}
+"#;
+    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    assert!(json.contains(r#""seeds": [{ "const": "escrow" }, { "account": "maker" }, { "arg": "seed" }, { "arg": "taker" }]"#), "{json}");
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let maker = s.user.pubkey();
+    let taker = Address::new_unique();
+    let seed = 0x1234_5678_9abc_def0u64;
+    let (escrow, bump) = Address::find_program_address(&[b"escrow", maker.as_ref(), &seed.to_le_bytes(), taker.as_ref()], &s.id);
+    let (other, _) = Address::find_program_address(&[b"escrow", maker.as_ref(), &(seed + 1).to_le_bytes(), taker.as_ref()], &s.id);
+    for k in [escrow, other] {
+        s.svm.set_account(k, Account { lamports: 1_000_000_000, data: vec![0; 24], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    }
+    let data = |seed: u64| [vec![0u8], seed.to_le_bytes().to_vec(), taker.as_ref().to_vec(), 500u64.to_le_bytes().to_vec()].concat();
+    let metas = |k: Address| vec![AccountMeta::new(maker, true), AccountMeta::new(k, false)];
+    // Another seed's escrow is refused; the right one is made.
+    let e = send(&mut s, metas(other), data(seed)).unwrap_err().0;
+    assert!(e.contains("Custom(2008)"), "{e}");
+    send(&mut s, metas(escrow), data(seed)).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    let d = s.svm.get_account(&escrow).unwrap().data;
+    assert_eq!(u64::from_le_bytes(d[8..16].try_into().unwrap()), 500);
+    assert_eq!(u64::from_le_bytes(d[16..24].try_into().unwrap()), bump as u64);
+
+    // An instruction without the argument doesn't compile.
+    let bad = src.replace("seed: u64, taker", "taker");
+    let e = rattle_svm::compile(&bad).err().expect("no `seed` argument").to_string();
+    assert!(e.contains("use `args.seed`, which this instruction doesn't take"), "{e}");
+}

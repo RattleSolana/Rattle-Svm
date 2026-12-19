@@ -84,7 +84,7 @@ in `playground/rattle_svm.js`, which returns it parsed.
 | `data` | Absent: untyped. Otherwise the name of an entry in `accounts`: the account's data must be at least that size. |
 | `discriminator` | Absent or `null`: an untyped account's first 8 bytes aren't checked, a typed one's must be its type's `discriminator`. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
 | `init` | Present and `true`: the account is being made a `data`: its first 8 bytes must be 0, and the program writes the discriminator there. |
-| `seeds` | Absent: not checked. Otherwise the account is the program's address for these seeds, in order: `{ "const": "text" }` (the string's bytes) or `{ "account": "name" }` (that account's key). A client can derive it. |
+| `seeds` | Absent: not checked. Otherwise the account is the program's address for these seeds, in order: `{ "const": "text" }` (the string's bytes), `{ "account": "name" }` (that account's key) or `{ "arg": "name" }` (that instruction argument's bytes, as encoded in the instruction data). A client can derive it. |
 | `token` | Absent: not checked. Otherwise an initialized SPL token account, `mint` and `authority` (each optional) naming the accounts that must be its mint and owner, and `allowFrozen: true` when a frozen one passes too. |
 | `mint` | Present and `true`: an SPL token mint. |
 | `noExtensions` | Present and `true`: the mint or token account has no Token-2022 extensions. |

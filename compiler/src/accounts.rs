@@ -82,6 +82,34 @@ pub fn discriminator(type_name: &str) -> u64 {
 pub enum Seed {
     Str(String),
     Account(String),
+    /// `args.name`: an argument of the instruction, its bytes as in the
+    /// instruction data (little-endian).
+    Arg(String),
+}
+
+/// The instruction arguments an `#[accounts]` struct's seeds use, each
+/// once, in order: the dispatcher stores where each one is in a table at
+/// `seed_scratch(fields).2` before loading the accounts.
+pub fn arg_seeds(fields: &[AccField]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in fields.iter().filter_map(|f| f.seeds.as_ref()).flatten() {
+        if let Seed::Arg(n) = s {
+            if !out.contains(n) {
+                out.push(n.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Where a struct's address derivations work, just past the loaded struct:
+/// the seeds' (pointer, length) pairs, the derived address and bump, and
+/// the table of instruction arguments used as seeds.
+fn seed_scratch(fields: &[AccField]) -> (u64, u64, u64) {
+    let (_, program_id) = layout(fields);
+    let scratch = (STRUCT_AT + program_id + 8).div_ceil(8) * 8;
+    let out_at = scratch + 16 * 16;
+    (scratch, out_at, out_at + 40)
 }
 
 /// Who must own an account.
@@ -356,9 +384,9 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         format!("({})", (0..4).map(|i| format!("sol::load_u64({at} + {}) == {:#x}", i * 8, w[i])).collect::<Vec<_>>().join(" && "))
     };
     // Seeds and the derived address go just past the struct.
-    let scratch = (STRUCT_AT + program_id + 8).div_ceil(8) * 8;
-    let out_at = scratch + 16 * 16;
-    if fields.iter().any(|f| f.seeds.is_some()) && out_at + 40 > WALK_TABLE {
+    let (scratch, out_at, arg_table) = seed_scratch(fields);
+    let args = arg_seeds(fields);
+    if fields.iter().any(|f| f.seeds.is_some()) && arg_table + 16 * args.len() as u64 > WALK_TABLE {
         return Err(Error::at(pos, format!("`{name}` has too many accounts to also derive addresses")));
     }
     let mut second = String::new();
@@ -414,6 +442,10 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
                 let (ptr, len) = match seed {
                     Seed::Str(text) => (format!("\"{text}\".as_ptr()"), text.len().to_string()),
                     Seed::Account(n) => (format!("a{} + 8", index(n, "`#[seeds(..)]`")?), "32".to_string()),
+                    Seed::Arg(n) => {
+                        let j = args.iter().position(|a| a == n).unwrap() as u64;
+                        (format!("sol::load_u64({:#x})", arg_table + 16 * j), format!("sol::load_u64({:#x})", arg_table + 16 * j + 8))
+                    }
                 };
                 second.push_str(&format!("    sol::store_u64({:#x}, {ptr});\n    sol::store_u64({:#x}, {len});\n", scratch + 16 * i as u64, scratch + 16 * i as u64 + 8));
             }
@@ -444,9 +476,16 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         s.push_str(&format!("    sol::store_u64(a{k} + 88, {d:#x});\n"));
     }
     s.push_str(&format!("    {STRUCT_AT:#x}\n}}\n\n"));
+    // Seeds from instruction arguments need the dispatcher, which knows
+    // where they are.
+    let guard = if args.is_empty() {
+        String::new()
+    } else {
+        format!("    sol::log(\"{name}: its seeds use instruction arguments; load it through an #[instruction]\");\n    sol::abort();\n")
+    };
     s.push_str(&format!(
         "{vis}fn {name}__load(input: u64) -> &mut {name} {{
-    __rattle_walk(input);
+{guard}    __rattle_walk(input);
     let r = {name}__try_load();
     if r < 0x1_0000_0000 {{
         sol::log(\"{name}: the accounts failed their checks\");
@@ -476,7 +515,7 @@ fn arg(t: Type, at: &str) -> Option<(u64, String)> {
 }
 
 /// The entry point that dispatches to the `#[instruction(N)]` functions.
-pub fn dispatcher(instrs: &[Instr], errors: &[(String, u64)]) -> Result<String, Error> {
+pub fn dispatcher(instrs: &[Instr], structs: &[AccStruct], errors: &[(String, u64)]) -> Result<String, Error> {
     for (i, a) in instrs.iter().enumerate() {
         if let Some(b) = instrs[..i].iter().find(|b| b.tag == a.tag) {
             return Err(Error::at(a.pos, format!("`{}` and `{}` are both instruction {}", b.name, a.name, a.tag)));
@@ -506,6 +545,7 @@ fn entrypoint(input: u64) -> u64 {
         let mut size = 1u64;
         let mut reads = Vec::new();
         let mut checks = String::new();
+        let mut places: Vec<(String, u64, u64)> = Vec::new();
         for (pname, t) in &ins.args {
             let at = format!("data + {size}");
             let (n, read) = arg(*t, &at)
@@ -517,7 +557,19 @@ fn entrypoint(input: u64) -> u64 {
                 ));
             }
             reads.push(read);
+            places.push((pname.clone(), size, n));
             size += n;
+        }
+        // Where the arguments the accounts' seeds use are.
+        let short = ins.accounts.rsplit("::").next().unwrap_or(&ins.accounts);
+        if let Some(st) = structs.iter().find(|s| s.name == short) {
+            let table = seed_scratch(&st.fields).2;
+            for (j, a) in arg_seeds(&st.fields).iter().enumerate() {
+                let Some((_, off, n)) = places.iter().find(|p| &p.0 == a) else {
+                    return Err(Error::at(ins.pos, format!("`{}`: the seeds of `{short}` use `args.{a}`, which this instruction doesn't take", ins.name)));
+                };
+                checks.push_str(&format!("        sol::store_u64({:#x}, data + {off});\n        sol::store_u64({:#x}, {n});\n", table + 16 * j as u64, table + 16 * j as u64 + 8));
+            }
         }
         let call_args = if reads.is_empty() { String::new() } else { format!(", {}", reads.join(", ")) };
         s.push_str(&format!(
@@ -627,6 +679,7 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
                     .map(|s| match s {
                         Seed::Str(t) => format!("{{ \"const\": {} }}", json_str(t)),
                         Seed::Account(a) => format!("{{ \"account\": {} }}", json_str(a)),
+                        Seed::Arg(a) => format!("{{ \"arg\": {} }}", json_str(a)),
                     })
                     .collect::<Vec<_>>();
                 parts.push(format!("\"seeds\": [{}]", list.join(", ")));
