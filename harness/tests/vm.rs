@@ -74,3 +74,30 @@ fn malformed_input_fails() {
         assert!(r.err.contains("Custom(2)"), "{}", r.err);
     }
 }
+
+/// Ten thousand pseudo-random codes, each run through the VM: only `CODE` opens.
+#[test]
+fn only_the_code_unlocks_over_many_random_codes() {
+    let program = example("unlock");
+    let mut svm = LiteSVM::new().with_mainnet_features();
+    let id = Address::new_unique();
+    svm.add_program(id, &program).unwrap();
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for i in 0..10_000u64 {
+        // splitmix64
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let code = if i == 5_000 { CODE } else { z ^ (z >> 31) };
+        // A distinct second byte of data would change the instruction; vary the
+        // blockhash instead by expiring it, so every transaction is unique.
+        svm.expire_blockhash();
+        let ix = Instruction { program_id: id, accounts: vec![], data: code.to_le_bytes().to_vec() };
+        let tx = Transaction::new(&[&payer], Message::new(&[ix], Some(&payer.pubkey())), svm.latest_blockhash());
+        let ok = svm.send_transaction(tx).is_ok();
+        assert_eq!(ok, code == CODE, "code {code:#x}");
+    }
+}
