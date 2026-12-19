@@ -54,6 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add wasm32-unknown-unknown
+      - run: sudo apt-get install -y binaryen
       - run: sh scripts/build-wasm.sh
       - uses: actions/setup-node@v4
         with:

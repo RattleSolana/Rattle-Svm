@@ -156,7 +156,7 @@ How it fits together:
   WebAssembly, plain C-ABI functions over linear memory, with no bindings
   generator.
 * [`scripts/build-wasm.sh`](scripts/build-wasm.sh): builds `playground/rattle_svm.wasm`
-  (about 190 KB).
+  (about 210 KB; 90 KB gzipped), built for size and run through wasm-opt.
 * [`playground/rattle_svm.js`](playground/rattle_svm.js): loads it and
   compiles from JavaScript, in a browser or in Node.
 * [`playground/deploy.js`](playground/deploy.js) and [`verify.js`](playground/verify.js):
