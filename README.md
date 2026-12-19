@@ -214,6 +214,13 @@ anything is measured. [Full results, method and caveats](benchmarks/).
 | counter: size | **2,256 B** | 4,832 B | 11,000 B | 83,568 B |
 | counter: compute units | **254** | 256 | 607 | 1,510 |
 | AMM swap: compute units | **545** | 743 | 1,111 | 2,100 |
+| counter, without log syscalls | **54** | 56 | 407 | 1,210 |
+| AMM swap, without log syscalls | **345** | 543 | 911 | 1,800 |
+
+All four implementations log the same lines (Anchor also logs each
+instruction's name), and each log call costs 100 units, so the last two
+rows take those out on every side: the swap's two log calls are 200 of
+Rattle's 545 units. [Like for like](benchmarks/#logging-like-for-like).
 
 Rattle makes the smallest programs of the four, so they're the cheapest to
 deploy. On compute it beats all three on the AMM swap and ties minimal Rust

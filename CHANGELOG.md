@@ -11,6 +11,9 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   annotated listing. Syscall costs are worked out from their arguments;
   the profiles of the examples add up to exactly the units the VM
   reported (tested from the trace alone, over 23 AMM calls among others).
+- Benchmarks: the compute units of each program without its log
+  syscalls, which all four implementations make alike (the AMM swap:
+  345 against pinocchio's 543), in the READMEs and `results.json`.
 - The compiler records each instruction's source place (`Output::lines`),
   kept through the optimizer; `--emit-asm` shows it.
 

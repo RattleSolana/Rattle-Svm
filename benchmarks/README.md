@@ -36,6 +36,28 @@ the program plus the loader's 45-byte header. The Solana CLI reserves twice
 the program's length by default, which roughly doubles these figures
 (`deploy_lamports_cli_2x` in [`results.json`](results.json)).
 
+### Logging, like for like
+
+Every implementation logs the same lines, through the same two syscalls:
+`sol_log_` for a message (100 units for one under 100 bytes) and
+`sol_log_64_` for the numbers (100 units). hello logs once; an increment
+and a swap twice. Anchor also logs the instruction's name (`Instruction:
+SwapXForY`, its default), one more call. Those calls are a fixed cost on
+each side, and a large share of these small programs, so here are the
+units without them (`cu_without_log_syscalls` in
+[`results.json`](results.json), the reported units less 100 per log call
+counted from the sources; `rattle-svm profile` shows the same 200 units
+in syscalls for a Rattle swap):
+
+| Program | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
+|---|---:|---:|---:|---:|
+| hello | **5** (105) | 7 (107) | 54 (154) | 88 (288) |
+| counter (increment) | **54** (254) | 56 (256) | 407 (607) | 1,210 (1,510) |
+| AMM swap (mean of 100) | **345** (545) | 543 (743) | 911 (1,111) | 1,800 (2,100) |
+
+Without the logs the order is the same and the gaps are proportionally
+larger: the swap is 0.64 of pinocchio's units instead of 0.73.
+
 ## What it shows
 
 **Where Rattle wins**
