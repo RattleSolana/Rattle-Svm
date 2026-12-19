@@ -40,7 +40,10 @@
 //!    costs one instruction less on the way through); a `bool` negated or
 //!    normalized only to be tested is tested directly; and a value loaded
 //!    into one register only to be copied to another is loaded into the
-//!    other.
+//!    other; a conditional jump over an unconditional one becomes the
+//!    opposite conditional jump.
+//! 7. **Functions no call reaches** from the entry point go, such as those
+//!    whose every call the code generator inlined.
 //!
 //! Steps 2 to 6 repeat until nothing changes. Nothing here reorders memory
 //! accesses, or removes a call, a store other than to a private stack slot,
@@ -192,6 +195,12 @@ fn uses(n: &Node) -> u16 {
     }
 }
 
+/// The condition that holds exactly when `op`'s doesn't (`jset` has none).
+fn negated(op: u8) -> Option<u8> {
+    const PAIRS: [(u8, u8); 5] = [(0x10, 0x50), (0x20, 0xb0), (0x30, 0xa0), (0x60, 0xd0), (0x70, 0xc0)];
+    PAIRS.iter().find_map(|&(a, b)| if op == a { Some(b) } else if op == b { Some(a) } else { None })
+}
+
 /// The registers a syscall reads: its arguments, for the ones rattle-svm
 /// emits; r1..r5 for any other.
 fn syscall_args(id: i32) -> u16 {
@@ -334,6 +343,33 @@ pub fn optimize(out: &mut Output) {
         }
     }
 
+    // Functions no call reaches from the entry point (all of whose calls
+    // were inlined, say) go.
+    let ranges = opt.ranges(&starts);
+    let mut reached: HashSet<usize> = HashSet::new();
+    let mut work = vec![entry];
+    while let Some(f) = work.pop() {
+        if !reached.insert(f) {
+            continue;
+        }
+        if let Some(&(s, e)) = ranges.iter().find(|r| r.0 == f) {
+            for n in &opt.nodes[s..e] {
+                if !n.dead && is_call(&n.insn) && n.insn.src == 1 {
+                    work.extend(n.target);
+                }
+            }
+        }
+    }
+    let kept: Vec<bool> = starts.iter().map(|s| reached.contains(s)).collect();
+    for &(s, e) in &ranges {
+        if !reached.contains(&s) {
+            for n in &mut opt.nodes[s..e] {
+                n.dead = true;
+            }
+        }
+    }
+    opt.compact(&mut starts, &mut entry);
+
     // Back to instructions, with offsets for the new positions.
     let mut pos = Vec::with_capacity(opt.nodes.len() + 1);
     let mut pc = 0;
@@ -362,6 +398,8 @@ pub fn optimize(out: &mut Output) {
     for (f, s) in out.functions.iter_mut().zip(&starts) {
         f.1 = pos[*s];
     }
+    let mut keep = kept.into_iter();
+    out.functions.retain(|_| keep.next().unwrap_or(true));
     out.entry = pos[entry];
 }
 
@@ -1134,6 +1172,26 @@ impl Optimizer {
         let mut changed = false;
         let mut k = s;
         while k < e {
+            // A conditional jump over an unconditional one,
+            // `jCC a, b, +1; ja L`, is `jNOT-CC a, b, L`.
+            if k + 2 < e {
+                let (n0, n1) = (self.nodes[k], self.nodes[k + 1]);
+                if is_cond(&n0.insn)
+                    && n0.target == Some(k + 2)
+                    && is_ja(&n1.insn)
+                    && n1.target.is_some_and(|t| t >= s && t < e)
+                    && into[k + 1] == 0
+                {
+                    if let Some(op) = negated(n0.insn.opc & 0xf0) {
+                        self.nodes[k].insn.opc = (n0.insn.opc & 0x0f) | op;
+                        self.nodes[k].target = n1.target;
+                        self.nodes[k + 1].dead = true;
+                        changed = true;
+                        k += 2;
+                        continue;
+                    }
+                }
+            }
             if k + 3 < e {
                 let [n0, n1, n2, n3] = [self.nodes[k], self.nodes[k + 1], self.nodes[k + 2], self.nodes[k + 3]];
                 let x = n0.insn.dst;
