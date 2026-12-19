@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 400" width="900" height="400" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<style>
+.bg{fill:#ffffff} .t{font-size:15px;font-weight:600;fill:#1f2328} .g{font-size:13px;fill:#1f2328} .v{font-size:11px;fill:#59636e} .l{font-size:12px;fill:#1f2328}
+@media (prefers-color-scheme: dark){.bg{fill:#0d1117} .t,.g,.l{fill:#e6edf3} .v{fill:#9198a1}}
+</style>
+<rect class="bg" width="900" height="400" rx="8"/>
+<text x="20" y="34" class="t">Program size (bytes, smaller is better)</text>
+<text x="20" y="102.33333333333334" class="g">hello</text>
+<rect x="90" y="54.0" width="4.5" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="99.5" y="67.7" class="v">776</text>
+<rect x="90" y="73.7" width="20.0" height="16.7" rx="2" fill="#5b7fd6"/>
+<text x="115.0" y="87.3" class="v">3,456</text>
+<rect x="90" y="93.3" width="61.1" height="16.7" rx="2" fill="#9a7fd1"/>
+<text x="156.1" y="107.0" class="v">10,552</text>
+<rect x="90" y="113.0" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
+<text x="385.0" y="126.7" class="v">50,088</text>
+<text x="20" y="199.00000000000003" class="g">counter</text>
+<rect x="90" y="150.7" width="16.4" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="111.4" y="164.3" class="v">4,728</text>
+<rect x="90" y="170.3" width="16.8" height="16.7" rx="2" fill="#5b7fd6"/>
+<text x="111.8" y="184.0" class="v">4,832</text>
+<rect x="90" y="190.0" width="38.2" height="16.7" rx="2" fill="#9a7fd1"/>
+<text x="133.2" y="203.7" class="v">11,000</text>
+<rect x="90" y="209.7" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
+<text x="385.0" y="223.3" class="v">83,568</text>
+<text x="20" y="295.6666666666667" class="g">AMM swap</text>
+<rect x="90" y="247.3" width="41.6" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="136.6" y="261.0" class="v">14,712</text>
+<rect x="90" y="267.0" width="34.2" height="16.7" rx="2" fill="#5b7fd6"/>
+<text x="129.2" y="280.7" class="v">12,104</text>
+<rect x="90" y="286.7" width="54.7" height="16.7" rx="2" fill="#9a7fd1"/>
+<text x="149.7" y="300.3" class="v">19,344</text>
+<rect x="90" y="306.3" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
+<text x="385.0" y="320.0" class="v">102,616</text>
+<text x="460" y="34" class="t">Compute units per call (smaller is better)</text>
+<text x="460" y="102.33333333333334" class="g">hello</text>
+<rect x="530" y="54.0" width="110.8" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="645.8" y="67.7" class="v">110</text>
+<rect x="530" y="73.7" width="107.7" height="16.7" rx="2" fill="#5b7fd6"/>
+<text x="642.7" y="87.3" class="v">107</text>
+<rect x="530" y="93.3" width="155.1" height="16.7" rx="2" fill="#9a7fd1"/>
+<text x="690.1" y="107.0" class="v">154</text>
+<rect x="530" y="113.0" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
+<text x="825.0" y="126.7" class="v">288</text>
+<text x="460" y="199.00000000000003" class="g">counter</text>
+<rect x="530" y="150.7" width="92.2" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="627.2" y="164.3" class="v">480</text>
+<rect x="530" y="170.3" width="49.2" height="16.7" rx="2" fill="#5b7fd6"/>
+<text x="584.2" y="184.0" class="v">256</text>
+<rect x="530" y="190.0" width="116.6" height="16.7" rx="2" fill="#9a7fd1"/>
+<text x="651.6" y="203.7" class="v">607</text>
+<rect x="530" y="209.7" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
+<text x="825.0" y="223.3" class="v">1,510</text>
+<text x="460" y="295.6666666666667" class="g">AMM swap</text>
+<rect x="530" y="247.3" width="290.0" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="825.0" y="261.0" class="v">7,056</text>
+<rect x="530" y="267.0" width="30.5" height="16.7" rx="2" fill="#5b7fd6"/>
+<text x="565.5" y="280.7" class="v">743</text>
+<rect x="530" y="286.7" width="45.7" height="16.7" rx="2" fill="#9a7fd1"/>
+<text x="580.7" y="300.3" class="v">1,111</text>
+<rect x="530" y="306.3" width="86.3" height="16.7" rx="2" fill="#d08a3a"/>
+<text x="621.3" y="320.0" class="v">2,100</text>
+<rect x="20" y="372" width="12" height="12" rx="2" fill="#2f9e6e"/>
+<text x="38" y="382" class="l">Rattle</text>
+<rect x="103.2" y="372" width="12" height="12" rx="2" fill="#5b7fd6"/>
+<text x="121.2" y="382" class="l">Rust (pinocchio)</text>
+<rect x="258.4" y="372" width="12" height="12" rx="2" fill="#9a7fd1"/>
+<text x="276.4" y="382" class="l">Rust (solana-program)</text>
+<rect x="449.6" y="372" width="12" height="12" rx="2" fill="#d08a3a"/>
+<text x="467.6" y="382" class="l">Anchor</text>
+</svg>

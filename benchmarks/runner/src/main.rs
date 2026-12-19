@@ -290,7 +290,8 @@ fn main() {
                 "hello" => run.hello_cu as f64,
                 "counter" => mean(&run.counter_cu),
                 _ => mean(&run.swap_cu),
-            };
+            }
+            .round();
             // ProgramData = 45-byte loader header + the program; the CLI
             // reserves twice the program's length by default.
             let deploy = rent.minimum_balance_for_rent_exemption(45 + size);
@@ -306,7 +307,7 @@ fn main() {
             }
             first = false;
             json.push_str(&format!(
-                "    {{\"program\": \"{program}\", \"implementation\": \"{}\", \"key\": \"{}\", \"size\": {size}, \"cu\": {cu:.1}, \"deploy_lamports\": {deploy}, \"deploy_lamports_cli_2x\": {deploy_2x}{}}}",
+                "    {{\"program\": \"{program}\", \"implementation\": \"{}\", \"key\": \"{}\", \"size\": {size}, \"cu\": {cu}, \"deploy_lamports\": {deploy}, \"deploy_lamports_cli_2x\": {deploy_2x}{}}}",
                 kind.name(),
                 kind.key(),
                 if program == "amm" {
