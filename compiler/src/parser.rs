@@ -622,6 +622,7 @@ impl Parser {
                 seeds: None,
                 token: None,
                 mint: false,
+                no_extensions: false,
                 pos: fpos,
             };
             for (a, args, apos) in attrs {
@@ -663,6 +664,10 @@ impl Parser {
                         f.seeds = Some(seeds);
                     }
                     "mint" if args.is_empty() => f.mint = true,
+                    "mint" if args == "no_extensions" => {
+                        f.mint = true;
+                        f.no_extensions = true;
+                    }
                     "token" => {
                         let mut check = accounts::TokenCheck::default();
                         for part in split_args(&args) {
@@ -670,7 +675,8 @@ impl Parser {
                                 Some(("mint", v)) => check.mint = Some(v),
                                 Some(("authority", v)) => check.authority = Some(v),
                                 None if part == "allow_frozen" => check.allow_frozen = true,
-                                _ => return Err(Error::at(apos, "`#[token(..)]` takes `mint = account`, `authority = account` and `allow_frozen`")),
+                                None if part == "no_extensions" => f.no_extensions = true,
+                                _ => return Err(Error::at(apos, "`#[token(..)]` takes `mint = account`, `authority = account`, `allow_frozen` and `no_extensions`")),
                             }
                         }
                         f.token = Some(check);

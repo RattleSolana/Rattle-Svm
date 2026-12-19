@@ -87,6 +87,7 @@ in `playground/rattle_svm.js`, which returns it parsed.
 | `seeds` | Absent: not checked. Otherwise the account is the program's address for these seeds, in order: `{ "const": "text" }` (the string's bytes) or `{ "account": "name" }` (that account's key). A client can derive it. |
 | `token` | Absent: not checked. Otherwise an initialized SPL token account, `mint` and `authority` (each optional) naming the accounts that must be its mint and owner, and `allowFrozen: true` when a frozen one passes too. |
 | `mint` | Present and `true`: an SPL token mint. |
+| `noExtensions` | Present and `true`: the mint or token account has no Token-2022 extensions. |
 
 No account may appear twice among an instruction's declared accounts.
 

@@ -574,3 +574,16 @@ fn f(a: &S) -> u64 { if a.config.admin == 7 { 0 } else { 9 } }
     let e = send(&mut s, metas(note), vec![0]).unwrap_err().0;
     assert!(e.contains("Custom(2007)"), "{e}");
 }
+
+#[test]
+fn token_2022_extensions_can_be_refused() {
+    let src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, #[mint(no_extensions)] mint: Account, #[token(mint = mint, no_extensions)] t: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let (mint, t, user) = (Address::new_unique(), Address::new_unique(), Address::new_unique());
+    let plain = [(mint, owned(mint_data(false), TOKEN_2022), false), (t, owned(token_data(&mint, &user, 1, false), TOKEN_2022), false)];
+    assert_eq!(run_with(src, &plain), 0);
+    // A mint with extensions (a permanent delegate, a transfer hook, ..).
+    let extended_mint = [(mint, owned(mint_data(true), TOKEN_2022), false), plain[1].clone()];
+    assert_eq!(run_with(src, &extended_mint), 2011);
+    let extended_account = [plain[0].clone(), (t, owned(token_data(&mint, &user, 1, true), TOKEN_2022), false)];
+    assert_eq!(run_with(src, &extended_account), 2011);
+}

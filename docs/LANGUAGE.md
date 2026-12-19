@@ -880,6 +880,13 @@ whose data is a `T`), with attributes for what to check:
 | `#[token(mint = m, authority = u)]` | it is an initialized, unfrozen SPL token account of mint `m` (under the same token program as `m`), owned by `u`; both are optional and name other accounts. Owned by the Token or Token-2022 program, and 165 bytes, or a Token-2022 account with extensions (its account type byte saying token account). Add `allow_frozen` to accept a frozen account too |
 | `#[mint]` | it is an initialized SPL token mint: owned by a token program, and 82 bytes, or a Token-2022 mint with extensions (more than 165 bytes, its account type byte saying mint); never a token account, whose fields would read as a forged supply and decimals |
 
+`no_extensions`, as `#[mint(no_extensions)]` or in `#[token(..)]`, refuses
+Token-2022 accounts with extensions: only the plain 82 or 165 bytes pass.
+Without it, extensions are allowed and not inspected: a mint may have a
+permanent delegate (who can move or burn anyone's tokens), a transfer fee
+or hook, or be non-transferable, and a program that moves such tokens
+must look at the extensions itself or refuse them.
+
 Seeds, mints and authorities are checked after every account's own
 checks, so they may name accounts declared later. A seeded account's bump
 is in the struct as `name_bump`, ready for `invoke_signed`:

@@ -46,6 +46,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   each account type's `discriminator`. `#[discriminator(N)]` still sets
   the value instead. Existing accounts and clients must move their data 8
   bytes on; programs that create accounts declare them `#[init]`.
+- `no_extensions` (`#[mint(no_extensions)]`, `#[token(.., no_extensions)]`)
+  refuses Token-2022 accounts with extensions, which the checks don't
+  inspect (a permanent delegate, transfer fees and hooks,
+  non-transferable mints); the language reference now says so.
 
 ### Compiler
 - Declared PDAs and token accounts in `#[accounts]` structs:

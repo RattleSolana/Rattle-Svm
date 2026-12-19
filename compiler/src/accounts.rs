@@ -115,6 +115,9 @@ pub struct AccField {
     pub token: Option<TokenCheck>,
     /// `#[mint]`: an SPL token mint.
     pub mint: bool,
+    /// `no_extensions` in `#[mint(..)]` or `#[token(..)]`: no Token-2022
+    /// extensions (the plain 82 or 165 bytes).
+    pub no_extensions: bool,
     pub pos: Pos,
 }
 
@@ -365,10 +368,19 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             // overlap.
             let (len, kind, what) = if f.mint { (82, 1, "a mint") } else { (165, 2, "a token account") };
             second.push_str(&format!(
-                "    if {} {{\n        sol::log(\"{who}: must be owned by a token program\");\n        return 2004;\n    }}\n    let len{k} = sol::load_u64(a{k} + 80);\n    if len{k} != {len} && !({} && len{k} > 165 && sol::load_u8(a{k} + 88 + 165) == {kind}) {{\n        sol::log(\"{who}: not {what}\");\n        return 2011;\n    }}\n",
+                "    if {} {{\n        sol::log(\"{who}: must be owned by a token program\");\n        return 2004;\n    }}\n",
                 is_token_program(&format!("a{k} + 40")),
-                is_token_2022(&format!("a{k} + 40")),
             ));
+            if f.no_extensions {
+                second.push_str(&format!(
+                    "    if sol::load_u64(a{k} + 80) != {len} {{\n        sol::log(\"{who}: not {what} without extensions\");\n        return 2011;\n    }}\n"
+                ));
+            } else {
+                second.push_str(&format!(
+                    "    let len{k} = sol::load_u64(a{k} + 80);\n    if len{k} != {len} && !({} && len{k} > 165 && sol::load_u8(a{k} + 88 + 165) == {kind}) {{\n        sol::log(\"{who}: not {what}\");\n        return 2011;\n    }}\n",
+                    is_token_2022(&format!("a{k} + 40")),
+                ));
+            }
         }
         if f.mint {
             second.push_str(&format!("    if sol::load_u8(a{k} + 88 + 45) != 1 {{\n        sol::log(\"{who}: not initialized\");\n        return 2012;\n    }}\n"));
@@ -630,6 +642,9 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             }
             if f.mint {
                 parts.push("\"mint\": true".into());
+            }
+            if f.no_extensions {
+                parts.push("\"noExtensions\": true".into());
             }
             out.push_str(if j == 0 { "\n" } else { ",\n" });
             out.push_str(&format!("        {{ {} }}", parts.join(", ")));
