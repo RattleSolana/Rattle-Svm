@@ -297,8 +297,11 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         if let Some((text, words)) = &f.address {
             s.push_str(&key_check(&format!("a{k} + 8"), words, &format!("{who}: must be {text}"), 2006));
         }
+        // The discriminator, when there is one, is read whole: at least 8
+        // bytes, even for a smaller `T`.
         let min = match (&f.data, f.discriminator) {
-            (Some(t), _) => Some(format!("{t}::SIZE")),
+            (Some(t), Some(_)) => Some(format!("{t}::SIZE.max(8)")),
+            (Some(t), None) => Some(format!("{t}::SIZE")),
             (None, Some(_)) => Some("8".to_string()),
             (None, None) => None,
         };

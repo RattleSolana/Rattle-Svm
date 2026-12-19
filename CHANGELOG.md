@@ -20,6 +20,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   with extensions (its account type byte 2), initialized (2012), not
   frozen (2013 `Frozen`, unless `#[token(allow_frozen)]`), and under its
   mint's token program (2004).
+- An `Account<T>` with a `#[discriminator]` and a `T` under 8 bytes was
+  checked for `T::SIZE` bytes, so the discriminator's read could pass the
+  end of the data and fail the transaction with the runtime's
+  `AccountDataTooSmall` rather than 2005 `DataTooSmall`. It now needs at
+  least 8 bytes.
 
 ### Compiler
 - Declared PDAs and token accounts in `#[accounts]` structs:

@@ -485,3 +485,16 @@ fn a_token_account_must_be_a_live_token_account() {
     assert_eq!(run_with(&src(""), &with(token_data(&mint, &user, 1, false), TOKEN_2022)), 2004);
     assert_eq!(run_with(&src(""), &[t22_mint, (t, owned(token_data(&mint, &user, 1, false), TOKEN), false)]), 2004);
 }
+
+#[test]
+fn a_discriminator_is_never_read_past_the_data() {
+    let src = "use sol::*;\n#[repr(C)]\nstruct Tiny { a: u8 }\n#[accounts]\nstruct S { #[signer] user: Account, #[discriminator(5)] t: Account<Tiny> }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let key = Address::new_unique();
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap();
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.set_account(key, Account { lamports: 1_000_000_000, data: vec![5], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    let metas = vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new_readonly(key, false)];
+    let e = send(&mut s, metas, vec![0]).unwrap_err().0;
+    assert!(e.contains("Custom(2005)"), "{e}");
+}
