@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+//! The smallest Solana program: logs a line and succeeds.
+
+use sol::log;
+
+#[entrypoint]
+#[total]
+fn entrypoint(input: u64) -> u64
+    ensures { result ≡ 0 }
+{
+    log("hello from Rattle");
+    0
+}

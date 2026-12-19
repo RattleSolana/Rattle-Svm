@@ -1,0 +1,49 @@
+#![dialect(Rust)]
+//! A lock that opens for one 8-byte code.
+//!
+//! Send the code as the instruction's data, with no accounts. The program
+//! logs "unlocked" and succeeds if the code is right; any other input fails
+//! with an error code and changes nothing.
+
+use sol::{log, load_u64};
+
+/// The code that opens the lock.
+const CODE: u64 = 0x5241_5454_4c45_2121; // "RATTLE!!" read as a little-endian u64
+
+/// Error codes the program returns.
+const WRONG_CODE: u64 = 1;
+const BAD_INPUT: u64 = 2;
+
+/// Whether `code` opens the lock: exactly when it equals `CODE`.
+#[total]
+#[never_panics]
+fn opens(code: u64) -> bool
+    ensures { result ≡ (code ≡ CODE) }
+{
+    code == CODE
+}
+
+/// Solana passes `input`: the number of accounts (u64), then, with no
+/// accounts, the instruction data's length (u64) and the data itself.
+#[entrypoint]
+#[total]
+#[never_panics]
+fn entrypoint(input: u64) -> u64
+    ensures unlock_iff_code { result ≡ 0 ↔ (num_accounts ≡ 0 ∧ data_len ≡ 8 ∧ data ≡ CODE) }
+{
+    let num_accounts = load_u64(input);
+    if num_accounts != 0 {
+        return BAD_INPUT;
+    }
+    let data_len = load_u64(input + 8);
+    if data_len != 8 {
+        return BAD_INPUT;
+    }
+    if opens(load_u64(input + 16)) {
+        log("unlocked");
+        0
+    } else {
+        log("wrong code");
+        WRONG_CODE
+    }
+}

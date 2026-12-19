@@ -1,4 +1,58 @@
-fn main() {
-    eprintln!("rattle-svm: the compiler is not wired up yet");
-    std::process::exit(2);
+//! `rattle-svm build program.rt -o program.so [--emit-asm]`
+
+use std::process::ExitCode;
+
+fn usage() -> ExitCode {
+    eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm]");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("build") || args.len() < 2 {
+        return usage();
+    }
+    let input = &args[1];
+    let mut output = None;
+    let mut emit_asm = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" if i + 1 < args.len() => {
+                output = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--emit-asm" => emit_asm = true,
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let output = output.unwrap_or_else(|| {
+        let stem = input.strip_suffix(".rt").unwrap_or(input);
+        format!("{stem}.so")
+    });
+    let src = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rattle-svm: can't read {input}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out = match rattle_svm::compile_to_output(&src) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{input}:{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if emit_asm {
+        print!("{}", rattle_svm::asm::listing(&out));
+    }
+    let bytes = rattle_svm::elf::write(&out);
+    if let Err(e) = std::fs::write(&output, &bytes) {
+        eprintln!("rattle-svm: can't write {output}: {e}");
+        return ExitCode::FAILURE;
+    }
+    eprintln!("rattle-svm: wrote {output} ({} instructions, {} bytes)", out.text.len(), bytes.len());
+    ExitCode::SUCCESS
 }
