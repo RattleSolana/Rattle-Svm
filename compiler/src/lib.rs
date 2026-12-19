@@ -6,6 +6,7 @@ pub mod asm;
 pub mod ast;
 pub mod codegen;
 pub mod elf;
+pub mod interp;
 pub mod error;
 pub mod lexer;
 pub mod parser;

@@ -1,0 +1,719 @@
+//! A reference interpreter for the syntax tree.
+//!
+//! It runs a program directly, without compiling it, with the semantics
+//! rattle-svm promises: the same typing of literals from their context, the
+//! same left-to-right evaluation, the same checked arithmetic and the same
+//! panic messages. Differential tests run programs here and in Solana's VM
+//! and require the same logs and the same outcome, so a code-generation bug
+//! shows up as a disagreement.
+//!
+//! Memory: the heap (32 KiB at 0x3_0000_0000, zeroed) and the input region
+//! (at 0x4_0000_0000, from the caller) can be read and written; anything else
+//! faults. Builtins that need the real runtime (cross-program calls, program
+//! addresses, `as_ptr`, `log_pubkey`) are reported as unsupported.
+
+use std::collections::HashMap;
+
+use crate::ast::*;
+
+pub const HEAP_START: u64 = 0x3_0000_0000;
+pub const HEAP_SIZE: usize = 32 * 1024;
+pub const INPUT_START: u64 = 0x4_0000_0000;
+
+/// Why a run stopped without returning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// A checked operation failed; its message has been logged.
+    Panic,
+    /// `sol::abort()`.
+    Abort,
+    /// A load or store outside the memory the program can reach, or a log of
+    /// invalid UTF-8; the VM fails the same way.
+    Fault(String),
+    /// Something this interpreter doesn't model.
+    Unsupported(String),
+    /// More steps than the limit; a sign of a runaway loop.
+    StepLimit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// What the program logged, without Solana's `Program log: ` prefix.
+    pub logs: Vec<String>,
+    /// The entry point's return value, or why it stopped.
+    pub result: Result<u64, Stop>,
+}
+
+pub struct Config {
+    /// The bytes of the input region.
+    pub input: Vec<u8>,
+    /// What `sol::slot()` returns.
+    pub slot: u64,
+    pub step_limit: u64,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config { input: Vec::new(), slot: 0, step_limit: 10_000_000 }
+    }
+}
+
+/// Runs the program's entry point.
+pub fn run(program: &Program, config: Config) -> Outcome {
+    let mut m = Machine {
+        fns: HashMap::new(),
+        consts: HashMap::new(),
+        imports: HashMap::new(),
+        scopes: Vec::new(),
+        ret: Type::Unit,
+        logs: Vec::new(),
+        heap: vec![0; HEAP_SIZE],
+        input: config.input,
+        slot: config.slot,
+        steps: 0,
+        step_limit: config.step_limit,
+    };
+    let mut entry = None;
+    for item in &program.items {
+        match item {
+            Item::Fn(f) => {
+                if f.attrs.iter().any(|a| a == "entrypoint") {
+                    entry = Some(f.name.clone());
+                }
+                m.fns.insert(f.name.clone(), f);
+            }
+            Item::Const(c) => match const_eval(&c.value, &m.consts) {
+                Some(v) => {
+                    m.consts.insert(c.name.clone(), (v as u64, c.ty));
+                }
+                None => return m.finish(Err(Stop::Unsupported(format!("constant `{}`", c.name)))),
+            },
+            Item::Use(paths, _) => {
+                for path in paths {
+                    let last = path.last().cloned().unwrap_or_default();
+                    if last == "*" {
+                        for name in BUILTINS {
+                            m.imports.insert(name.to_string(), ());
+                        }
+                    } else {
+                        m.imports.insert(last, ());
+                    }
+                }
+            }
+        }
+    }
+    let entry = entry.unwrap_or_else(|| "entrypoint".to_string());
+    let Some(f) = m.fns.get(&entry).copied() else {
+        return m.finish(Err(Stop::Unsupported("no entry point".into())));
+    };
+    let args = if f.params.is_empty() { vec![] } else { vec![V::Int(INPUT_START, Type::U64)] };
+    let result = match m.call_fn(f, args) {
+        Ok(V::Int(v, _)) => Ok(v),
+        Ok(other) => Err(Stop::Unsupported(format!("the entry point returned {other:?}"))),
+        Err(Flow::Stop(s)) => Err(s),
+        Err(_) => Err(Stop::Unsupported("control flow escaped the entry point".into())),
+    };
+    m.finish(result)
+}
+
+const BUILTINS: [&str; 18] = [
+    "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "store_u8",
+    "store_u16", "store_u32", "store_u64", "slot", "invoke_signed", "create_program_address",
+    "try_find_program_address", "memcpy", "log_pubkey", "memcmp",
+];
+
+/// A value. Integers carry their type, which decides their width.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum V {
+    Int(u64, Type),
+    Bool(bool),
+    Bytes(Vec<u8>, Type),
+    Unit,
+}
+
+impl V {
+    fn ty(&self) -> Type {
+        match self {
+            V::Int(_, t) | V::Bytes(_, t) => *t,
+            V::Bool(_) => Type::Bool,
+            V::Unit => Type::Unit,
+        }
+    }
+
+    /// The value as a machine word: integers, and booleans as 0 or 1.
+    fn word(&self) -> u64 {
+        match self {
+            V::Int(v, _) => *v,
+            V::Bool(b) => *b as u64,
+            _ => 0,
+        }
+    }
+}
+
+/// How evaluation left an expression other than with a value.
+enum Flow {
+    Break,
+    Continue,
+    Return(V),
+    Stop(Stop),
+}
+
+type R = Result<V, Flow>;
+
+fn stop<T>(s: Stop) -> Result<T, Flow> {
+    Err(Flow::Stop(s))
+}
+
+fn unsupported<T>(what: impl Into<String>) -> Result<T, Flow> {
+    stop(Stop::Unsupported(what.into()))
+}
+
+fn mask(ty: Type) -> u64 {
+    match ty.bits() {
+        64 => u64::MAX,
+        b => (1u64 << b) - 1,
+    }
+}
+
+struct Machine<'a> {
+    fns: HashMap<String, &'a FnDef>,
+    consts: HashMap<String, (u64, Type)>,
+    imports: HashMap<String, ()>,
+    /// Each scope: a name's value and whether it's `mut`.
+    scopes: Vec<HashMap<String, (V, bool)>>,
+    ret: Type,
+    logs: Vec<String>,
+    heap: Vec<u8>,
+    input: Vec<u8>,
+    slot: u64,
+    steps: u64,
+    step_limit: u64,
+}
+
+impl<'a> Machine<'a> {
+    fn finish(self, result: Result<u64, Stop>) -> Outcome {
+        Outcome { logs: self.logs, result }
+    }
+
+    fn step(&mut self) -> Result<(), Flow> {
+        self.steps += 1;
+        if self.steps > self.step_limit {
+            return stop(Stop::StepLimit);
+        }
+        Ok(())
+    }
+
+    fn panic(&mut self, pos: crate::error::Pos, what: &str) -> Flow {
+        self.logs.push(format!("panicked at {}:{}: {what}", pos.line, pos.col));
+        Flow::Stop(Stop::Panic)
+    }
+
+    fn lookup(&self, name: &str) -> Option<&(V, bool)> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    fn call_fn(&mut self, f: &'a FnDef, args: Vec<V>) -> R {
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let saved_ret = std::mem::replace(&mut self.ret, f.ret);
+        for (p, v) in f.params.iter().zip(args) {
+            self.scopes[0].insert(p.name.clone(), (v, false));
+        }
+        let result = match self.block(&f.body, Some(f.ret)) {
+            Ok(v) => Ok(v),
+            Err(Flow::Return(v)) => Ok(v),
+            Err(other) => Err(other),
+        };
+        self.scopes = saved_scopes;
+        self.ret = saved_ret;
+        result
+    }
+
+    fn block(&mut self, b: &Block, expected: Option<Type>) -> R {
+        self.scopes.push(HashMap::new());
+        let result = (|| {
+            for s in &b.stmts {
+                self.stmt(s)?;
+            }
+            match &b.tail {
+                Some(e) => self.expr(e, expected),
+                None => Ok(V::Unit),
+            }
+        })();
+        self.scopes.pop();
+        result
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Result<(), Flow> {
+        match s {
+            Stmt::Let { name, mutable, ty, init, .. } => {
+                let v = self.expr(init, *ty)?;
+                self.scopes.last_mut().unwrap().insert(name.clone(), (v, *mutable));
+            }
+            Stmt::Expr(e) => {
+                self.expr(e, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- typing
+
+    /// The type of an expression that doesn't depend on its context, with
+    /// the same rules as the code generator.
+    fn type_of(&self, e: &Expr) -> Option<Type> {
+        match &e.kind {
+            ExprKind::Int(_, t) => *t,
+            ExprKind::Bool(_) => Some(Type::Bool),
+            ExprKind::Str(_) => Some(Type::Str),
+            ExprKind::Path(p) if p.len() == 1 => {
+                self.lookup(&p[0]).map(|(v, _)| v.ty()).or_else(|| self.consts.get(&p[0]).map(|c| c.1))
+            }
+            ExprKind::Path(_) => None,
+            ExprKind::Unary(_, x) => self.type_of(x),
+            ExprKind::Binary(op, l, r) => {
+                if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
+                    Some(Type::Bool)
+                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    self.type_of(l)
+                } else {
+                    self.type_of(l).or_else(|| self.type_of(r))
+                }
+            }
+            ExprKind::Assign(..) => Some(Type::Unit),
+            ExprKind::Call(path, _) => {
+                let name = path.last()?;
+                if let Some(f) = self.fns.get(name) {
+                    return Some(f.ret);
+                }
+                Some(match name.as_str() {
+                    "load_u8" => Type::U8,
+                    "load_u16" => Type::U16,
+                    "load_u32" => Type::U32,
+                    "load_u64" | "slot" | "invoke_signed" | "create_program_address" | "try_find_program_address" => Type::U64,
+                    _ => Type::Unit,
+                })
+            }
+            ExprKind::MethodCall(recv, name, _) => match name.as_str() {
+                "len" | "as_ptr" => Some(Type::U64),
+                _ => self.type_of(recv),
+            },
+            ExprKind::Index(..) => Some(Type::U8),
+            ExprKind::Cast(_, t) => Some(*t),
+            ExprKind::If(_, then, _) => match &then.tail {
+                Some(t) => self.type_of(t),
+                None => Some(Type::Unit),
+            },
+            ExprKind::Block(b) => match &b.tail {
+                Some(t) => self.type_of(t),
+                None => Some(Type::Unit),
+            },
+            _ => Some(Type::Unit),
+        }
+    }
+
+    // -------------------------------------------------------- expressions
+
+    fn expr(&mut self, e: &Expr, expected: Option<Type>) -> R {
+        self.step()?;
+        let pos = e.pos;
+        match &e.kind {
+            ExprKind::Int(v, suffix) => {
+                let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(Type::U64);
+                if *v > ty.max() as u128 {
+                    return unsupported("a literal that doesn't fit its type");
+                }
+                Ok(V::Int(*v as u64, ty))
+            }
+            ExprKind::Bool(b) => Ok(V::Bool(*b)),
+            ExprKind::Str(s) => Ok(V::Bytes(s.clone(), if expected == Some(Type::Bytes) { Type::Bytes } else { Type::Str })),
+            ExprKind::Path(path) => {
+                if path.len() == 1 {
+                    if let Some((v, _)) = self.lookup(&path[0]) {
+                        return Ok(v.clone());
+                    }
+                    if let Some(&(v, ty)) = self.consts.get(&path[0]) {
+                        return Ok(V::Int(v, ty));
+                    }
+                }
+                unsupported(format!("unknown name `{}`", path.join("::")))
+            }
+            ExprKind::Unary(op, x) => {
+                let v = self.expr(x, expected)?;
+                match (op, v) {
+                    (UnOp::Not, V::Bool(b)) => Ok(V::Bool(!b)),
+                    (UnOp::Not, V::Int(a, t)) => Ok(V::Int(!a & mask(t), t)),
+                    _ => unsupported("negation"),
+                }
+            }
+            ExprKind::Binary(op, l, r) => self.binary(*op, l, r, expected, pos),
+            ExprKind::Assign(place, op, value) => {
+                let ExprKind::Path(path) = &place.kind else { return unsupported("assignment to a non-variable") };
+                let Some((old, _)) = self.lookup(&path[0]).cloned() else { return unsupported("unknown variable") };
+                let new = match op {
+                    None => self.expr(value, Some(old.ty()))?,
+                    Some(op) => {
+                        let combined = Expr { kind: ExprKind::Binary(*op, place.clone(), value.clone()), pos };
+                        self.expr(&combined, Some(old.ty()))?
+                    }
+                };
+                for scope in self.scopes.iter_mut().rev() {
+                    if let Some(slot) = scope.get_mut(&path[0]) {
+                        slot.0 = new;
+                        break;
+                    }
+                }
+                Ok(V::Unit)
+            }
+            ExprKind::Call(path, args) => self.call(path, args, pos),
+            ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected),
+            ExprKind::Index(base, idx) => {
+                let b = self.expr(base, None)?;
+                let i = self.expr(idx, Some(Type::U64))?.word();
+                let V::Bytes(bytes, _) = b else { return unsupported("indexing a non-slice") };
+                match bytes.get(i as usize) {
+                    Some(&byte) if i < bytes.len() as u64 => Ok(V::Int(byte as u64, Type::U8)),
+                    _ => Err(self.panic(pos, "index out of bounds")),
+                }
+            }
+            ExprKind::Cast(x, to) => {
+                let v = self.expr(x, None)?;
+                Ok(V::Int(v.word() & mask(*to), *to))
+            }
+            ExprKind::If(cond, then, els) => {
+                if self.condition(cond)? {
+                    self.block(then, expected)
+                } else {
+                    match els {
+                        Some(e) => {
+                            let then_ty = then.tail.as_ref().and_then(|t| self.type_of(t));
+                            self.expr(e, expected.or(then_ty))
+                        }
+                        None => Ok(V::Unit),
+                    }
+                }
+            }
+            ExprKind::While(cond, body) => {
+                while self.condition(cond)? {
+                    match self.block(body, None) {
+                        Ok(_) | Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(other) => return Err(other),
+                    }
+                }
+                Ok(V::Unit)
+            }
+            ExprKind::Loop(body) => {
+                loop {
+                    self.step()?;
+                    match self.block(body, None) {
+                        Ok(_) | Err(Flow::Continue) => {}
+                        Err(Flow::Break) => break,
+                        Err(other) => return Err(other),
+                    }
+                }
+                Ok(V::Unit)
+            }
+            ExprKind::Block(b) => self.block(b, expected),
+            ExprKind::Break => Err(Flow::Break),
+            ExprKind::Continue => Err(Flow::Continue),
+            ExprKind::Return(value) => {
+                let v = match value {
+                    Some(v) => self.expr(v, Some(self.ret))?,
+                    None => V::Unit,
+                };
+                Err(Flow::Return(v))
+            }
+        }
+    }
+
+    fn condition(&mut self, cond: &Expr) -> Result<bool, Flow> {
+        match self.expr(cond, Some(Type::Bool))? {
+            V::Bool(b) => Ok(b),
+            _ => unsupported("a non-bool condition"),
+        }
+    }
+
+    fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, expected: Option<Type>, pos: crate::error::Pos) -> R {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let a = self.condition(l)?;
+            if (op == BinOp::And) != a {
+                return Ok(V::Bool(a));
+            }
+            return Ok(V::Bool(self.condition(r)?));
+        }
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let context = if op.is_comparison() { None } else { expected };
+        let operand = if shift {
+            self.type_of(l).or(context)
+        } else {
+            self.type_of(l).or_else(|| self.type_of(r)).or(context)
+        }
+        .unwrap_or(Type::U64);
+        let lv = self.expr(l, Some(operand))?;
+        let lt = lv.ty();
+        let rv = self.expr(r, if shift { Some(Type::U32) } else { Some(lt) })?;
+        let (a, b) = (lv.word(), rv.word());
+
+        if op.is_comparison() {
+            return Ok(V::Bool(match op {
+                BinOp::Eq => a == b,
+                BinOp::Ne => a != b,
+                BinOp::Lt => a < b,
+                BinOp::Le => a <= b,
+                BinOp::Gt => a > b,
+                _ => a >= b,
+            }));
+        }
+        if lt == Type::Bool {
+            return Ok(V::Bool(match op {
+                BinOp::BitAnd => a & b,
+                BinOp::BitOr => a | b,
+                BinOp::BitXor => a ^ b,
+                _ => return unsupported("arithmetic on bools"),
+            } != 0));
+        }
+        let max = lt.max() as u128;
+        let (a128, b128) = (a as u128, b as u128);
+        let v = match op {
+            BinOp::Add => match a128 + b128 {
+                s if s > max => return Err(self.panic(pos, "attempt to add with overflow")),
+                s => s as u64,
+            },
+            BinOp::Sub => match a.checked_sub(b) {
+                Some(d) => d,
+                None => return Err(self.panic(pos, "attempt to subtract with overflow")),
+            },
+            BinOp::Mul => match a128 * b128 {
+                p if p > max => return Err(self.panic(pos, "attempt to multiply with overflow")),
+                p => p as u64,
+            },
+            BinOp::Div if b == 0 => return Err(self.panic(pos, "attempt to divide by zero")),
+            BinOp::Div => a / b,
+            BinOp::Rem if b == 0 => {
+                return Err(self.panic(pos, "attempt to calculate the remainder with a divisor of zero"))
+            }
+            BinOp::Rem => a % b,
+            BinOp::BitAnd => a & b,
+            BinOp::BitOr => a | b,
+            BinOp::BitXor => a ^ b,
+            BinOp::Shl if b >= lt.bits() as u64 => return Err(self.panic(pos, "attempt to shift left with overflow")),
+            BinOp::Shl => (a << b) & mask(lt),
+            BinOp::Shr if b >= lt.bits() as u64 => return Err(self.panic(pos, "attempt to shift right with overflow")),
+            BinOp::Shr => a >> b,
+            _ => unreachable!("handled above"),
+        };
+        Ok(V::Int(v, lt))
+    }
+
+    fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>) -> R {
+        match name {
+            "len" => match self.expr(recv, None)? {
+                V::Bytes(b, _) => Ok(V::Int(b.len() as u64, Type::U64)),
+                _ => unsupported("len of a non-slice"),
+            },
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" if args.len() == 1 => {
+                let ty = self.type_of(recv).or_else(|| self.type_of(&args[0])).or(expected).unwrap_or(Type::U64);
+                let a = self.expr(recv, Some(ty))?;
+                let t = a.ty();
+                let b = self.expr(&args[0], Some(t))?;
+                let (a, b) = (a.word(), b.word());
+                let v = match name {
+                    "wrapping_add" => a.wrapping_add(b),
+                    "wrapping_sub" => a.wrapping_sub(b),
+                    "wrapping_mul" => a.wrapping_mul(b),
+                    "min" => a.min(b),
+                    _ => a.max(b),
+                };
+                Ok(V::Int(v & mask(t), t))
+            }
+            _ => unsupported(format!("method `{name}`")),
+        }
+    }
+
+    fn call(&mut self, path: &[String], args: &[Expr], _pos: crate::error::Pos) -> R {
+        let name = path.last().unwrap();
+        let builtin = (path.len() == 2 && path[0] == "sol")
+            || (path.len() == 1 && self.imports.contains_key(name) && !self.fns.contains_key(name));
+        if builtin {
+            return self.builtin(name, args);
+        }
+        let Some(f) = self.fns.get(name).copied() else { return unsupported(format!("unknown function `{name}`")) };
+        let mut values = Vec::new();
+        for (a, p) in args.iter().zip(&f.params) {
+            values.push(self.expr(a, Some(p.ty))?);
+        }
+        self.call_fn(f, values)
+    }
+
+    fn builtin(&mut self, name: &str, args: &[Expr]) -> R {
+        let width = |n: &str| -> u32 { n.trim_start_matches("load_u").trim_start_matches("store_u").parse().unwrap_or(64) };
+        match name {
+            "log" => {
+                let V::Bytes(bytes, _) = self.expr(&args[0], None)? else { return unsupported("log of a non-string") };
+                match String::from_utf8(bytes) {
+                    Ok(s) => self.logs.push(s),
+                    Err(_) => return stop(Stop::Fault("log of invalid UTF-8".into())),
+                }
+                Ok(V::Unit)
+            }
+            "log_u64" => {
+                let mut w = Vec::new();
+                for a in args {
+                    w.push(self.expr(a, Some(Type::U64))?.word());
+                }
+                self.logs.push(format!("{:#x}, {:#x}, {:#x}, {:#x}, {:#x}", w[0], w[1], w[2], w[3], w[4]));
+                Ok(V::Unit)
+            }
+            "abort" => stop(Stop::Abort),
+            "slot" => Ok(V::Int(self.slot, Type::U64)),
+            n if n.starts_with("load_u") => {
+                let bits = width(n);
+                let addr = self.expr(&args[0], Some(Type::U64))?.word();
+                let bytes = self.read(addr, (bits / 8) as u64)?;
+                let mut v = 0u64;
+                for (i, b) in bytes.iter().enumerate() {
+                    v |= (*b as u64) << (8 * i);
+                }
+                let ty = match bits {
+                    8 => Type::U8,
+                    16 => Type::U16,
+                    32 => Type::U32,
+                    _ => Type::U64,
+                };
+                Ok(V::Int(v, ty))
+            }
+            n if n.starts_with("store_u") => {
+                let bits = width(n);
+                let ty = match bits {
+                    8 => Type::U8,
+                    16 => Type::U16,
+                    32 => Type::U32,
+                    _ => Type::U64,
+                };
+                let addr = self.expr(&args[0], Some(Type::U64))?.word();
+                let value = self.expr(&args[1], Some(ty))?.word();
+                let bytes: Vec<u8> = (0..bits / 8).map(|i| (value >> (8 * i)) as u8).collect();
+                self.write(addr, &bytes)?;
+                Ok(V::Unit)
+            }
+            "memcpy" => {
+                let (to, from, len) = self.three(args)?;
+                let bytes = self.read(from, len)?;
+                self.write(to, &bytes)?;
+                Ok(V::Unit)
+            }
+            "memcmp" => {
+                let mut w = Vec::new();
+                for a in args {
+                    w.push(self.expr(a, Some(Type::U64))?.word());
+                }
+                let (x, y) = (self.read(w[0], w[2])?, self.read(w[1], w[2])?);
+                let diff = x.iter().zip(&y).find(|(p, q)| p != q).map(|(p, q)| *p as i32 - *q as i32).unwrap_or(0);
+                self.write(w[3], &diff.to_le_bytes())?;
+                Ok(V::Unit)
+            }
+            other => unsupported(format!("builtin `{other}`")),
+        }
+    }
+
+    fn three(&mut self, args: &[Expr]) -> Result<(u64, u64, u64), Flow> {
+        let a = self.expr(&args[0], Some(Type::U64))?.word();
+        let b = self.expr(&args[1], Some(Type::U64))?.word();
+        let c = self.expr(&args[2], Some(Type::U64))?.word();
+        Ok((a, b, c))
+    }
+
+    /// The region holding `len` bytes at `addr`, and the offset into it.
+    fn region(&mut self, addr: u64, len: u64) -> Result<(bool, usize), Flow> {
+        let within = |start: u64, size: usize| addr >= start && addr.checked_add(len).is_some_and(|end| end <= start + size as u64);
+        if within(HEAP_START, HEAP_SIZE) {
+            Ok((true, (addr - HEAP_START) as usize))
+        } else if within(INPUT_START, self.input.len()) {
+            Ok((false, (addr - INPUT_START) as usize))
+        } else {
+            stop(Stop::Fault(format!("access to {len} bytes at {addr:#x}")))
+        }
+    }
+
+    fn read(&mut self, addr: u64, len: u64) -> Result<Vec<u8>, Flow> {
+        let (heap, at) = self.region(addr, len)?;
+        let mem = if heap { &self.heap } else { &self.input };
+        Ok(mem[at..at + len as usize].to_vec())
+    }
+
+    fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), Flow> {
+        let (heap, at) = self.region(addr, bytes.len() as u64)?;
+        let mem = if heap { &mut self.heap } else { &mut self.input };
+        mem[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// A constant's value, as the code generator computes it.
+fn const_eval(e: &Expr, consts: &HashMap<String, (u64, Type)>) -> Option<u128> {
+    Some(match &e.kind {
+        ExprKind::Int(v, _) => *v,
+        ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0])?.0 as u128,
+        ExprKind::Cast(x, _) => const_eval(x, consts)?,
+        ExprKind::Binary(op, l, r) => {
+            let (a, b) = (const_eval(l, consts)?, const_eval(r, consts)?);
+            match op {
+                BinOp::Add => a.checked_add(b)?,
+                BinOp::Sub => a.checked_sub(b)?,
+                BinOp::Mul => a.checked_mul(b)?,
+                BinOp::Div => a.checked_div(b)?,
+                BinOp::Rem => a.checked_rem(b)?,
+                BinOp::BitAnd => a & b,
+                BinOp::BitOr => a | b,
+                BinOp::BitXor => a ^ b,
+                BinOp::Shl => a.checked_shl(u32::try_from(b).ok()?)?,
+                BinOp::Shr => a.checked_shr(u32::try_from(b).ok()?)?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn go(src: &str) -> Outcome {
+        let program = crate::parser::parse(crate::lexer::lex(src).unwrap()).unwrap();
+        run(&program, Config::default())
+    }
+
+    #[test]
+    fn runs_and_logs() {
+        let o = go("use sol::*; fn entrypoint() -> u64 { log(\"hi\"); log_u64(1, 255u8 as u64, 0, 0, 16); 0 }");
+        assert_eq!(o.logs, vec!["hi", "0x1, 0xff, 0x0, 0x0, 0x10"]);
+        assert_eq!(o.result, Ok(0));
+    }
+
+    #[test]
+    fn checked_arithmetic_panics_with_the_position() {
+        let o = go("fn entrypoint() -> u64 {\n    let a = 200u8;\n    let b = a + 100;\n    0\n}");
+        assert_eq!(o.logs, vec!["panicked at 3:15: attempt to add with overflow"]);
+        assert_eq!(o.result, Err(Stop::Panic));
+    }
+
+    #[test]
+    fn wrapping_casts_shifts_and_loops() {
+        let o = go(
+            "fn entrypoint() -> u64 { let mut n = 0u64; let mut i = 0u64; \
+             while i < 10 { n += i; i += 1; } \
+             let w = 250u8.wrapping_add(10); let s = 0xffu8 << 4; let c = 0x1234u64 as u8; \
+             if n == 45 && w == 4 && s == 0xf0 && c == 0x34 { 0 } else { 1 } }",
+        );
+        assert_eq!(o.result, Ok(0));
+    }
+
+    #[test]
+    fn heap_memory() {
+        let o = go("use sol::*; fn entrypoint() -> u64 { store_u32(0x3_0000_0000, 0xdeadbeef); load_u16(0x3_0000_0002) as u64 }");
+        assert_eq!(o.result, Ok(0xdead));
+        let o = go("use sol::*; fn entrypoint() -> u64 { load_u8(16) as u64 }");
+        assert!(matches!(o.result, Err(Stop::Fault(_))));
+    }
+}
