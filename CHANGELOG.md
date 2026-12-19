@@ -67,6 +67,14 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   the keys, so it could pose as a mint with any supply or a token account
   with any amount. Token-2022 pads accounts around that size, so a mint or
   token account of exactly 355 bytes is now refused (2011).
+- `#[discriminator(0)]` compiled, so every zeroed account passed as a `T`
+  and `#[init]` could set an initialized one up again (an admin field
+  overwritten). It is now a compile error, as is an explicit
+  discriminator equal to another `Account<T>` type's.
+- An `Account<T>`'s discriminator comes from `T`'s name without its module
+  (Anchor's "account:T"), so `treasury::State` and `notes::State` shared
+  one and either could pose as the other. Where more than one struct has
+  `T`'s name, an `Account<T>` now needs its own `#[discriminator(N)]`.
 
 ### Compiler
 - Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with

@@ -759,3 +759,39 @@ fn a_token_2022_multisig_is_neither_mint_nor_token_account() {
     let m = (mint, owned(mint_data(true), TOKEN_2022), false);
     assert_eq!(run_with(token_src, &[m, (t, owned(as_token, TOKEN_2022), false)]), 2011);
 }
+
+/// A discriminator of 0 would make every zeroed account a `T` (and let
+/// `#[init]` set one up again); one equal to another type's would let that
+/// type pose as this one. Neither compiles.
+#[test]
+fn discriminators_are_never_zero_or_shared() {
+    let program = |attrs: &str| {
+        format!(
+            "use sol::*;\n#[repr(C)]\nstruct Config {{ admin: u64 }}\n#[repr(C)]\nstruct Note {{ text: u64 }}\n#[accounts]\nstruct S {{ #[signer] user: Account, {attrs} #[writable] config: Account<Config>, note: Account<Note> }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n"
+        )
+    };
+    let fails = |src: &str, want: &str| {
+        let e = rattle_svm::compile(src).err().unwrap_or_else(|| panic!("compiles:\n{src}")).to_string();
+        assert!(e.contains(want), "{e}");
+    };
+    fails(&program("#[discriminator(0)]"), "a discriminator can't be 0");
+    let note = rattle_svm::accounts::discriminator("Note");
+    fails(&program(&format!("#[discriminator({note})]")), "`Config` and `Note` would share the discriminator");
+    rattle_svm::compile(&program("#[discriminator(7)]")).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Two structs of one name in different modules would share the
+/// discriminator its name gives, so one could pose as the other: an
+/// `Account<T>` of such a name needs its own `#[discriminator]`.
+#[test]
+fn account_types_of_one_name_need_their_own_discriminators() {
+    let src = |attrs: &str| {
+        format!(
+            "use sol::*;\nmod treasury {{\n    #[repr(C)]\n    pub struct State {{ pub owner: u64 }}\n}}\nmod notes {{\n    #[repr(C)]\n    pub struct State {{ pub text: u64 }}\n}}\n#[accounts]\nstruct S {{ #[signer] user: Account, {attrs} t: Account<treasury::State>, n: Account<notes::State> }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n"
+        )
+    };
+    let e = rattle_svm::compile(&src("")).err().expect("two `State`s share a discriminator").to_string();
+    assert!(e.contains("more than one struct is named `State`"), "{e}");
+    let ok = src("#[discriminator(1)]").replace("n: Account<notes::State>", "#[discriminator(2)] n: Account<notes::State>");
+    rattle_svm::compile(&ok).unwrap_or_else(|e| panic!("{e}"));
+}

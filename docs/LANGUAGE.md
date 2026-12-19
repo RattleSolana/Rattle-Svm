@@ -928,7 +928,7 @@ whose data is a `T`), with attributes for what to check:
 | `#[owner(program)]` | this program owns it; the default for `Account<T>` |
 | `#[owner("base58")]` | that address owns it |
 | `#[address("base58")]` | it is that address |
-| `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator |
+| `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator; never 0, nor another type's |
 | `#[init]` | for a `#[writable]` `Account<T>` being created: its discriminator is still 0, and once every check passes, loading writes it (else 2014 `DiscriminatorAlreadySet`) |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes, another account's name (its key), or `args.name`, an argument of the instruction (its bytes in the instruction data, little-endian: what `to_le_bytes()` gives), up to 15 seeds (the bump makes 16, the runtime's limit) |
 | `#[token(mint = m, authority = u)]` | it is an initialized, unfrozen SPL token account of mint `m` (under the same token program as `m`), owned by `u`; both are optional and name other accounts. Owned by the Token or Token-2022 program, and 165 bytes, or a Token-2022 account with extensions (its account type byte saying token account; never 355 bytes, a multisig's size). Add `allow_frozen` to accept a frozen account too |
@@ -969,7 +969,11 @@ An `Account<T>`'s data starts with `T`'s discriminator, the first 8 bytes
 of SHA-256(`"account:T"`) (`T` without its module path), little-endian;
 the `T` follows it, at byte 8. Every `Account<T>` checks it (2007
 `WrongDiscriminator`), so an account of another type, of the same size and
-owned by the same program, can't be passed as a `T`. It needs at least
+owned by the same program, can't be passed as a `T`. Since the name
+alone gives it, two structs of one name in different modules (`a::State`,
+`b::State`) would share one: an `Account<T>` of such a name doesn't compile
+without its own `#[discriminator(N)]`, and no two types may share a value.
+It needs at least
 `8 + T::SIZE` bytes of data. An account is made a `T` by an instruction
 that declares it `#[init]`: the account must hold zeros where the
 discriminator goes, and loading the accounts writes it. No account may

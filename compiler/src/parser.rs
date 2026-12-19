@@ -656,7 +656,11 @@ impl Parser {
                         f.address = Some((text, words));
                     }
                     "discriminator" => {
-                        f.discriminator = Some(parse_number(&args).ok_or_else(|| Error::at(apos, "`#[discriminator(N)]` takes a number"))?);
+                        let d = parse_number(&args).ok_or_else(|| Error::at(apos, "`#[discriminator(N)]` takes a number"))?;
+                        if d == 0 {
+                            return Err(Error::at(apos, "a discriminator can't be 0: every new, zeroed account would pass as initialized"));
+                        }
+                        f.discriminator = Some(d);
                     }
                     "seeds" => {
                         let mut seeds = Vec::new();

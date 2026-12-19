@@ -677,6 +677,34 @@ pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> 
 /// resolved.
 pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
     let iface = &program.interface;
+    // Each `Account<T>` type its own discriminator. The one a name gives
+    // (Anchor's "account:T") is shared by structs of one name in different
+    // modules, so those need their own.
+    let named = |short: &str| {
+        program.items.iter().filter(|i| matches!(i, crate::ast::Item::Struct(s) if s.name.rsplit("::").next() == Some(short))).count()
+    };
+    let mut discs: Vec<(u64, String)> = Vec::new();
+    for f in iface.structs.iter().flat_map(|s| &s.fields) {
+        let Some(d) = &f.data else { continue };
+        let short = d.rsplit("::").next().unwrap_or(d);
+        let shared = named(short) > 1;
+        if shared && f.discriminator.is_none() {
+            return Err(Error::at(
+                f.pos,
+                format!("`{}`: more than one struct is named `{short}`, and an `Account<{short}>`'s discriminator comes from the name", f.name),
+            )
+            .help("give each such account its own `#[discriminator(N)]`, or rename one of the structs"));
+        }
+        let value = f.discriminator.unwrap_or_else(|| discriminator(short));
+        let ty = if shared { d.clone() } else { short.to_string() };
+        match discs.iter().find(|x| x.0 == value) {
+            Some((_, other)) if *other != ty => {
+                return Err(Error::at(f.pos, format!("`{other}` and `{ty}` would share the discriminator {value:#x}, so one could pose as the other")));
+            }
+            Some(_) => {}
+            None => discs.push((value, ty)),
+        }
+    }
     // Each argument a struct's seeds use, with its type: one per struct.
     let mut arg_types: Vec<(String, String, Type)> = Vec::new();
     for ins in &iface.instructions {
