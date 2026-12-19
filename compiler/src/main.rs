@@ -1,9 +1,9 @@
-//! `rattle-svm build program.rt -o program.so [--emit-asm]`
+//! `rattle-svm build program.rt -o program.so [--emit-asm] [--no-opt]`
 
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm]");
+    eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt]");
     ExitCode::from(2)
 }
 
@@ -15,6 +15,7 @@ fn main() -> ExitCode {
     let input = &args[1];
     let mut output = None;
     let mut emit_asm = false;
+    let mut options = rattle_svm::Options::default();
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
                 i += 1;
             }
             "--emit-asm" => emit_asm = true,
+            "--no-opt" => options.optimize = false,
             _ => return usage(),
         }
         i += 1;
@@ -38,7 +40,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = match rattle_svm::compile_to_output(&src) {
+    let out = match rattle_svm::compile_with(&src, options) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{input}:{e}");

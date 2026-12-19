@@ -69,10 +69,14 @@ yet.
 
 ### History
 
+Each change to the compiler, with the benchmarks rerun after it. hello and
+the counter are in [`results.json`](results.json) at each commit.
+
 | Change | AMM swap (units) | AMM size (bytes) |
 |---|---:|---:|
 | Before `u128`: the division in Rattle, one bit per iteration | 7,056 | 14,712 |
 | `u128` in the compiler | 987 | 13,368 |
+| Optimizer: stack slots in registers, dead code | 987 | 13,360 |
 
 ## Same behaviour, checked
 

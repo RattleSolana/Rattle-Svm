@@ -6,8 +6,8 @@
 <rect class="bg" width="900" height="400" rx="8"/>
 <text x="20" y="34" class="t">Program size (bytes, smaller is better)</text>
 <text x="20" y="102.33333333333334" class="g">hello</text>
-<rect x="90" y="54.0" width="4.5" height="16.7" rx="2" fill="#2f9e6e"/>
-<text x="99.5" y="67.7" class="v">776</text>
+<rect x="90" y="54.0" width="4.4" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="99.4" y="67.7" class="v">768</text>
 <rect x="90" y="73.7" width="20.0" height="16.7" rx="2" fill="#5b7fd6"/>
 <text x="115.0" y="87.3" class="v">3,456</text>
 <rect x="90" y="93.3" width="61.1" height="16.7" rx="2" fill="#9a7fd1"/>
@@ -25,7 +25,7 @@
 <text x="385.0" y="223.3" class="v">83,568</text>
 <text x="20" y="295.6666666666667" class="g">AMM swap</text>
 <rect x="90" y="247.3" width="37.8" height="16.7" rx="2" fill="#2f9e6e"/>
-<text x="132.8" y="261.0" class="v">13,368</text>
+<text x="132.8" y="261.0" class="v">13,360</text>
 <rect x="90" y="267.0" width="34.2" height="16.7" rx="2" fill="#5b7fd6"/>
 <text x="129.2" y="280.7" class="v">12,104</text>
 <rect x="90" y="286.7" width="54.7" height="16.7" rx="2" fill="#9a7fd1"/>
@@ -34,8 +34,8 @@
 <text x="385.0" y="320.0" class="v">102,616</text>
 <text x="460" y="34" class="t">Compute units per call (smaller is better)</text>
 <text x="460" y="102.33333333333334" class="g">hello</text>
-<rect x="530" y="54.0" width="110.8" height="16.7" rx="2" fill="#2f9e6e"/>
-<text x="645.8" y="67.7" class="v">110</text>
+<rect x="530" y="54.0" width="109.8" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="644.8" y="67.7" class="v">109</text>
 <rect x="530" y="73.7" width="107.7" height="16.7" rx="2" fill="#5b7fd6"/>
 <text x="642.7" y="87.3" class="v">107</text>
 <rect x="530" y="93.3" width="155.1" height="16.7" rx="2" fill="#9a7fd1"/>
