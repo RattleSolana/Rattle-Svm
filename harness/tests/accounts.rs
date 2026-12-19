@@ -900,3 +900,27 @@ fn loading_by_hand_and_cpi_helpers_with_instructions() {
     let key = Address::new_unique();
     assert_eq!(run_with(src, &[(key, owned(vec![0; 24], TOKEN), false)]), 24);
 }
+
+/// In a program with instructions, the loading's own parts and `S::at` on
+/// an `#[accounts]` struct don't compile: each would give a struct of
+/// accounts without the checks, or load over the instruction's. Nor does
+/// an `Account<T>` whose `T` holds a reference or is an `#[accounts]`
+/// struct.
+#[test]
+fn loading_has_one_way_in() {
+    let base = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, v: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    for (body, want) in [
+        ("fn g() -> u64 { S__try_load() }", "`S__try_load` is the instructions' own loading"),
+        ("fn g(input: u64) -> u64 { __rattle_walk(input) }", "`__rattle_walk` is the instructions' own loading"),
+        ("fn g(input: u64) -> u64 { let s = S::at(input); 0 }", "`S::at`: an `#[accounts]` struct comes only from loading"),
+    ] {
+        let e = rattle_svm::compile(&format!("{base}{body}\n")).err().unwrap_or_else(|| panic!("{body} compiled")).to_string();
+        assert!(e.contains(want), "{body}: {e}");
+    }
+    let held = "use sol::*;\n#[repr(C)]\nstruct Inner { x: u64 }\n#[repr(C)]\nstruct Holder { inner: &mut Inner, n: u64 }\n#[accounts]\nstruct S { #[signer] user: Account, #[writable] h: Account<Holder> }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let e = rattle_svm::compile(held).err().expect("a reference in account data").to_string();
+    assert!(e.contains("`Account<Holder>`'s field `inner` is a reference"), "{e}");
+    let nested = "use sol::*;\n#[accounts]\nstruct T { #[signer] user: Account }\n#[accounts]\nstruct S { #[signer] user: Account, #[writable] h: Account<T> }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let e = rattle_svm::compile(nested).err().expect("an #[accounts] struct as data").to_string();
+    assert!(e.contains("holds an `#[accounts]` struct"), "{e}");
+}

@@ -697,24 +697,59 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
     let iface = &program.interface;
     // With `#[instruction]`s the dispatcher loads the accounts; `S::load`
     // would load them again over the same memory.
+    // Nor may the program call the loading's own parts, or make an
+    // `#[accounts]` struct from an address (it would pass for checked
+    // accounts).
     if !iface.instructions.is_empty() {
+        let short = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
+        let accounts = |s: &str| iface.structs.iter().any(|st| st.name == s);
         let mut found: Option<(String, Pos)> = None;
         for item in &program.items {
-            if let crate::ast::Item::Fn(f) = item {
-                crate::codegen::visit_block(&f.body, &mut |e| {
-                    if let crate::ast::ExprKind::Call(path, _) = &e.kind {
-                        if let Some(s) = path.last().and_then(|n| n.strip_suffix("__load")) {
-                            if found.is_none() && iface.structs.iter().any(|st| st.name == s) {
-                                found = Some((s.rsplit("::").next().unwrap_or(s).to_string(), e.pos));
-                            }
-                        }
-                    }
-                });
+            let crate::ast::Item::Fn(f) = item else { continue };
+            // The generated functions: the dispatcher and the loading.
+            if f.name.contains("__") || f.name == "entrypoint" {
+                continue;
             }
+            crate::codegen::visit_block(&f.body, &mut |e| {
+                let crate::ast::ExprKind::Call(path, _) = &e.kind else { return };
+                let Some(last) = path.last() else { return };
+                let what = if let Some(s) = last.strip_suffix("__load").filter(|s| accounts(s)) {
+                    format!("`{}::load` would load the accounts again over the ones the instructions get", short(s))
+                } else if let Some(s) = last.strip_suffix("__try_load").filter(|s| accounts(s)) {
+                    format!("`{}__try_load` is the instructions' own loading; calling it loads the accounts again", short(s))
+                } else if last.ends_with("__rattle_walk") {
+                    "`__rattle_walk` is the instructions' own loading; calling it walks the accounts again".to_string()
+                } else if last == "at" && path.len() >= 2 && accounts(&path[..path.len() - 1].join("::")) {
+                    format!("`{}::at`: an `#[accounts]` struct comes only from loading, with its checks", short(&path[path.len() - 2]))
+                } else {
+                    return;
+                };
+                if found.is_none() {
+                    found = Some((what, e.pos));
+                }
+            });
         }
-        if let Some((s, pos)) = found {
-            return Err(Error::at(pos, format!("`{s}::load` would load the accounts again over the ones the instructions get"))
-                .help("an `#[instruction]` gets its accounts as its first parameter"));
+        if let Some((what, pos)) = found {
+            return Err(Error::at(pos, what).help("an `#[instruction]` gets its accounts as its first parameter"));
+        }
+    }
+    // An `Account<T>`'s `T` is plain data: no references, which would
+    // point wherever the account's owner wrote, and not an `#[accounts]`
+    // struct.
+    for st in &iface.structs {
+        for f in st.fields.iter().filter(|f| f.data.is_some()) {
+            let Some(full) = data_type(program, st, f) else { continue };
+            if iface.structs.iter().any(|s| s.name == full) {
+                return Err(Error::at(f.pos, format!("`{}`: `Account<{}>` holds an `#[accounts]` struct", f.name, f.data.as_deref().unwrap_or(""))));
+            }
+            let def = program.items.iter().find_map(|i| match i {
+                crate::ast::Item::Struct(s) if s.name == full => Some(s),
+                _ => None,
+            });
+            if let Some(r) = def.and_then(|d| d.fields.iter().find(|x| matches!(x.ty, crate::ast::FieldTy::Scalar(Type::Struct(..))))) {
+                return Err(Error::at(f.pos, format!("`{}`: `Account<{}>`'s field `{}` is a reference, which account data can't hold", f.name, f.data.as_deref().unwrap_or(""), r.name))
+                    .help("keep an address as a `u64` or a key as `[u8; 32]`"));
+            }
         }
     }
     // Each error code one meaning, across modules (a file's own enums are

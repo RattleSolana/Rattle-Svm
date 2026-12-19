@@ -99,6 +99,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   resolved type with the discriminator its accounts are checked for: it
   had ignored `#[discriminator(N)]`, hashed a qualified name as written,
   and could describe another module's struct of the same name.
+- In a program with `#[instruction]`s, `S__try_load()`,
+  `__rattle_walk(input)` and `S::at(address)` on an `#[accounts]` struct
+  compiled, like `S::load` before: each loads the accounts again or gives
+  a struct of them without its checks. They are compile errors now, as
+  is an `Account<T>` whose `T` holds a reference (account data that
+  points wherever its writer chose) or is itself an `#[accounts]` struct.
 - lib/cpi.rt's `account` and `next_account` read a repeated account's
   entry (8 bytes, the index of the account it repeats) as a full header,
   so with accounts `[user, A, A]` after an `#[accounts]` struct's loading

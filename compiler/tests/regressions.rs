@@ -318,7 +318,7 @@ fn the_idl_describes_the_interface() {
     let src = r#"#[repr(C)]
 struct Leaf { v: u8 }
 #[repr(C)]
-struct Vault { tag: u64, owner: [u8; 32], leaf: &Leaf, open: bool }
+struct Vault { tag: u64, owner: [u8; 32], leaf: u64, open: bool }
 #[accounts]
 struct Use {
     #[address("11111111111111111111111111111111")]
@@ -344,7 +344,7 @@ fn go(a: &Use, x: u8, flag: bool, big: u128) -> u64 { 0 }
         r#"{ "name": "flag", "type": "bool" }"#,
         r#"{ "name": "big", "type": "u128" }"#,
         r#"{ "name": "owner", "type": { "bytes": 32 }, "offset": 8 }"#,
-        r#"{ "name": "leaf", "type": { "ref": "Leaf" }, "offset": 40 }"#,
+        r#"{ "name": "leaf", "type": "u64", "offset": 40 }"#,
         r#"{ "name": "open", "type": "bool", "offset": 48 }"#,
         r#""size": 56"#,
         r#"{ "code": 2006, "name": "WrongAddress", "msg": "An account isn't the address it must be" }"#,

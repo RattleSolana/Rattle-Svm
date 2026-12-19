@@ -1108,7 +1108,10 @@ listed in [IDL.md](IDL.md). Without instructions, `S::load(input)` in a
 program's own entry point loads and checks the accounts the same way, and
 aborts if a check fails; in a program with instructions it doesn't
 compile, since it would load them again over the ones each instruction
-gets. Loading records each account's data length in its header (as
+gets; so is calling the loading's parts (`S__try_load`,
+`__rattle_walk`) or `S::at(address)` on an `#[accounts]` struct. The `T`
+of an `Account<T>` holds plain data: no reference fields, and not an
+`#[accounts]` struct. Loading records each account's data length in its header (as
 `original_data_len`), as lib/cpi.rt's `accounts_ok` does, so `cpi_info`
 and `next_account` work on a loaded account's `name_info as u64` (or `name as u64` for
 an `Account`). `account(input, i)` walks the input; for an account
