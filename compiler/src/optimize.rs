@@ -15,9 +15,11 @@
 //!    that holds a known constant uses an immediate operand.
 //! 3. **Constant folding**: an operation on known values becomes a load of
 //!    the result, and a conditional jump on known values becomes a jump or
-//!    nothing, so checks that can't fail are skipped.
-//! 4. **Dead code**: instructions whose results are never used, and moves
-//!    of a register to itself.
+//!    nothing, so checks that can't fail disappear.
+//! 4. **Dead code**: instructions whose results are never used, moves of a
+//!    register to itself, code no path reaches, jumps to the next
+//!    instruction; a jump to a jump goes straight to the end of the chain,
+//!    and a jump to an `exit` becomes one.
 //!
 //! Steps 2 to 4 repeat until nothing changes. Nothing here reorders memory
 //! accesses, removes a store, a call, or an instruction that can fail (a
@@ -241,6 +243,8 @@ pub fn optimize(out: &mut Output) {
         let mut changed = false;
         for (s, e) in opt.ranges(&starts) {
             changed |= opt.propagate(s, e);
+            changed |= opt.jumps(s, e);
+            changed |= opt.unreachable(s, e);
         }
         changed |= opt.compact(&mut starts, &mut entry);
         for (s, e) in opt.ranges(&starts) {
@@ -551,6 +555,74 @@ impl Optimizer {
             }
             _ => {}
         }
+    }
+
+    // ----------------------------------------------------------- jumps
+
+    fn jumps(&mut self, s: usize, e: usize) -> bool {
+        let mut changed = false;
+        for k in s..e {
+            let n = self.nodes[k];
+            if n.dead || class(n.insn.opc) != JMP || is_call(&n.insn) || is_exit(&n.insn) {
+                continue;
+            }
+            let Some(mut t) = n.target else { continue };
+            // Follow chains of unconditional jumps.
+            let mut hops = 0;
+            while t < self.nodes.len() && is_ja(&self.nodes[t].insn) && !self.nodes[t].dead && hops < 16 {
+                match self.nodes[t].target {
+                    Some(next) if next != t => t = next,
+                    _ => break,
+                }
+                hops += 1;
+            }
+            if Some(t) != n.target {
+                self.nodes[k].target = Some(t);
+                changed = true;
+            }
+            // A jump to the next live instruction does nothing.
+            let next = (k + 1..self.nodes.len()).find(|&j| !self.nodes[j].dead);
+            if Some(t) == next || t == k + 1 {
+                self.nodes[k].dead = true;
+                changed = true;
+                continue;
+            }
+            // A jump to an exit is an exit.
+            if is_ja(&n.insn) && t < self.nodes.len() && is_exit(&self.nodes[t].insn) && !self.nodes[t].dead {
+                self.nodes[k].insn = self.nodes[t].insn;
+                self.nodes[k].target = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn unreachable(&mut self, s: usize, e: usize) -> bool {
+        let mut seen = vec![false; e - s];
+        let mut work = vec![s];
+        while let Some(k) = work.pop() {
+            if k >= e || seen[k - s] {
+                continue;
+            }
+            seen[k - s] = true;
+            let n = &self.nodes[k];
+            if let Some(t) = n.target {
+                if !is_call(&n.insn) && t >= s && t < e {
+                    work.push(t);
+                }
+            }
+            if !(is_ja(&n.insn) && !n.dead) && !(is_exit(&n.insn) && !n.dead) {
+                work.push(k + 1);
+            }
+        }
+        let mut changed = false;
+        for k in s..e {
+            if !seen[k - s] && !self.nodes[k].dead {
+                self.nodes[k].dead = true;
+                changed = true;
+            }
+        }
+        changed
     }
 
     // ------------------------------------------------------- dead code
