@@ -1650,6 +1650,66 @@ provides:
 | `cpi_seed(slot, addr, len)` | fills signer seed `slot` |
 | `cpi_call(program, n_metas, data_len, n_infos, n_seeds) -> u64` | calls the program, signing with the seeds if any |
 | `cpi_find_address(n_seeds, program)` | finds a program address and appends its bump as a seed |
+| `signer_for(n_seeds, program, key) -> u64` | finds the canonical bump of seeds 0..n_seeds, appends it, and gives the count to sign with if they make the address at `key`, else 0 |
+
+On top of it, [`lib/system.rt`](../lib/system.rt) and
+[`lib/token.rt`](../lib/token.rt) call the system program, SPL Token or
+Token-2022, and the associated token account program with typed
+arguments. Load them beside `cpi`, which they use:
+
+```text
+#[path = "../lib/cpi.rt"]
+mod cpi;
+#[path = "../lib/system.rt"]
+mod system;
+#[path = "../lib/token.rt"]
+mod token;
+```
+
+Each account is its header's address (`a.name as u64`, or
+`a.name_info as u64` for an `Account<T>`), and the last argument,
+`signer`, is 0 or the count `signer_for` gave, to sign as that program
+address. Each first checks that the program account it is given is the
+real program (for the token calls, SPL Token or Token-2022, and the call
+goes to that one) and otherwise logs why and returns `WRONG_PROGRAM`,
+3000, without calling anything; else it gives the call's result (a call
+that fails fails the transaction).
+
+| Helper | Calls |
+|---|---|
+| `system::transfer(from, to, system, lamports, signer)` | Transfer |
+| `system::create_account(payer, new, system, lamports, space, owner, signer)` | CreateAccount (`owner`: the address of a 32-byte id) |
+| `system::allocate(account, system, space, signer)` | Allocate |
+| `system::assign(account, system, owner, signer)` | Assign |
+| `token::transfer_checked(source, mint, destination, authority, token, amount, decimals, signer)` | TransferChecked |
+| `token::mint_to(mint, destination, authority, token, amount, signer)` | MintTo |
+| `token::burn(account, mint, authority, token, amount, signer)` | Burn |
+| `token::close_account(account, destination, authority, token, signer)` | CloseAccount |
+| `token::approve(source, delegate, owner, token, amount, signer)` | Approve |
+| `token::set_authority(target, current, token, kind, new_authority, signer)` | SetAuthority (`kind`: `token::MINT_TOKENS` .. `CLOSE_ACCOUNT`; `new_authority` 0 for none) |
+| `token::create_ata_idempotent(payer, ata, wallet, mint, system, token, ata_program, signer)` | the associated token account program's CreateIdempotent |
+
+```text
+fn vault_signer(a: &Vault) -> u64 {
+    cpi::cpi_seed(0, "vault".as_ptr(), 5);
+    cpi::cpi_seed(1, a.payer.key.as_ptr(), 32);
+    cpi::signer_for(2, a.program_id, a.vault.key.as_ptr())
+}
+
+#[instruction(2)]
+fn pay_out(a: &Vault, lamports: u64) -> u64 {
+    let n = vault_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    system::transfer(a.vault as u64, a.to as u64, a.system as u64, lamports, n)
+}
+```
+
+[`harness/tests/programs/typed_cpi.rt`](../harness/tests/programs/typed_cpi.rt)
+uses every one, and `harness/tests/typed_cpi.rs` runs it against the
+real programs: fake programs refused, and a program address signing
+only with its canonical bump.
 
 [`examples/cpi.rt`](../examples/cpi.rt) transfers SOL and creates an account
 at a program address; [`examples/token.rt`](../examples/token.rt) creates an

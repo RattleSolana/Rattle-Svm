@@ -1,0 +1,216 @@
+// ---------------------------------------------------------------------------
+// SPL Token (and Token-2022) and associated token accounts, called with
+// typed arguments.
+//
+//   #[path = "../lib/token.rt"]
+//   mod token;
+//
+//   token::transfer_checked(a.from as u64, a.mint as u64, a.to as u64,
+//                           a.owner as u64, a.token as u64, amount, 6, 0)
+//
+// Each account is the address of its header (`a.name as u64`, or
+// `a.name_info as u64` for an `Account<T>`). The `token` account must be
+// SPL Token or Token-2022, and the instruction goes to that one; the
+// associated token account program, system program and token program
+// given to `create_ata_idempotent` must be those programs. Anything else
+// is refused with WRONG_PROGRAM (3000) and a log, before any call.
+// `signer` is 0, or the number of seeds to sign with as a program address,
+// from `cpi::signer_for` (the seeds and the canonical bump): the authority
+// signs as that address. Each gives 0, or the error: a call that fails
+// fails the transaction.
+//
+// It needs lib/cpi.rt loaded beside it, as `cpi`, which it uses:
+//
+//   #[path = "../lib/cpi.rt"]
+//   mod cpi;
+//
+// and so uses the first 1400 bytes of the heap (0x3_0000_0000), as cpi does.
+// ---------------------------------------------------------------------------
+
+use sol::*;
+
+use super::cpi::*;
+
+/// A program account isn't the program the helper calls.
+pub const WRONG_PROGRAM: u64 = 3000;
+
+/// `set_authority`'s kinds.
+pub const MINT_TOKENS: u8 = 0;
+pub const FREEZE_ACCOUNT: u8 = 1;
+pub const ACCOUNT_OWNER: u8 = 2;
+pub const CLOSE_ACCOUNT: u8 = 3;
+
+/// SPL Token's program id.
+pub fn token_program_id() -> u64 {
+    b"\x06\xdd\xf6\xe1\xd7\x65\xa1\x93\xd9\xcb\xe1\x46\xce\xeb\x79\xac\x1c\xb4\x85\xed\x5f\x5b\x37\x91\x3a\x8c\xf5\x85\x7e\xff\x00\xa9".as_ptr()
+}
+
+/// Token-2022's program id.
+pub fn token_2022_program_id() -> u64 {
+    b"\x06\xdd\xf6\xe1\xee\x75\x8f\xde\x18\x42\x5d\xbc\xe4\x6c\xcd\xda\xb6\x1a\xfc\x4d\x83\xb9\x0d\x27\xfe\xbd\xf9\x28\xd8\xa1\x8b\xfc".as_ptr()
+}
+
+/// The associated token account program's id.
+pub fn ata_program_id() -> u64 {
+    b"\x8c\x97\x25\x8f\x4e\x24\x89\xf1\xbb\x3d\x10\x29\x14\x8e\x0d\x83\x0b\x5a\x13\x99\xda\xff\x10\x84\x04\x8e\x7b\xd8\xdb\xe9\xf8\x59".as_ptr()
+}
+
+fn system_program_id() -> u64 {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
+}
+
+/// Whether `token` is SPL Token or Token-2022; logs when it isn't.
+pub fn is_token_program(token: u64) -> bool {
+    if key_eq(token + ACC_KEY, token_program_id()) || key_eq(token + ACC_KEY, token_2022_program_id()) {
+        return true;
+    }
+    log("token: the account given as the token program is neither SPL Token nor Token-2022");
+    false
+}
+
+/// TransferChecked: `amount` of `mint` (with `decimals`) from `source` to
+/// `destination`, `authority` (the owner or a delegate) signing.
+pub fn transfer_checked(source: u64, mint: u64, destination: u64, authority: u64, token: u64, amount: u64, decimals: u8, signer: u64) -> u64 {
+    if !is_token_program(token) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(CPI_DATA, 12);
+    store_u64(CPI_DATA + 1, amount);
+    store_u8(CPI_DATA + 9, decimals);
+    cpi_meta(0, source + ACC_KEY, true, false);
+    cpi_meta(1, mint + ACC_KEY, false, false);
+    cpi_meta(2, destination + ACC_KEY, true, false);
+    cpi_meta(3, authority + ACC_KEY, false, true);
+    cpi_info(0, source);
+    cpi_info(1, mint);
+    cpi_info(2, destination);
+    cpi_info(3, authority);
+    cpi_info(4, token);
+    cpi_call(token + ACC_KEY, 4, 10, 5, signer)
+}
+
+/// MintTo: `amount` new tokens of `mint` into `destination`, the mint
+/// authority signing.
+pub fn mint_to(mint: u64, destination: u64, authority: u64, token: u64, amount: u64, signer: u64) -> u64 {
+    if !is_token_program(token) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(CPI_DATA, 7);
+    store_u64(CPI_DATA + 1, amount);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, destination + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, destination);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    cpi_call(token + ACC_KEY, 3, 9, 4, signer)
+}
+
+/// Burn: `amount` tokens of `mint` out of `account`, its owner or delegate
+/// signing.
+pub fn burn(account: u64, mint: u64, authority: u64, token: u64, amount: u64, signer: u64) -> u64 {
+    if !is_token_program(token) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(CPI_DATA, 8);
+    store_u64(CPI_DATA + 1, amount);
+    cpi_meta(0, account + ACC_KEY, true, false);
+    cpi_meta(1, mint + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, account);
+    cpi_info(1, mint);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    cpi_call(token + ACC_KEY, 3, 9, 4, signer)
+}
+
+/// CloseAccount: closes the token account `account` (empty of tokens),
+/// its lamports to `destination`, its owner or close authority signing.
+pub fn close_account(account: u64, destination: u64, authority: u64, token: u64, signer: u64) -> u64 {
+    if !is_token_program(token) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(CPI_DATA, 9);
+    cpi_meta(0, account + ACC_KEY, true, false);
+    cpi_meta(1, destination + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, account);
+    cpi_info(1, destination);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    cpi_call(token + ACC_KEY, 3, 1, 4, signer)
+}
+
+/// Approve: lets `delegate` move up to `amount` of `source`'s tokens, its
+/// owner signing.
+pub fn approve(source: u64, delegate: u64, owner: u64, token: u64, amount: u64, signer: u64) -> u64 {
+    if !is_token_program(token) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(CPI_DATA, 4);
+    store_u64(CPI_DATA + 1, amount);
+    cpi_meta(0, source + ACC_KEY, true, false);
+    cpi_meta(1, delegate + ACC_KEY, false, false);
+    cpi_meta(2, owner + ACC_KEY, false, true);
+    cpi_info(0, source);
+    cpi_info(1, delegate);
+    cpi_info(2, owner);
+    cpi_info(3, token);
+    cpi_call(token + ACC_KEY, 3, 9, 4, signer)
+}
+
+/// SetAuthority: authority `kind` (MINT_TOKENS, FREEZE_ACCOUNT,
+/// ACCOUNT_OWNER, CLOSE_ACCOUNT) of `target`, a mint or token account,
+/// becomes the 32-byte key at `new_authority`, or none when it is 0;
+/// `current` signing.
+pub fn set_authority(target: u64, current: u64, token: u64, kind: u8, new_authority: u64, signer: u64) -> u64 {
+    if !is_token_program(token) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(CPI_DATA, 6);
+    store_u8(CPI_DATA + 1, kind);
+    let mut len = 3;
+    if new_authority == 0 {
+        store_u8(CPI_DATA + 2, 0);
+    } else {
+        store_u8(CPI_DATA + 2, 1);
+        memcpy(CPI_DATA + 3, new_authority, 32);
+        len = 35;
+    }
+    cpi_meta(0, target + ACC_KEY, true, false);
+    cpi_meta(1, current + ACC_KEY, false, true);
+    cpi_info(0, target);
+    cpi_info(1, current);
+    cpi_info(2, token);
+    cpi_call(token + ACC_KEY, 2, len, 3, signer)
+}
+
+/// CreateIdempotent: makes `ata`, the associated token account of `wallet`
+/// for `mint` under `token`, unless it already is one; `payer` (a signer,
+/// or `signer`'s address) pays.
+pub fn create_ata_idempotent(payer: u64, ata: u64, wallet: u64, mint: u64, system: u64, token: u64, ata_program: u64, signer: u64) -> u64 {
+    if !is_token_program(token) {
+        return WRONG_PROGRAM;
+    }
+    if !key_eq(ata_program + ACC_KEY, ata_program_id()) || !key_eq(system + ACC_KEY, system_program_id()) {
+        log("token: the associated token account program or system program given isn't it");
+        return WRONG_PROGRAM;
+    }
+    store_u8(CPI_DATA, 1);
+    cpi_meta(0, payer + ACC_KEY, true, true);
+    cpi_meta(1, ata + ACC_KEY, true, false);
+    cpi_meta(2, wallet + ACC_KEY, false, false);
+    cpi_meta(3, mint + ACC_KEY, false, false);
+    cpi_meta(4, system + ACC_KEY, false, false);
+    cpi_meta(5, token + ACC_KEY, false, false);
+    cpi_info(0, payer);
+    cpi_info(1, ata);
+    cpi_info(2, wallet);
+    cpi_info(3, mint);
+    cpi_info(4, system);
+    cpi_info(5, token);
+    cpi_info(6, ata_program);
+    cpi_call(ata_program + ACC_KEY, 6, 1, 7, signer)
+}
+// ------------------------------------------------------------------ end

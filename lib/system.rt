@@ -1,0 +1,106 @@
+// ---------------------------------------------------------------------------
+// The system program, called with typed arguments.
+//
+//   #[path = "../lib/system.rt"]
+//   mod system;
+//
+//   system::transfer(a.payer as u64, a.vault as u64, a.system as u64, amount, 0)
+//
+// Each account is the address of its header (`a.name as u64` for an
+// `Account`, `a.name_info as u64` for an `Account<T>`). The `system`
+// account must be the system program: anything else is refused with
+// WRONG_PROGRAM (3000) and a log, before any call. `signer` is 0, or the
+// number of seeds to sign with as a program address, from
+// `cpi::signer_for` (the seeds and the canonical bump). Each gives 0, or
+// the error: a call that fails fails the transaction.
+//
+// It needs lib/cpi.rt loaded beside it, as `cpi`, which it uses:
+//
+//   #[path = "../lib/cpi.rt"]
+//   mod cpi;
+//
+// and so uses the first 1400 bytes of the heap (0x3_0000_0000), as cpi does.
+// ---------------------------------------------------------------------------
+
+use sol::*;
+
+use super::cpi::*;
+
+/// The program account isn't the program the helper calls.
+pub const WRONG_PROGRAM: u64 = 3000;
+
+/// The system program's id: 32 zero bytes.
+pub fn system_program_id() -> u64 {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
+}
+
+fn is_system(system: u64) -> bool {
+    if key_eq(system + ACC_KEY, system_program_id()) {
+        return true;
+    }
+    log("system: the account given as the system program isn't it");
+    false
+}
+
+/// Moves `lamports` from `from` (a signer, or the program address of
+/// `signer`'s seeds; owned by the system program) to `to`.
+pub fn transfer(from: u64, to: u64, system: u64, lamports: u64, signer: u64) -> u64 {
+    if !is_system(system) {
+        return WRONG_PROGRAM;
+    }
+    store_u32(CPI_DATA, 2);
+    store_u64(CPI_DATA + 4, lamports);
+    cpi_meta(0, from + ACC_KEY, true, true);
+    cpi_meta(1, to + ACC_KEY, true, false);
+    cpi_info(0, from);
+    cpi_info(1, to);
+    cpi_info(2, system);
+    cpi_call(system + ACC_KEY, 2, 12, 3, signer)
+}
+
+/// Creates `new` (which signs, or is the address of `signer`'s seeds) with
+/// `lamports`, `space` bytes of data and the owner whose 32-byte id is at
+/// `owner`, `payer` paying.
+pub fn create_account(payer: u64, new: u64, system: u64, lamports: u64, space: u64, owner: u64, signer: u64) -> u64 {
+    if !is_system(system) {
+        return WRONG_PROGRAM;
+    }
+    store_u32(CPI_DATA, 0);
+    store_u64(CPI_DATA + 4, lamports);
+    store_u64(CPI_DATA + 12, space);
+    memcpy(CPI_DATA + 20, owner, 32);
+    cpi_meta(0, payer + ACC_KEY, true, true);
+    cpi_meta(1, new + ACC_KEY, true, true);
+    cpi_info(0, payer);
+    cpi_info(1, new);
+    cpi_info(2, system);
+    cpi_call(system + ACC_KEY, 2, 52, 3, signer)
+}
+
+/// Gives `account` (a signer, or `signer`'s address) `space` bytes of data.
+pub fn allocate(account: u64, system: u64, space: u64, signer: u64) -> u64 {
+    if !is_system(system) {
+        return WRONG_PROGRAM;
+    }
+    store_u32(CPI_DATA, 8);
+    store_u64(CPI_DATA + 4, space);
+    cpi_meta(0, account + ACC_KEY, true, true);
+    cpi_info(0, account);
+    cpi_info(1, system);
+    cpi_call(system + ACC_KEY, 1, 12, 2, signer)
+}
+
+/// Makes the program whose 32-byte id is at `owner` the owner of `account`
+/// (a signer, or `signer`'s address).
+pub fn assign(account: u64, system: u64, owner: u64, signer: u64) -> u64 {
+    if !is_system(system) {
+        return WRONG_PROGRAM;
+    }
+    store_u32(CPI_DATA, 1);
+    memcpy(CPI_DATA + 4, owner, 32);
+    cpi_meta(0, account + ACC_KEY, true, true);
+    cpi_info(0, account);
+    cpi_info(1, system);
+    cpi_call(system + ACC_KEY, 1, 36, 2, signer)
+}
+// ------------------------------------------------------------------ end

@@ -1,0 +1,181 @@
+//! lib/system.rt and lib/token.rt, driven by harness/tests/typed_cpi.rs.
+use sol::*;
+
+#[path = "../../../lib/cpi.rt"]
+mod cpi;
+#[path = "../../../lib/system.rt"]
+mod system;
+#[path = "../../../lib/token.rt"]
+mod token;
+
+const WRONG_ADDRESS: u64 = 7;
+
+#[accounts]
+struct Pay {
+    #[signer]
+    #[writable]
+    payer: Account,
+    #[writable]
+    to: Account,
+    system: Account,
+}
+
+#[instruction(0)]
+fn pay(a: &Pay, lamports: u64) -> u64 {
+    system::transfer(a.payer as u64, a.to as u64, a.system as u64, lamports, 0)
+}
+
+#[accounts]
+struct Vault {
+    #[signer]
+    #[writable]
+    payer: Account,
+    #[writable]
+    vault: Account,
+    #[writable]
+    to: Account,
+    system: Account,
+}
+
+/// The seeds ("vault", payer) and their canonical bump, if they make `vault`.
+fn vault_signer(a: &Vault) -> u64 {
+    cpi::cpi_seed(0, "vault".as_ptr(), 5);
+    cpi::cpi_seed(1, a.payer.key.as_ptr(), 32);
+    cpi::signer_for(2, a.program_id, a.vault.key.as_ptr())
+}
+
+/// The vault, owned by the system program, with `lamports`.
+#[instruction(1)]
+fn open(a: &Vault, lamports: u64) -> u64 {
+    let n = vault_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    system::create_account(a.payer as u64, a.vault as u64, a.system as u64, lamports, 0, system::system_program_id(), n)
+}
+
+/// From the vault, which signs as its address.
+#[instruction(2)]
+fn pay_out(a: &Vault, lamports: u64) -> u64 {
+    let n = vault_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    system::transfer(a.vault as u64, a.to as u64, a.system as u64, lamports, n)
+}
+
+/// The vault made this program's, with 16 bytes, the way one is made when
+/// someone may have sent it lamports first: transfer, allocate, assign.
+#[instruction(3)]
+fn claim(a: &Vault, lamports: u64) -> u64 {
+    let n = vault_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    let r = system::transfer(a.payer as u64, a.vault as u64, a.system as u64, lamports, 0);
+    if r != 0 {
+        return r;
+    }
+    let n = vault_signer(a);
+    let r = system::allocate(a.vault as u64, a.system as u64, 16, n);
+    if r != 0 {
+        return r;
+    }
+    let n = vault_signer(a);
+    system::assign(a.vault as u64, a.system as u64, a.program_id, n)
+}
+
+#[accounts]
+struct Tokens {
+    #[writable]
+    mint: Account,
+    #[writable]
+    from: Account,
+    #[writable]
+    to: Account,
+    auth: Account,
+    token: Account,
+}
+
+/// ("auth") and its canonical bump, if they make `auth`.
+fn auth_signer(a: &Tokens) -> u64 {
+    cpi::cpi_seed(0, "auth".as_ptr(), 4);
+    cpi::signer_for(1, a.program_id, a.auth.key.as_ptr())
+}
+
+#[instruction(4)]
+fn mint(a: &Tokens, amount: u64) -> u64 {
+    let n = auth_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    token::mint_to(a.mint as u64, a.from as u64, a.auth as u64, a.token as u64, amount, n)
+}
+
+#[instruction(5)]
+fn send(a: &Tokens, amount: u64) -> u64 {
+    let n = auth_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    token::transfer_checked(a.from as u64, a.mint as u64, a.to as u64, a.auth as u64, a.token as u64, amount, 6, n)
+}
+
+/// `to`'s key may move `amount` of `from`'s tokens.
+#[instruction(6)]
+fn allow(a: &Tokens, amount: u64) -> u64 {
+    let n = auth_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    token::approve(a.from as u64, a.to as u64, a.auth as u64, a.token as u64, amount, n)
+}
+
+#[instruction(7)]
+fn burn(a: &Tokens, amount: u64) -> u64 {
+    let n = auth_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    token::burn(a.from as u64, a.mint as u64, a.auth as u64, a.token as u64, amount, n)
+}
+
+/// Closes `from` (empty), its lamports to `to`.
+#[instruction(8)]
+fn close(a: &Tokens) -> u64 {
+    let n = auth_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    token::close_account(a.from as u64, a.to as u64, a.auth as u64, a.token as u64, n)
+}
+
+/// The mint's authority becomes `to`'s key, or none.
+#[instruction(9)]
+fn hand_over(a: &Tokens, to_none: bool) -> u64 {
+    let n = auth_signer(a);
+    if n == 0 {
+        return WRONG_ADDRESS;
+    }
+    let new = if to_none { 0 } else { a.to.key.as_ptr() };
+    token::set_authority(a.mint as u64, a.auth as u64, a.token as u64, token::MINT_TOKENS, new, n)
+}
+
+#[accounts]
+struct Ata {
+    #[signer]
+    #[writable]
+    payer: Account,
+    #[writable]
+    ata: Account,
+    wallet: Account,
+    mint: Account,
+    system: Account,
+    token: Account,
+    ata_program: Account,
+}
+
+#[instruction(10)]
+fn make_ata(a: &Ata) -> u64 {
+    token::create_ata_idempotent(a.payer as u64, a.ata as u64, a.wallet as u64, a.mint as u64, a.system as u64, a.token as u64, a.ata_program as u64, 0)
+}

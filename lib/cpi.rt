@@ -192,4 +192,17 @@ pub fn cpi_find_address(n_seeds: u64, program: u64) {
     }
     cpi_seed(n_seeds, CPI_BUMP, 1);
 }
+
+/// Signing as a program address: seeds 0..n_seeds (put there with
+/// `cpi_seed`) and their canonical bump, which this finds and adds as seed
+/// n_seeds, make the address of `program` at `key` (32 bytes). Gives the
+/// number of seeds to sign with, n_seeds + 1, or 0 when the seeds make
+/// another address, which a caller must refuse.
+pub fn signer_for(n_seeds: u64, program: u64, key: u64) -> u64 {
+    cpi_find_address(n_seeds, program);
+    if !key_eq(CPI_ADDRESS, key) {
+        return 0;
+    }
+    n_seeds + 1
+}
 // --------------------------------------------------------- end of helpers

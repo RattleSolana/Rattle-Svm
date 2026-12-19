@@ -86,6 +86,17 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   a compound assignment whose right side is an `if let` or a block that
   binds a struct reference compiles (it was typed as `u8`).
 
+### Library
+- `lib/system.rt` (transfer, create_account, allocate, assign) and
+  `lib/token.rt` (transfer_checked, mint_to, burn, close_account,
+  approve, set_authority for SPL Token and Token-2022, and the associated
+  token account's create-idempotent): typed calls over `lib/cpi.rt`. Each
+  refuses a program account that isn't the real program with 3000 and a
+  log before calling anything. `cpi::signer_for` signs as a program
+  address with the canonical bump, refusing seeds that make another
+  address. Tested in the VM against the real programs, both token
+  programs, fake programs and a non-canonical bump.
+
 ### Tests
 - The differential test counts a VM run that used all its compute units
   as out of compute even when the log limit dropped the runtime's
