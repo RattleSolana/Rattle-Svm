@@ -14,6 +14,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of e53de27, LOW: a struct with no fields held in place (a
+  field, `[E; N]`, `List<E, N>`) had elements 1 byte apart in the VM and
+  0 in the interpreter. It is now refused (`` `E` has no fields, so `B`
+  can't hold it ``); tested.
 - Audit of e53de27, LOW: a `&[S; N]` parameter took a slice of any
   length, so `xs[N - 1]` could be past it (bounds-checked, but not the
   promised N). A function now checks such a parameter's length as it

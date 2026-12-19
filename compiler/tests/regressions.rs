@@ -858,3 +858,14 @@ fn entrypoint() -> u64 {
     let e = rattlec::compile(bad).unwrap_err().render();
     assert!(e.contains("&mut [O]"), "{e}");
 }
+
+/// Audit of e53de27, LOW: a struct with no fields can't be held in place
+/// (in a field, an array or a `List`): its elements would have no size.
+#[test]
+fn a_struct_without_fields_is_not_held() {
+    for field in ["e: E", "es: [E; 2]", "es: List<E, 2>"] {
+        let src = format!("#[repr(C)]\nstruct E {{}}\n#[repr(C)]\nstruct B {{ x: u64, {field} }}\nfn entrypoint() -> u64 {{ B::SIZE }}");
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(&src).render();
+        assert!(e.contains("`E` has no fields, so `B` can't hold it"), "{src}\n---\n{e}");
+    }
+}

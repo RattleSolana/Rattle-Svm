@@ -505,6 +505,9 @@ pub fn size_structs(items: &mut [Item], strict: bool) -> Result<(), crate::error
                     waiting = Some((f.pos, held.to_string(), s.name.clone()));
                     continue;
                 }
+                if d.fields.is_empty() {
+                    return Err(Error::at(f.pos, format!("`{held}` has no fields, so `{}` can't hold it: its elements would have no size", s.name)));
+                }
                 if d.fields.iter().any(|g| matches!(g.ty, FieldTy::Scalar(Type::Struct(..)))) {
                     return Err(Error::at(f.pos, format!("`{held}` holds a reference, so it can't be held in place in `{}`", s.name))
                         .help("a struct held in place, or in an array or `List`, holds plain data: integers, `bool`s, arrays and other such structs"));
@@ -512,7 +515,7 @@ pub fn size_structs(items: &mut [Item], strict: bool) -> Result<(), crate::error
                 let l = d.layout();
                 let align = if d.packed { 1 } else { d.fields.iter().map(|g| g.ty.align()).max().unwrap_or(1) };
                 let Item::Struct(s) = &mut items[i] else { unreachable!() };
-                s.fields[k].ty = s.fields[k].ty.sized(l.size.max(1), align);
+                s.fields[k].ty = s.fields[k].ty.sized(l.size, align);
                 progress = true;
             }
         }
