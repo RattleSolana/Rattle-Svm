@@ -30,6 +30,39 @@ The counter program is live too, counting in an 8-byte account it owns:
 * Counter account: [`C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6`](https://explorer.solana.com/address/C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6?cluster=devnet)
 * Count 1, 2, 3: [`3Lt9P6K7…`](https://explorer.solana.com/tx/3Lt9P6K7hDGWLWFTPtRVheonK8eMUXskoKVNXLQBzmGuwmgNatWe8kBhKnSmcTxEMGiFWXkmUAkXftp12spvvt9N?cluster=devnet), [`4tvAKjhx…`](https://explorer.solana.com/tx/4tvAKjhxDhgjJ1aX8uuu9hoZEGCAxMwLax7MFnR2ZqR3wTBJ1fSskQg8pR1o9Y28BK7D1LN7Znr6EvFCTAdGTWKY?cluster=devnet), [`2b6N9BjN…`](https://explorer.solana.com/tx/2b6N9BjNCgdtgMwfytVCX1RgJSitADCScidMJzeeWFx9HRMAHZVpHodi9S3hA2mcf3e43tLFQew93rFaTF5r3SEz?cluster=devnet)
 
+## A constant-product AMM, in Rattle, on devnet
+
+[`examples/amm.rt`](examples/amm.rt) is an x · y = k pool with a 0.3% fee,
+slippage protection, and a 128-bit `mul_div` written in Rattle itself
+(64 × 64 → 128-bit multiply, then long division), so swaps stay exact far past
+`u64`. Prices round down, so `k` never falls. Reserves are virtual in this
+version: it moves no tokens yet.
+
+```rust
+/// What a swap pays out: the constant-product price, after the fee, rounded
+/// down, so that the product of the reserves never falls.
+#[total]
+fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64
+    requires { reserve_in > 0 ∧ reserve_out > 0 }
+    ensures k_never_falls { (reserve_in + amount_in) * (reserve_out - result) ≥ reserve_in * reserve_out }
+{
+    let fee = amount_in / 1000 * FEE_PER_THOUSAND + (amount_in % 1000) * FEE_PER_THOUSAND / 1000;
+    let in_after_fee = amount_in - fee;
+    mul_div(reserve_out, in_after_fee, reserve_in + in_after_fee)
+}
+```
+
+Live on devnet:
+
+* Program: [`9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7`](https://explorer.solana.com/address/9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7?cluster=devnet)
+* Pool: [`4FxXAbfjARRoGobaKrnbX5RhVrKDYmiL4V95P1Qh2thY`](https://explorer.solana.com/address/4FxXAbfjARRoGobaKrnbX5RhVrKDYmiL4V95P1Qh2thY?cluster=devnet)
+* Init, 1,000,000 X and 5,000,000 Y: [`5RGAGLkF…`](https://explorer.solana.com/tx/5RGAGLkF4Bx2KRRa9P1C9sNDg4novSmWFvGzhHFwvpDS8G5GzjF9dwCRg4qTCW1tWEHKg3ia7ZS468aycUYoCDYU?cluster=devnet)
+* Swap 10,000 X for 49,357 Y (5,000,000 · 9,970 / 1,009,970, rounded down; 6,853 compute units): [`4ag2Ce7M…`](https://explorer.solana.com/tx/4ag2Ce7MRMqGkTy6H1XQESmYuAtAGzZ5EUaW5zH9eA4xehi8g6BCeCNSdKgFCXqonFr9s3dwFwT4P4Ct9iiTTTNB?cluster=devnet)
+* Swap 50,000 Y for 10,068 X: [`5AA6xXDf…`](https://explorer.solana.com/tx/5AA6xXDfQg2EAmDScmqZ2AD3hb3iFBXtsHzCUu2qPqUKXN16W6KBSz2MfTeHnBuQzM21x1oapwWWuSUy6dYQsHS4?cluster=devnet)
+
+In Solana's VM, 300 random swaps match a 128-bit Rust reference to the unit,
+`k` never falls, and swaps with reserves near `u64::MAX` stay exact.
+
 ## One file, two tools
 
 A Rattle program carries its own specification. rattle-svm reads the same
@@ -52,13 +85,14 @@ fn opens(code: u64) -> bool
 * [`hello.rt`](examples/hello.rt): logs a line.
 * [`unlock.rt`](examples/unlock.rt): opens for one 8-byte code sent as
   instruction data; any other input fails with an error code.
+* [`amm.rt`](examples/amm.rt): a constant-product AMM; see above.
 * [`counter.rt`](examples/counter.rt): adds 1 to a `u64` in an account, after
   checking there is one account, that it's writable, that the program owns
   it and that it holds 8 bytes; adding past `u64::MAX` aborts.
 
 [`harness/tests/vm.rs`](harness/tests/vm.rs) compiles each example and runs it
 in Solana's VM ([litesvm](https://github.com/LiteSVM/litesvm), with mainnet's
-features). Among its 11 tests: the unlock program opens for its code and for
+features). Among its 15 tests: the unlock program opens for its code and for
 none of 10,000 random others, and the counter counts, keeps the rest of the
 account's data, refuses accounts it shouldn't touch, and leaves the account
 unchanged when it would overflow.
@@ -107,6 +141,7 @@ cd deploy
 cargo run --release --bin rattle-svm-deploy -- program.so program-keypair.json payer.json https://api.devnet.solana.com
 cargo run --release --bin call -- <program-id> payer.json https://api.devnet.solana.com 2121454c54544152
 cargo run --release --bin counter -- <program-id> counter-keypair.json payer.json https://api.devnet.solana.com
+cargo run --release --bin amm -- <program-id> pool-keypair.json payer.json https://api.devnet.solana.com <tag> <a> <b>
 ```
 
 ## Status and roadmap
@@ -118,7 +153,8 @@ in a program are checked by Rattle's prover, not by rattle-svm.
 1. **Hello and unlock in the VM.** Done.
 2. **Unlock and the counter live on devnet.** Done.
 3. Accounts and instruction data as types, instead of raw offsets.
-4. `u128` arithmetic and constant-product AMM swap math.
+4. **Constant-product AMM swap math, live on devnet.** Done. Next: real
+   SPL token transfers through cross-program invocation.
 5. Translation validation: check each compiled program against its source.
 
 ## License
