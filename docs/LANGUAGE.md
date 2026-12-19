@@ -1119,8 +1119,9 @@ fn open(a: &mut Open, amount: u64) -> u64 {
 
 The account must still be empty and the system program's (else 2015
 `AccountInUse`); loading checks its seeds, then calls the system program
-to create it with `space` bytes (`space = N`; by default `8 + T::SIZE`,
-at most 10,240), owned by this program and rent-exempt
+to create it with `space` bytes (`space = N`: a number, a constant or
+arithmetic of them and `T::SIZE`, from `8 + T::SIZE` to 10,240, checked
+when compiled; by default `8 + T::SIZE`), owned by this program and rent-exempt
 (`sol::rent_minimum(space)`), paid by `p`, which must be another
 `#[signer]` `#[writable]` account; a PDA signs with its seeds and
 canonical bump, a keypair account by signing the transaction. If someone
@@ -1181,7 +1182,8 @@ earlier in the instruction left.
 
 `#[close(to = d)]` on a `#[writable]` `Account<T>` closes it once the
 instruction returns 0: all its lamports go to `d` (another `#[writable]`
-account), its data is zeroed and emptied, discriminator and all, and it
+account, not closed itself; a runtime check that `d` isn't the account,
+2016, backs up the refusal of an account passed twice), its data is zeroed and emptied, discriminator and all, and it
 goes to the system program. So it can't be used again, even within the
 same transaction: an account that someone sends lamports again after it
 was closed (revives) is an empty account of the system program, which no

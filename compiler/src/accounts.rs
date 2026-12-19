@@ -437,6 +437,9 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             s.push_str(&format!(
                 "    if sol::load_u64(a{k} + 80) != 0 || sol::load_u64(a{k} + 40) != 0 || sol::load_u64(a{k} + 48) != 0 || sol::load_u64(a{k} + 56) != 0 || sol::load_u64(a{k} + 64) != 0 {{\n        sol::log(\"{who}: already in use\");\n        return 2015;\n    }}\n"
             ));
+            if let Some((text, words)) = &f.address {
+                s.push_str(&key_check(&format!("a{k} + 8"), words, &format!("{who}: must be {text}"), 2006));
+            }
             continue;
         }
         match &f.owner {
@@ -766,6 +769,9 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
     for (k, f) in fields.iter().enumerate() {
         let Some(to) = &f.close else { continue };
         let j = index(to, "`#[close(to = ..)]`")?;
+        if fields[j].close.is_some() && j != k {
+            return Err(Error::at(f.pos, format!("`{}`: its lamports go to `{to}`, which is closed too", f.name)).help("send them to an account that stays open"));
+        }
         if j == k || !fields[j].writable || f.data.is_none() || !f.writable || f.init {
             return Err(Error::at(f.pos, format!("`{}`: `#[close(to = ..)]` is for a `#[writable]` `Account<T>` that isn't `#[init]`, its lamports going to another `#[writable]` account", f.name)));
         }
@@ -986,6 +992,68 @@ pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> 
     program.interface.structs.iter().find(|s| s.name == full)
 }
 
+/// The value of a resolved `space`: a number, a constant, `T::SIZE`, and
+/// `+`, `-`, `*` of them.
+fn space_value(program: &crate::ast::Program, e: &crate::ast::Expr, depth: u32) -> Option<u64> {
+    use crate::ast::{BinOp, ExprKind, Item};
+    if depth > 32 {
+        return None;
+    }
+    match &e.kind {
+        ExprKind::Int(v, _) => u64::try_from(*v).ok(),
+        ExprKind::Path(p) if p.len() == 1 => program.items.iter().find_map(|i| match i {
+            Item::Const(c) if c.name == p[0] => space_value(program, &c.value, depth + 1),
+            _ => None,
+        }),
+        ExprKind::Path(p) if p.len() == 2 && p[1] == "SIZE" => program.items.iter().find_map(|i| match i {
+            Item::Struct(s) if s.name == p[0] => Some(s.layout().size),
+            _ => None,
+        }),
+        ExprKind::Binary(op, l, r) => {
+            let (a, b) = (space_value(program, l, depth + 1)?, space_value(program, r, depth + 1)?);
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The `space` of field `k` of `st` (`#[init(payer)]` or `#[realloc]`),
+/// and `8 + T::SIZE`, from the resolved `let` that loading has for it.
+pub fn space_of(program: &crate::ast::Program, st: &AccStruct, k: usize) -> Option<Result<(u64, u64), Error>> {
+    use crate::ast::{Item, Stmt};
+    let f = &st.fields[k];
+    let var = if f.payer.is_some() {
+        format!("space{k}")
+    } else if f.realloc.is_some() {
+        format!("new{k}")
+    } else {
+        return None;
+    };
+    let load = format!("{}__try_load", st.name);
+    let init = program.items.iter().find_map(|i| match i {
+        Item::Fn(g) if g.name == load => g.body.stmts.iter().find_map(|s| match s {
+            Stmt::Let { name, init, .. } if *name == var => Some(init.clone()),
+            _ => None,
+        }),
+        _ => None,
+    })?;
+    let min = data_type(program, st, f).and_then(|t| {
+        program.items.iter().find_map(|i| match i {
+            Item::Struct(s) if s.name == t => Some(8 + s.layout().size),
+            _ => None,
+        })
+    })?;
+    Some(match space_value(program, &init, 0) {
+        Some(v) => Ok((v, min)),
+        None => Err(Error::at(f.pos, format!("`{}`: `space` is a number, a constant or `T::SIZE` arithmetic", f.name))),
+    })
+}
+
 /// The checks of the interface that need the whole program, its modules
 /// resolved.
 pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
@@ -1026,6 +1094,18 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
         }
         if let Some((what, pos)) = found {
             return Err(Error::at(pos, what).help("an `#[instruction]` gets its accounts as its first parameter"));
+        }
+    }
+    // A `space` known when compiled, and in range.
+    for st in &iface.structs {
+        for (k, f) in st.fields.iter().enumerate() {
+            let Some(space) = space_of(program, st, k) else { continue };
+            let (v, min) = space?;
+            let max = if f.payer.is_some() { 10240 } else { u64::MAX };
+            if v < min || v > max {
+                let range = if f.payer.is_some() { format!("from {min} to 10240") } else { format!("at least {min}") };
+                return Err(Error::at(f.pos, format!("`{}`: `space` is {v}, not {range}", f.name)));
+            }
         }
     }
     // An `Account<T>`'s `T` is plain data: no references, which would
@@ -1177,9 +1257,10 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
                 let list: Vec<String> = f.has_one.iter().map(|h| json_str(&h.0)).collect();
                 parts.push(format!("\"hasOne\": [{}]", list.join(", ")));
             }
-            if let Some((space, p, zero)) = &f.realloc {
+            let space = instruction_struct(program, ins).and_then(|st| space_of(program, st, j)).and_then(|r| r.ok()).map(|v| v.0);
+            if let Some((_, p, zero)) = &f.realloc {
                 let mut r = vec![format!("\"payer\": {}", json_str(p))];
-                if let Ok(n) = space.parse::<u64>() {
+                if let Some(n) = space {
                     r.push(format!("\"space\": {n}"));
                 }
                 if *zero {
@@ -1189,7 +1270,7 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             }
             if let Some(p) = &f.payer {
                 parts.push(format!("\"payer\": {}", json_str(p)));
-                if let Some(n) = f.space.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+                if let Some(n) = space {
                     parts.push(format!("\"space\": {n}"));
                 }
             }

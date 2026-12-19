@@ -5,6 +5,17 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Accounts
+- Audit of `#[init(payer)]` and `#[close]`: an `#[init(payer)]` account
+  skipped its `#[address(..)]` check, so a keypair account of the
+  signer's choosing could be created in place of the address the IDL
+  names; it is checked now, and `#[owner(..)]` beside `#[init(payer)]`
+  doesn't compile. A close target that is closed too (`a` to `b`, `b` to
+  `p`) left lamports in a closed account: it doesn't compile. `space`
+  could read the loading's own locals (`space = sol::load_u64(ix + 9)`):
+  it is now a number, a constant or `T::SIZE` arithmetic, worked out when
+  compiled, in range (8 + `T::SIZE` to 10,240 for `#[init]`, at least 8 +
+  `T::SIZE` for `#[realloc]`), and the IDL gives its value, the default
+  too.
 - `#[realloc(space = N, payer = p, zero)]`: loading resizes the account,
   the payer topping its rent up through the system program or getting
   the excess back, `zero` zeroing new bytes; error 2019

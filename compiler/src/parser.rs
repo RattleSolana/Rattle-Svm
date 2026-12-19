@@ -646,6 +646,7 @@ impl Parser {
                 no_extensions: false,
                 pos: fpos,
             };
+            let attrs_owner = attrs.iter().any(|(a, _, _)| a == "owner");
             for (a, args, apos) in attrs {
                 let quoted = || args.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(str::to_string);
                 match a.as_str() {
@@ -782,6 +783,9 @@ impl Parser {
                             .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint", "close", "has_one", "constraint", "realloc"])));
                     }
                 }
+            }
+            if f.payer.is_some() && attrs_owner {
+                return Err(Error::at(fpos, format!("`{}`: `#[owner(..)]` can't go with `#[init(payer = ..)]`, which makes this program its owner", f.name)));
             }
             if f.init && (f.data.is_none() || !f.writable) {
                 return Err(Error::at(fpos, format!("`{}`: `#[init]` is for a `#[writable]` `Account<T>`, whose discriminator it writes", f.name)));

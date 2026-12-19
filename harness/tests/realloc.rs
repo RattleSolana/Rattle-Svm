@@ -54,18 +54,6 @@ struct Huge {
     system: Account,
 }
 
-#[accounts]
-struct Tiny {
-    #[signer]
-    #[writable]
-    payer: Account,
-    #[writable]
-    #[realloc(space = 8, payer = payer)]
-    vault: Account<Vault>,
-    #[address("11111111111111111111111111111111")]
-    system: Account,
-}
-
 #[instruction(0)]
 fn grow(a: &mut Grow) -> u64 {
     a.vault.amount += 1;
@@ -82,10 +70,6 @@ fn huge(a: &mut Huge) -> u64 {
     0
 }
 
-#[instruction(3)]
-fn tiny(a: &mut Tiny) -> u64 {
-    0
-}
 "#;
 
 struct T {
@@ -145,11 +129,11 @@ fn realloc_grows_and_shrinks_paying_and_refunding_rent() {
 #[test]
 fn realloc_refuses_what_it_should() {
     let mut t = setup();
-    // More than 10,240 bytes of growth, or less than the type.
+    // More than 10,240 bytes of growth; less than the type doesn't compile.
     let e = send(&mut t, 2).unwrap_err();
     assert!(e.contains("Custom(2019)"), "{e}");
-    let e = send(&mut t, 3).unwrap_err();
-    assert!(e.contains("Custom(2019)"), "{e}");
+    let e = rattle_svm::compile(&SRC.replace("space = 16,", "space = 8,")).err().expect("smaller than the type").to_string();
+    assert!(e.contains("`vault`: `space` is 8, not at least 16"), "{e}");
     // Another program's account, or an account of another type.
     let theirs = Address::new_unique();
     let data = t.svm.get_account(&t.vault).unwrap().data;

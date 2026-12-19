@@ -317,3 +317,57 @@ fn close_is_checked_when_compiled() {
     let json = rattle_svm::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#""close": "payer""#), "{json}");
 }
+
+/// Audit: an `#[init(payer)]` account's `#[address]` is checked too, so a
+/// keypair account of the signer's choosing can't pose as the one the IDL
+/// names; and `#[owner]` beside it doesn't compile (the program owns it).
+#[test]
+fn init_with_a_payer_keeps_its_address_check() {
+    let src = SRC.replace(
+        "#[init(payer = payer, space = 200)]\n    #[signer]\n    #[writable]\n    fresh: Account<Vault>,",
+        "#[init(payer = payer, space = 200)]\n    #[signer]\n    #[writable]\n    #[address(\"So11111111111111111111111111111111111111112\")]\n    fresh: Account<Vault>,",
+    );
+    assert_ne!(src, SRC);
+    let elf = rattle_svm::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+    let mut t = setup();
+    t.svm.add_program(t.id, &elf).unwrap();
+    let rogue = Keypair::new();
+    let metas = vec![AccountMeta::new(t.payer.pubkey(), true), AccountMeta::new(rogue.pubkey(), true), AccountMeta::new_readonly(system(), false)];
+    let e = send(&mut t, metas, [vec![1u8], 5u64.to_le_bytes().to_vec()].concat(), &[&rogue]).unwrap_err();
+    assert!(e.contains("Custom(2006)"), "{e}");
+    assert!(t.svm.get_account(&rogue.pubkey()).is_none_or(|a| a.data.is_empty()));
+    let e = rattle_svm::compile(&SRC.replace("#[init(payer = payer)]\n    #[writable]", "#[init(payer = payer)]\n    #[owner(program)]\n    #[writable]")).err().expect("owner with a payer").to_string();
+    assert!(e.contains("`#[owner(..)]` can't go with `#[init(payer = ..)]`"), "{e}");
+}
+
+/// Audit: a closed account can't be another's close target, which would
+/// leave lamports in an account already closed.
+#[test]
+fn a_close_target_is_not_closed_itself() {
+    let src = "use sol::*;\n#[repr(C)]\nstruct V { x: u64 }\n#[accounts]\nstruct S {\n    #[signer]\n    #[writable]\n    p: Account,\n    #[writable]\n    #[close(to = b)]\n    a: Account<V>,\n    #[writable]\n    #[close(to = p)]\n    b: Account<V>,\n}\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let e = rattle_svm::compile(src).err().expect("a chained close").to_string();
+    assert!(e.contains("`a`: its lamports go to `b`, which is closed too"), "{e}");
+}
+
+/// Audit: `space` is a number, a constant or `T::SIZE` arithmetic, known
+/// when compiled: in range, and given in the IDL.
+#[test]
+fn space_is_known_when_compiled() {
+    let base = |space: &str| SRC.replace("#[init(payer = payer, space = 200)]", &format!("#[init(payer = payer, space = {space})]"));
+    for (space, want) in [
+        ("sol::load_u64(ix + 9)", "`space` is a number, a constant or `T::SIZE` arithmetic"),
+        ("program_id", "`space` is a number, a constant or `T::SIZE` arithmetic"),
+        ("8", "`fresh`: `space` is 8, not from 48 to 10240"),
+        ("20000", "`fresh`: `space` is 20000, not from 48 to 10240"),
+    ] {
+        let e = rattle_svm::compile(&base(space)).err().unwrap_or_else(|| panic!("{space} compiled")).to_string();
+        assert!(e.contains(want), "{space}: {e}");
+    }
+    let src = format!("const EXTRA: u64 = 10;\n{}", base("8 + Vault::SIZE * 2 + EXTRA"));
+    let json = rattle_svm::idl_files("p.rt", &src, &mut |_| None, "p").unwrap_or_else(|e| panic!("{e}"));
+    assert!(json.contains(r#""payer": "payer", "space": 98"#), "{json}");
+    assert!(json.contains(r#""init": true, "payer": "payer", "space": 48"#), "{json}");
+    let big = SRC.replace("struct Vault {\n    amount: u64,", "struct Vault {\n    pad: [u8; 10240],\n    amount: u64,");
+    let e = rattle_svm::compile(&big).err().expect("a type too big to create").to_string();
+    assert!(e.contains("`space` is 10288, not from 10288 to 10240"), "{e}");
+}
