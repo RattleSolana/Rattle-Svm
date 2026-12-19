@@ -69,11 +69,21 @@ struct Parser {
     /// Whether the file's top level got them.
     top_helpers: bool,
     interface: accounts::Interface,
+    /// The file's enums and their variants, wherever they are declared in
+    /// it: an enum's name is a type (`u64`) and `match` checks coverage.
+    enums: Vec<(String, Vec<String>)>,
+    /// Counts `match` expressions, to name their scrutinees.
+    matches: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
-        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default() }
+        let enums = scan_enums(&tokens);
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0 }
+    }
+
+    fn is_enum(&self, name: &str) -> bool {
+        self.enums.iter().any(|e| e.0 == name)
     }
 
     /// Parses generated source as items, every token placed at `pos` so that
@@ -380,7 +390,71 @@ impl Parser {
             let packed = attrs.iter().any(|a| a == "repr_packed");
             return Ok(Some(Item::Struct(StructDef { name, fields, packed, public, pos })));
         }
-        Err(self.unexpected("`fn`, `const`, `struct`, `mod`, `use` or `ghost`"))
+        if self.eat_ident("enum") {
+            let error = attrs.iter().any(|a| a == "error");
+            return self.enum_item(public, error, pos).map(Some);
+        }
+        Err(self.unexpected("`fn`, `const`, `struct`, `enum`, `mod`, `use` or `ghost`"))
+    }
+
+    /// `enum E { A, B = 5, C }`: a module `E` of `u64` constants, `E::A` and
+    /// so on, numbered from 0 (from 6000 for an `#[error]` enum) or from the
+    /// last explicit value. The name `E` is a type, `u64`.
+    fn enum_item(&mut self, public: bool, error: bool, pos: Pos) -> Result<Item, Error> {
+        let name = self.ident()?;
+        self.expect_punct("{")?;
+        let mut variants: Vec<(String, u64, Pos)> = Vec::new();
+        let mut next: u128 = if error { 6000 } else { 0 };
+        while !self.eat_punct("}") {
+            self.attributes()?;
+            let vpos = self.pos();
+            let v = self.ident()?;
+            if self.is_punct("(") || self.is_punct("{") {
+                return Err(Error::at(self.pos(), format!("`{name}::{v}`: enum variants with data aren't supported yet"))
+                    .help("an enum's variants are numbers; keep the data in a struct"));
+            }
+            if self.eat_punct("=") {
+                let neg = self.eat_punct("-");
+                match self.bump().tok {
+                    Tok::Int(n, _) if !neg => next = n,
+                    _ => return Err(Error::at(vpos, format!("`{name}::{v}`: a variant's value is a number from 0 to 2^64 - 1"))),
+                }
+            }
+            if next > u64::MAX as u128 {
+                return Err(Error::at(vpos, format!("`{name}::{v}` would be {next}, past the largest `u64`")));
+            }
+            if variants.iter().any(|x| x.0 == v) {
+                return Err(Error::at(vpos, format!("`{name}` has two variants named `{v}`")));
+            }
+            if let Some(x) = variants.iter().find(|x| x.1 == next as u64) {
+                return Err(Error::at(vpos, format!("`{name}::{v}` and `{name}::{}` are both {next}", x.0)));
+            }
+            variants.push((v, next as u64, vpos));
+            next += 1;
+            if !self.eat_punct(",") {
+                self.expect_punct("}")?;
+                break;
+            }
+        }
+        if variants.is_empty() {
+            return Err(Error::at(pos, format!("enum `{name}` has no variants")));
+        }
+        if error {
+            for (v, code, vpos) in &variants {
+                if self.interface.errors.iter().any(|e| e.1 == *code) {
+                    return Err(Error::at(*vpos, format!("error code {code} (`{name}::{v}`) is used twice")));
+                }
+                self.interface.errors.push((v.clone(), *code));
+            }
+        }
+        let items = variants
+            .into_iter()
+            .map(|(v, value, vpos)| {
+                let value = Expr { kind: ExprKind::Int(value as u128, Some(Type::U64)), pos: vpos };
+                Item::Const(ConstDef { name: v, ty: Type::U64, value, public: true, pos: vpos })
+            })
+            .collect();
+        Ok(Item::Mod(ModDef { name, items: Some(items), path: None, public, pos }))
     }
 
     /// Records an `#[instruction(N)]` function: its first parameter is its
@@ -565,7 +639,13 @@ impl Parser {
             }
             return Ok(FieldTy::Bytes(n as u64));
         }
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        while self.eat_punct("::") {
+            name = self.ident()?;
+        }
+        if self.is_enum(&name) {
+            return Ok(FieldTy::Scalar(Type::U64));
+        }
         match Type::from_name(&name) {
             Some(t) => Ok(FieldTy::Scalar(t)),
             None => Err(Error::at(pos, format!("a field can't be a `{name}`: use an integer, `bool`, `[u8; N]` or `&Struct`"))),
@@ -601,7 +681,16 @@ impl Parser {
             // A reference to a struct; the code generator checks it exists.
             return Ok(Type::struct_ref(&inner, mutable));
         }
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        while self.eat_punct("::") {
+            name = self.ident()?;
+            if !self.is_punct("::") && !self.is_enum(&name) {
+                return Err(Error::at(pos, format!("type `{name}` is not supported yet")));
+            }
+        }
+        if self.is_enum(&name) {
+            return Ok(Type::U64);
+        }
         Type::from_name(&name).ok_or_else(|| {
             let e = Error::at(pos, format!("type `{name}` is not supported yet"));
             match name.as_str() {
@@ -921,7 +1010,7 @@ impl Parser {
                     Ok(Expr { kind: ExprKind::Return(value), pos })
                 }
                 "for" => Err(Error::at(pos, "`for` loops are not supported yet; use `while`")),
-                "match" => Err(Error::at(pos, "`match` is not supported yet; use `if`")),
+                "match" => self.match_expr(),
                 _ => {
                     let mut path = vec![self.ident()?];
                     while self.eat_punct("::") {
@@ -943,6 +1032,202 @@ impl Parser {
                 }
             },
             _ => Err(self.unexpected("an expression")),
+        }
+    }
+
+    /// `match x { P => e, .. }` becomes `{ let m = x; if m == P { e } else .. }`.
+    /// A pattern is a number, `true` or `false`, a constant or enum variant
+    /// (a path), a range `a..=b` or `a..b`, several joined by `|`, `_`, or a
+    /// lowercase name that binds the value; an arm can have an `if` guard.
+    fn match_expr(&mut self) -> Result<Expr, Error> {
+        let pos = self.pos();
+        self.bump();
+        let scrutinee = self.cond()?;
+        let m = format!("__match{}", self.matches);
+        self.matches += 1;
+        let var = |pos| Expr { kind: ExprKind::Path(vec![m.clone()]), pos };
+        self.expect_punct("{")?;
+        // Each arm: its test (None for one that matches anything), a name
+        // it binds, and its body.
+        let mut arms: Vec<(Option<Expr>, Option<String>, Expr, Pos)> = Vec::new();
+        let mut covered: Vec<(String, String)> = Vec::new();
+        let mut bools = [false, false];
+        let mut total = false;
+        while !self.eat_punct("}") {
+            let apos = self.pos();
+            if total {
+                return Err(Error::at(apos, "this arm is never reached: an arm before it matches every value"));
+            }
+            let mut test: Option<Expr> = None;
+            let mut binds = None;
+            let mut any = false;
+            let mut alts = Vec::new();
+            loop {
+                let ppos = self.pos();
+                let (t, is_any, bind, path) = self.pattern(&var)?;
+                if is_any {
+                    any = true;
+                }
+                if bind.is_some() {
+                    binds = bind;
+                }
+                alts.push((t, path, ppos));
+                if !self.eat_punct("|") {
+                    break;
+                }
+            }
+            if any && alts.len() > 1 {
+                return Err(Error::at(apos, "`_` or a name matches everything, so it can't be joined with `|`"));
+            }
+            let guard = if self.eat_ident("if") { Some(self.expr()?) } else { None };
+            self.expect_punct("=>")?;
+            let body = self.expr()?;
+            let block_body = ends_with_block(&body);
+            if !self.eat_punct(",") && !block_body && !self.is_punct("}") {
+                return Err(self.unexpected("`,` or `}`"));
+            }
+            for (t, path, _) in &alts {
+                if guard.is_some() {
+                    continue;
+                }
+                if let Some((e, v)) = path {
+                    covered.push((e.clone(), v.clone()));
+                }
+                if let Some(Expr { kind: ExprKind::Binary(BinOp::Eq, _, rhs), .. }) = t {
+                    if let ExprKind::Bool(b) = rhs.kind {
+                        bools[b as usize] = true;
+                    }
+                }
+            }
+            for (t, _, ppos) in alts {
+                if let Some(t) = t {
+                    test = Some(match test {
+                        None => t,
+                        Some(prev) => Expr { kind: ExprKind::Binary(BinOp::Or, Box::new(prev), Box::new(t)), pos: ppos },
+                    });
+                }
+            }
+            if let Some(g) = guard {
+                let gpos = g.pos;
+                let g = match &binds {
+                    // A guard can use the name: `{ let n = m; guard }`.
+                    Some(n) => Expr {
+                        kind: ExprKind::Block(Block { stmts: vec![Stmt::Let { name: n.clone(), mutable: false, ty: None, init: var(gpos), pos: gpos }], tail: Some(Box::new(g)), pos: gpos }),
+                        pos: gpos,
+                    },
+                    None => g,
+                };
+                test = Some(match test {
+                    None => g,
+                    Some(t) => Expr { kind: ExprKind::Binary(BinOp::And, Box::new(t), Box::new(g)), pos: gpos },
+                });
+            } else if any {
+                total = true;
+            }
+            arms.push((test, binds, body, apos));
+        }
+        if arms.is_empty() {
+            return Err(Error::at(pos, "a `match` needs at least one arm"));
+        }
+        // Without a catch-all arm, the arms must cover every value: both
+        // `bool`s, or every variant of an enum this file declares.
+        if !total {
+            let full_enum = covered.first().and_then(|(e, _)| {
+                let vs = &self.enums.iter().find(|x| &x.0 == e)?.1;
+                let all = covered.iter().all(|c| &c.0 == e);
+                let missing: Vec<&String> = vs.iter().filter(|v| !covered.iter().any(|c| &c.1 == *v)).collect();
+                Some((all, missing.iter().map(|v| format!("`{e}::{v}`")).collect::<Vec<_>>()))
+            });
+            let exhaustive = match &full_enum {
+                Some((true, missing)) => missing.is_empty(),
+                _ => bools == [true, true],
+            };
+            if !exhaustive {
+                let e = Error::at(pos, "this `match` doesn't cover every value");
+                return Err(match full_enum {
+                    Some((true, missing)) => e.help(format!("add {}, or a `_ =>` arm", missing.join(", "))),
+                    _ => e.help("add a `_ =>` arm"),
+                });
+            }
+            // The last arm then needs no test.
+            if let Some(last) = arms.last_mut() {
+                last.0 = None;
+            }
+        }
+        // Build the chain from the last arm back.
+        let block_of = |body: Expr, binds: Option<String>, apos: Pos| {
+            let mut stmts = Vec::new();
+            if let Some(n) = binds {
+                stmts.push(Stmt::Let { name: n, mutable: false, ty: None, init: var(apos), pos: apos });
+            }
+            match body.kind {
+                ExprKind::Block(b) if stmts.is_empty() => b,
+                _ => Block { stmts, tail: Some(Box::new(body)), pos: apos },
+            }
+        };
+        let mut chain: Option<Expr> = None;
+        for (test, binds, body, apos) in arms.into_iter().rev() {
+            let block = block_of(body, binds, apos);
+            chain = Some(match (test, chain) {
+                (None, _) => Expr { kind: ExprKind::Block(block), pos: apos },
+                (Some(t), els) => Expr { kind: ExprKind::If(Box::new(t), block, els.map(Box::new)), pos: apos },
+            });
+        }
+        let chain = chain.expect("at least one arm");
+        let stmts = vec![Stmt::Let { name: m.clone(), mutable: false, ty: None, init: scrutinee, pos }];
+        Ok(Expr { kind: ExprKind::Block(Block { stmts, tail: Some(Box::new(chain)), pos }), pos })
+    }
+
+    /// One pattern of a `match` arm: its test against the scrutinee (None if
+    /// it matches anything), whether it matches anything, the name it binds,
+    /// and the enum variant it names, if it does.
+    #[allow(clippy::type_complexity)]
+    fn pattern(&mut self, var: &dyn Fn(Pos) -> Expr) -> Result<(Option<Expr>, bool, Option<String>, Option<(String, String)>), Error> {
+        let pos = self.pos();
+        let eq = |op, rhs: Expr| Some(Expr { kind: ExprKind::Binary(op, Box::new(var(pos)), Box::new(rhs)), pos });
+        if self.is_ident("_") {
+            self.bump();
+            return Ok((None, true, None, None));
+        }
+        if let Tok::Ident(w) = self.peek().clone() {
+            if w == "true" || w == "false" {
+                self.bump();
+                return Ok((eq(BinOp::Eq, Expr { kind: ExprKind::Bool(w == "true"), pos }), false, None, None));
+            }
+            let mut path = vec![self.ident()?];
+            while self.eat_punct("::") {
+                path.push(self.ident()?);
+            }
+            if self.is_punct("(") || self.is_punct("{") {
+                return Err(Error::at(self.pos(), "patterns with data aren't supported yet"));
+            }
+            let lower = path.len() == 1 && path[0].starts_with(|c: char| c.is_ascii_lowercase());
+            if lower && !KEYWORDS.contains(&path[0].as_str()) {
+                return Ok((None, true, Some(path[0].clone()), None));
+            }
+            let variant = if path.len() >= 2 { Some((path[path.len() - 2].clone(), path[path.len() - 1].clone())) } else { None };
+            return Ok((eq(BinOp::Eq, Expr { kind: ExprKind::Path(path), pos }), false, None, variant));
+        }
+        let lo = self.pattern_number()?;
+        let inclusive = self.eat_punct("..=");
+        if inclusive || self.eat_punct("..") {
+            let hi = self.pattern_number()?;
+            if let (ExprKind::Int(l, _), ExprKind::Int(h, _)) = (&lo.kind, &hi.kind) {
+                if l > h || (!inclusive && l == h) {
+                    return Err(Error::at(pos, "this range matches nothing: its start must be below its end"));
+                }
+            }
+            let ge = eq(BinOp::Ge, lo).unwrap();
+            let hi = eq(if inclusive { BinOp::Le } else { BinOp::Lt }, hi).unwrap();
+            return Ok((Some(Expr { kind: ExprKind::Binary(BinOp::And, Box::new(ge), Box::new(hi)), pos }), false, None, None));
+        }
+        Ok((eq(BinOp::Eq, lo), false, None, None))
+    }
+
+    fn pattern_number(&mut self) -> Result<Expr, Error> {
+        match self.peek().clone() {
+            Tok::Int(..) => self.primary(),
+            _ => Err(self.unexpected("a pattern: a number, `true`, `false`, a constant, a range, `_` or a name")),
         }
     }
 
@@ -968,6 +1253,41 @@ impl Parser {
         };
         Ok(Expr { kind: ExprKind::If(Box::new(cond), then, els), pos })
     }
+}
+
+/// Every `enum Name { A, B = 1, .. }` in a file's tokens: names and variants.
+fn scan_enums(tokens: &[Token]) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if let (Tok::Ident(kw), Tok::Ident(name), Tok::Punct("{")) = (&tokens[i].tok, &tokens[i + 1].tok, &tokens[i + 2].tok) {
+            if kw == "enum" {
+                let mut variants = Vec::new();
+                let mut j = i + 3;
+                let mut expect_name = true;
+                let mut depth = 0;
+                while j < tokens.len() {
+                    match &tokens[j].tok {
+                        Tok::Punct("}") if depth == 0 => break,
+                        Tok::Punct("[" | "(" | "{") => depth += 1,
+                        Tok::Punct("]" | ")" | "}") => depth -= 1,
+                        Tok::Punct(",") if depth == 0 => expect_name = true,
+                        Tok::Ident(v) if depth == 0 && expect_name => {
+                            variants.push(v.clone());
+                            expect_name = false;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                out.push((name.clone(), variants));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Whether an expression statement may leave out its `;`, as in Rust.

@@ -16,11 +16,17 @@
 
 use sol::{log, log_u64};
 
-const ALREADY_INITIALIZED: u64 = 3;
-const NOT_INITIALIZED: u64 = 4;
-const SLIPPAGE: u64 = 5;
-const ZERO_AMOUNT: u64 = 6;
-const NO_LIQUIDITY: u64 = 7;
+/// The program's own errors, the same codes as `amm.rt`'s. When an
+/// instruction returns one, the entry point logs its name, as
+/// `error: Slippage`, and the IDL lists them.
+#[error]
+enum AmmError {
+    AlreadyInitialized = 3,
+    NotInitialized,
+    Slippage,
+    ZeroAmount,
+    NoLiquidity,
+}
 
 /// The fee, in thousandths of the amount paid in.
 const FEE_PER_THOUSAND: u64 = 3;
@@ -59,10 +65,10 @@ fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64 {
 #[instruction(0)]
 fn init(a: &Init, reserve_x: u64, reserve_y: u64) -> u64 {
     if a.pool.initialized != 0 {
-        return ALREADY_INITIALIZED;
+        return AmmError::AlreadyInitialized;
     }
     if reserve_x == 0 || reserve_y == 0 {
-        return ZERO_AMOUNT;
+        return AmmError::ZeroAmount;
     }
     a.pool.reserve_x = reserve_x;
     a.pool.reserve_y = reserve_y;
@@ -74,21 +80,21 @@ fn init(a: &Init, reserve_x: u64, reserve_y: u64) -> u64 {
 
 fn swap(pool: &mut Pool, x_for_y: bool, amount_in: u64, min_out: u64) -> u64 {
     if pool.initialized == 0 {
-        return NOT_INITIALIZED;
+        return AmmError::NotInitialized;
     }
     if amount_in == 0 {
-        return ZERO_AMOUNT;
+        return AmmError::ZeroAmount;
     }
     let reserve_in = if x_for_y { pool.reserve_x } else { pool.reserve_y };
     let reserve_out = if x_for_y { pool.reserve_y } else { pool.reserve_x };
     let out = amount_out(amount_in, reserve_in, reserve_out);
     if out == 0 || out >= reserve_out {
-        return NO_LIQUIDITY;
+        return AmmError::NoLiquidity;
     }
     if out < min_out {
         log("slippage: would receive");
         log_u64(out, min_out, 0, 0, 0);
-        return SLIPPAGE;
+        return AmmError::Slippage;
     }
     if x_for_y {
         pool.reserve_x = reserve_in + amount_in;

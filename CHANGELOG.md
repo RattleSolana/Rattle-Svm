@@ -5,6 +5,14 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- `enum` and `match`. An enum's variants are `u64` constants, its name a
+  type. `match` takes numbers, `true`/`false`, constants and variants,
+  ranges, `|`, `_`, bindings and `if` guards, and must cover every value
+  (an error names the variants missing). `#[error] enum` declares a
+  program's errors, from 6000; the generated entry point logs the name of
+  one an instruction returns, and the IDL lists them. `amm_accounts.rt`
+  uses one. The differential tests generate enums and every kind of
+  pattern.
 - `rattle-svm build --idl out.json` writes the program's interface
   (docs/IDL.md): instructions, accounts and their checks, arguments, data
   layouts and error codes. Also `rattle_svm::idl_files` and, in the

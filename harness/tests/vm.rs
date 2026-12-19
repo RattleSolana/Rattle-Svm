@@ -350,3 +350,73 @@ fn entrypoint() -> u64 {
         assert!(r.logs.iter().any(|l| l == "Program log: 0x2a, 0x2a, 0x18, 0x0, 0x0"), "{:?}", r.logs);
     }
 }
+
+/// `enum`, `#[error] enum` and `match` in the VM: values, ranges, guards,
+/// bindings, `|`, enums in modules and struct fields.
+#[test]
+fn enums_and_match() {
+    let src = r#"use sol::log_u64;
+
+enum Side { Bid, Ask = 4, Both }
+
+#[error]
+enum E { TooBig, TooSmall = 6010, Odd }
+
+mod shapes {
+    pub enum Shape { Dot, Line, Square }
+    pub fn corners(s: Shape) -> u64 {
+        match s {
+            Shape::Dot | Shape::Line => 0,
+            Shape::Square => 4,
+        }
+    }
+}
+
+#[repr(C)]
+struct Order { side: Side, qty: u64 }
+
+fn classify(n: u64) -> u64 {
+    match n {
+        0 => 100,
+        1 | 2 | 3 => 200,
+        4..=9 => 300,
+        10..20 => 400,
+        x if x % 2 == 0 => x * 2,
+        _ => 1,
+    }
+}
+
+fn check(n: u64) -> u64 {
+    match n {
+        n if n > 1000 => E::TooBig,
+        n if n < 10 => E::TooSmall,
+        n if n % 2 == 1 => E::Odd,
+        _ => 0,
+    }
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let o = Order::at(0x300000000);
+    o.side = Side::Both;
+    let s: Side = o.side;
+    let w = match s { Side::Bid => 1, Side::Ask => 2, Side::Both => 3 };
+    log_u64(Side::Bid, Side::Ask, Side::Both, w, shapes::corners(shapes::Shape::Square));
+    log_u64(classify(0), classify(3), classify(7), classify(15), classify(44));
+    log_u64(classify(45), check(5000), check(3), check(13), check(14));
+    let b = match w > 2 { true => 7, false => 8 };
+    match b {
+        7 => { log_u64(b, 0, 0, 0, 0); }
+        _ => {}
+    }
+    E::Odd
+}
+"#;
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattle_svm::elf::write(&out), &[]);
+        assert!(r.err.contains("Custom(6011)"), "{}", r.err);
+        let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
+        assert_eq!(logs, ["0x0, 0x4, 0x5, 0x3, 0x4", "0x64, 0xc8, 0x12c, 0x190, 0x58", "0x1, 0x1770, 0x177a, 0x177b, 0x0", "0x7, 0x0, 0x0, 0x0, 0x0"], "optimize: {optimize}");
+    }
+}

@@ -352,3 +352,91 @@ fn go(a: &Use, x: u8, flag: bool, big: u128) -> u64 { 0 }
         assert!(json.contains(want), "missing {want}\n{json}");
     }
 }
+
+/// `enum`, `#[error] enum` and `match`: the interpreter's values, and the
+/// errors for a `match` that misses a value and for misuse.
+#[test]
+fn enums_and_match() {
+    let src = r#"use sol::log_u64;
+
+enum Side { Bid, Ask = 4, Both }
+
+#[error]
+enum E { TooBig, TooSmall = 6010, Odd }
+
+mod shapes {
+    pub enum Shape { Dot, Line, Square }
+    pub fn corners(s: Shape) -> u64 {
+        match s {
+            Shape::Dot | Shape::Line => 0,
+            Shape::Square => 4,
+        }
+    }
+}
+
+#[repr(C)]
+struct Order { side: Side, qty: u64 }
+
+fn classify(n: u64) -> u64 {
+    match n {
+        0 => 100,
+        1 | 2 | 3 => 200,
+        4..=9 => 300,
+        10..20 => 400,
+        x if x % 2 == 0 => x * 2,
+        _ => 1,
+    }
+}
+
+fn check(n: u64) -> u64 {
+    match n {
+        n if n > 1000 => E::TooBig,
+        n if n < 10 => E::TooSmall,
+        n if n % 2 == 1 => E::Odd,
+        _ => 0,
+    }
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let o = Order::at(0x300000000);
+    o.side = Side::Both;
+    let s: Side = o.side;
+    let w = match s { Side::Bid => 1, Side::Ask => 2, Side::Both => 3 };
+    log_u64(Side::Bid, Side::Ask, Side::Both, w, shapes::corners(shapes::Shape::Square));
+    log_u64(classify(0), classify(3), classify(7), classify(15), classify(44));
+    log_u64(classify(45), check(5000), check(3), check(13), check(14));
+    let b = match w > 2 { true => 7, false => 8 };
+    match b {
+        7 => { log_u64(b, 0, 0, 0, 0); }
+        _ => {}
+    }
+    E::Odd
+}
+"#;
+    let o = compile_and_interpret(src);
+    assert_eq!(o.result, Ok(6011));
+    assert_eq!(o.logs, ["0x0, 0x4, 0x5, 0x3, 0x4", "0x64, 0xc8, 0x12c, 0x190, 0x58", "0x1, 0x1770, 0x177a, 0x177b, 0x0", "0x7, 0x0, 0x0, 0x0, 0x0"].map(String::from));
+
+    let cases = [
+        ("enum E { A, B, C }\nfn f(e: E) -> u64 { match e { E::A => 1, E::B => 2 } }", "add `E::C`, or a `_ =>` arm"),
+        ("fn f(n: u64) -> u64 { match n { 0 => 1, 1 => 2 } }", "add a `_ =>` arm"),
+        ("fn f(n: u64) -> u64 { match n { _ => 1, 0 => 2 } }", "this arm is never reached"),
+        ("fn f(n: u64) -> u64 { match n { 0 | _ => 1 } }", "can't be joined with `|`"),
+        ("fn f(n: u64) -> u64 { match n { 0 => 1, n if n > 2 => 2 } }", "add a `_ =>` arm"),
+        ("enum E { A(u64), B }", "variants with data aren't supported yet"),
+        ("enum E { A, A }", "two variants named `A`"),
+        ("enum E { A = 3, B = 3 }", "are both 3"),
+        ("enum E { }", "has no variants"),
+        ("enum E { A = 18446744073709551615, B }", "past the largest `u64`"),
+        ("#[error]\nenum E { A }\n#[error]\nenum F { B = 6000 }", "error code 6000 (`F::B`) is used twice"),
+        ("fn f(n: u64) -> u64 { match n { Some(x) => 1, _ => 2 } }", "patterns with data"),
+        ("fn f(n: u64) -> u64 { match n { 1 => 1 2 => 2, _ => 0 } }", "expected `,` or `}`"),
+        ("fn f(n: u64) -> u64 { match n { } }", "at least one arm"),
+    ];
+    for (src, want) in cases {
+        let src = format!("{src}\nfn entrypoint() -> u64 {{ 0 }}");
+        let e = rattle_svm::compile(&src).unwrap_err().render();
+        assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+}

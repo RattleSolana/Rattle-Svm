@@ -181,6 +181,8 @@ struct Gen {
     in_module: bool,
     /// What calls to helpers start with: "" or "helpers::".
     call_prefix: &'static str,
+    /// The enums `K0`, `K1`, ..: their variants' names.
+    enums: Vec<Vec<String>>,
 }
 
 impl Gen {
@@ -367,6 +369,9 @@ impl Gen {
     fn int_expr(&mut self, ty: Ty, depth: u32, ctx: bool) -> String {
         let leaf = depth == 0 || self.rng.chance(25);
         if leaf {
+            if ty == Ty::U64 && !self.enums.is_empty() && self.rng.chance(12) {
+                return self.variant().0;
+            }
             let vars = self.vars_of(ty);
             if !vars.is_empty() && self.rng.chance(65) {
                 return self.rng.pick(&vars).name.clone();
@@ -375,7 +380,8 @@ impl Gen {
             return self.int_lit(ty, ctx, v);
         }
         let d = depth - 1;
-        match self.rng.below(17) {
+        match self.rng.below(18) {
+            16 => self.match_expr(ty, d, ctx),
             0..=4 => {
                 let op = *self.rng.pick(&["+", "-", "*", "/", "%", "&", "|", "^", "+", "-", "*"]);
                 let l = self.int_expr(ty, d, false);
@@ -479,6 +485,92 @@ impl Gen {
                 if w == ty { load } else { format!("({load} as {})", ty.name()) }
             }
         }
+    }
+
+    /// A variant of one of the enums, as `Kk::Vi`, and the enum's index.
+    fn variant(&mut self) -> (String, usize) {
+        let k = self.rng.below(self.enums.len() as u64) as usize;
+        let v = self.rng.pick(&self.enums[k]).clone();
+        (format!("K{k}::{v}"), k)
+    }
+
+    /// A `match` giving a `ty`: on an enum, a `bool` or an integer.
+    fn match_expr(&mut self, ty: Ty, d: u32, ctx: bool) -> String {
+        let mut arms: Vec<String> = Vec::new();
+        let scrutinee;
+        if !self.enums.is_empty() && self.rng.chance(30) {
+            let (v, k) = self.variant();
+            let other = self.int_expr(Ty::U64, d, false);
+            let c = self.bool_expr(d);
+            scrutinee = match self.rng.below(3) {
+                0 => v,
+                1 => format!("(if {c} {{ {v} }} else {{ {other} }})"),
+                _ => format!("{{ let t: K{k} = {v}; t }}"),
+            };
+            let mut vs = self.enums[k].clone();
+            // Every variant, some joined with `|`; or some, then `_`.
+            let catch_all = self.rng.chance(40) || self.rng.chance(50) && vs.len() > 1;
+            if catch_all {
+                vs.truncate(self.rng.below(vs.len() as u64) as usize + 1);
+            }
+            let mut i = 0;
+            while i < vs.len() {
+                let n = (1 + self.rng.below(2) as usize).min(vs.len() - i);
+                let pats: Vec<String> = vs[i..i + n].iter().map(|v| format!("K{k}::{v}")).collect();
+                let body = self.int_expr(ty, d, ctx || !arms.is_empty());
+                arms.push(format!("{} => {body}", pats.join(" | ")));
+                i += n;
+            }
+            if catch_all || !self.rng.chance(70) {
+                let body = self.int_expr(ty, d, true);
+                arms.push(format!("_ => {body}"));
+            }
+            return format!("(match {scrutinee} {{ {} }})", arms.join(", "));
+        }
+        if self.rng.chance(20) {
+            let c = self.bool_expr(d);
+            let a = self.int_expr(ty, d, ctx);
+            let b = self.int_expr(ty, d, true);
+            let first = self.rng.chance(50);
+            let last = if self.rng.chance(30) { "_".to_string() } else { (!first).to_string() };
+            return format!("(match {c} {{ {first} => {a}, {last} => {b} }})");
+        }
+        let sty = *self.rng.pick(&INTS);
+        scrutinee = self.int_expr(sty, d, false);
+        for _ in 0..1 + self.rng.below(3) {
+            let pat = match self.rng.below(5) {
+                0 | 1 => format!("{}", self.int_value(sty)),
+                2 => format!("{} | {}", self.int_value(sty), self.int_value(sty)),
+                3 => {
+                    let (a, b) = (self.int_value(sty), self.int_value(sty));
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    if lo < hi && self.rng.chance(50) { format!("{lo}..{hi}") } else { format!("{lo}..={hi}") }
+                }
+                _ => {
+                    // A binding with a guard: both can use it.
+                    let name = self.fresh("m");
+                    self.scopes.push(vec![Var { name: name.clone(), ty: sty, assignable: false, len: 0 }]);
+                    let guard = self.bool_expr(d);
+                    let body = self.int_expr(ty, d, ctx || !arms.is_empty());
+                    self.scopes.pop();
+                    arms.push(format!("{name} if {guard} => {body}"));
+                    continue;
+                }
+            };
+            let body = self.int_expr(ty, d, ctx || !arms.is_empty());
+            arms.push(format!("{pat} => {body}"));
+        }
+        if self.rng.chance(50) {
+            let body = self.int_expr(ty, d, true);
+            arms.push(format!("_ => {body}"));
+        } else {
+            let name = self.fresh("m");
+            self.scopes.push(vec![Var { name: name.clone(), ty: sty, assignable: false, len: 0 }]);
+            let body = self.int_expr(ty, d, true);
+            self.scopes.pop();
+            arms.push(format!("{name} => {body}"));
+        }
+        format!("(match {scrutinee} {{ {} }})", arms.join(", "))
     }
 
     fn bool_expr(&mut self, depth: u32) -> String {
@@ -834,6 +926,31 @@ fn constant(g: &mut Gen) {
     g.consts.push((Var { name, ty, assignable: false, len: 0 }, value));
 }
 
+/// `enum Kn { V0, V1 = 77, .. }`, perhaps an `#[error]` one.
+fn enumeration(g: &mut Gen, error: bool) {
+    let k = g.enums.len();
+    let mut next: u64 = if error { 6000 } else { 0 };
+    let mut names = Vec::new();
+    let mut text = String::new();
+    for i in 0..1 + g.rng.below(5) {
+        let name = format!("V{i}");
+        if g.rng.chance(30) {
+            let span = if g.rng.chance(20) { 1 << 40 } else { 300 };
+            next += g.rng.below(span);
+            let _ = write!(text, "{name} = {next}, ");
+        } else {
+            let _ = write!(text, "{name}, ");
+        }
+        next += 1;
+        names.push(name);
+    }
+    if error {
+        g.out.push_str("#[error]\n");
+    }
+    let _ = writeln!(g.out, "enum K{k} {{ {text}}}\n");
+    g.enums.push(names);
+}
+
 fn generate(seed: u64) -> String {
     let mut g = Gen {
         rng: Rng::new(seed),
@@ -853,6 +970,7 @@ fn generate(seed: u64) -> String {
         structs: Vec::new(),
         in_module: false,
         call_prefix: "",
+        enums: Vec::new(),
     };
     let _ = writeln!(g.out, "// differential case {seed}");
     g.qualified = g.rng.chance(30);
@@ -863,6 +981,10 @@ fn generate(seed: u64) -> String {
     }
     if !g.consts.is_empty() {
         g.out.push('\n');
+    }
+    for k in 0..g.rng.below(3) {
+        let error = k == 0 && g.rng.chance(30);
+        enumeration(&mut g, error);
     }
     if !g.qualified {
         if g.rng.chance(50) {
@@ -1076,6 +1198,16 @@ fn the_generator_covers_its_constructs() {
         "load_u64(input + ",
         "load_u8(input + ",
         " + 4096);",
+        "#[error]",
+        "enum K1 {",
+        "(match K",
+        "(match {",
+        " => ",
+        " | ",
+        "..=",
+        " if ",
+        "_ => ",
+        ": K0 = K0::",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }

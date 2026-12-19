@@ -414,6 +414,85 @@ fn entrypoint() -> u64 {
 }
 ```
 
+## Enums and match
+
+An enum names a set of numbers. Its variants are `u64` constants in a
+module of its name, numbered from 0 or on from an explicit value; the
+enum's name is a type, the same as `u64`.
+
+```rust
+use sol::log_u64;
+
+enum Side { Bid, Ask, Both = 10 }
+
+#[repr(C)]
+struct Order { side: Side, qty: u64 }
+
+fn weight(s: Side, qty: u64) -> u64 {
+    match s {
+        Side::Bid => qty,
+        Side::Ask => qty * 2,
+        Side::Both => 0,
+    }
+}
+
+fn bucket(n: u64) -> u64 {
+    match n {
+        0 => 0,
+        1 | 2 | 3 => 1,
+        4..=99 => 2,
+        x if x % 2 == 0 => x / 2,
+        _ => 3,
+    }
+}
+
+fn entrypoint() -> u64 {
+    let o = Order::at(0x3_0000_0000);
+    o.side = Side::Ask;
+    o.qty = 5;
+    log_u64(weight(o.side, o.qty), bucket(50), Side::Both, 0, 0);
+    0
+}
+```
+
+**`match x { pattern => value, .. }`** tests its arms in order and gives the
+value of the first that matches. A pattern is a number, `true` or `false`,
+a constant or enum variant, a range (`a..=b`, or `a..b` without `b`),
+several of these joined with `|`, `_` for anything, or a lowercase name,
+which matches anything and names the value in the arm. An arm can add a
+condition, `pattern if cond =>`. The arms must cover every value: with a
+`_` or name arm, or with every variant of an enum declared in the same
+file, or with both `true` and `false`; otherwise it is an error that names
+what is missing. An arm after one that matches everything is an error too.
+
+**`#[error] enum`** declares a program's errors. Its variants are numbered
+from 6000 unless given values. In a program with `#[instruction]`
+functions, an instruction that returns one has its name logged, as
+`error: Slippage`, and the IDL lists them all. `return E::Slippage;` is how
+an instruction fails.
+
+```rust
+#[error]
+enum VaultError { Locked, TooMuch, Empty = 6100 }
+
+fn check(amount: u64, balance: u64) -> u64 {
+    if balance == 0 {
+        return VaultError::Empty;
+    }
+    if amount > balance {
+        return VaultError::TooMuch;
+    }
+    0
+}
+
+fn entrypoint() -> u64 {
+    check(5, 3)
+}
+```
+
+Variants with data (`A(u64)`) aren't supported yet. An enum's name is a
+type in the file that declares it; elsewhere, write `u64`.
+
 ## Expressions
 
 From lowest to highest precedence, as in Rust:
@@ -804,7 +883,7 @@ Each of these is refused with an error that says so:
 | Feature | Error |
 |---|---|
 | `for` loops | `` `for` loops are not supported yet; use `while` `` |
-| `match` | `` `match` is not supported yet; use `if` `` |
+| enum variants with data | `` enum variants with data aren't supported yet `` |
 | macros such as `println!` | ``macro `println!` is not supported`` |
 | references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |
 | other types | ``type `T` is not supported yet`` |
@@ -828,8 +907,8 @@ fn entrypoint() -> u64 {
 }
 ```
 
-Also not supported yet: signed integers, structs by value or inside
-structs, enums, arrays outside struct fields,
+Also not supported yet: signed integers, structs by value (a field can hold a
+reference to one), enum variants with data, arrays outside struct fields,
 tuples, closures, traits, generics, `pub(crate)` and other restricted
 visibility, re-exports with `pub use`, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

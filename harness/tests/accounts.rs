@@ -100,8 +100,9 @@ fn swaps_match_the_formula() {
         // The program's own errors still come through.
         let want = amount_out(1000, x, y);
         let accounts = usual(&s);
-        let (err, _) = send(&mut s, accounts, data(1, 1000, want + 1)).unwrap_err();
+        let (err, logs) = send(&mut s, accounts, data(1, 1000, want + 1)).unwrap_err();
         assert!(err.contains("Custom(5)"), "{err}");
+        assert!(logs.iter().any(|l| l == "Program log: error: Slippage"), "{logs:#?}");
     }
 }
 
@@ -268,4 +269,6 @@ fn a_client_built_from_the_idl_works() {
     assert!(err.contains("Custom(3)"), "{err}");
     let names: Vec<_> = idl["errors"].as_array().unwrap().iter().map(|e| (e["code"].as_u64().unwrap(), e["name"].as_str().unwrap().to_string())).collect();
     assert!(names.contains(&(2003, "NotWritable".to_string())));
+    assert!(names.contains(&(5, "Slippage".to_string())));
+    assert!(names.contains(&(7, "NoLiquidity".to_string())));
 }
