@@ -68,6 +68,8 @@ const SAVED: [Reg; 4] = [6, 7, 8, 9];
 #[derive(Clone, Copy)]
 struct Node {
     insn: Insn,
+    /// The source place it was compiled from.
+    pos: crate::error::Pos,
     /// The second half of an `lddw`.
     hi: Option<Insn>,
     /// For a jump or a call within the program, the node it goes to.
@@ -339,7 +341,7 @@ pub fn optimize(out: &mut Output) {
         node_at[pc] = nodes.len();
         let insn = out.text[pc];
         let hi = (insn.opc == sbpf::LDDW).then(|| out.text[pc + 1]);
-        nodes.push(Node { insn, hi, target: None, dead: false });
+        nodes.push(Node { insn, pos: out.lines.get(pc).copied().unwrap_or_default(), hi, target: None, dead: false });
         pc += if hi.is_some() { 2 } else { 1 };
     }
     // Absolute targets for jumps and calls within the program.
@@ -424,7 +426,12 @@ pub fn optimize(out: &mut Output) {
     }
     pos.push(pc);
     let mut text = Vec::with_capacity(pc);
+    let mut lines = Vec::with_capacity(pc);
     for (k, n) in opt.nodes.iter().enumerate() {
+        lines.push(n.pos);
+        if n.hi.is_some() {
+            lines.push(n.pos);
+        }
         let mut insn = n.insn;
         if let Some(t) = n.target {
             let rel = pos[t] as i64 - (pos[k] as i64 + 1);
@@ -440,6 +447,7 @@ pub fn optimize(out: &mut Output) {
         }
     }
     out.text = text;
+    out.lines = lines;
     for (f, s) in out.functions.iter_mut().zip(&starts) {
         f.1 = pos[*s];
     }

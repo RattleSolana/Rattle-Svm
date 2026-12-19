@@ -1380,6 +1380,43 @@ x                                     x
 }                                 }
 ```
 
+### Profiling
+
+`rattle-svm profile program.rt trace.regs [--cu N] [--top N]` shows where
+a run spent its compute units, by source line: the costliest lines, each
+function's own units, and the program's files with the units of every
+line beside it. The trace is the register trace Solana's VM records when
+asked: litesvm writes one `.regs` file per program invocation to the
+directory `SBF_TRACE_DIR` names (create the VM with
+`LiteSVM::new_debuggable(true)`, with litesvm's `register-tracing`
+feature). Build the program with the same options as the one traced.
+
+Each instruction costs a unit; a syscall's cost is worked out from its
+arguments, as the VM's default budget prices it, so for most programs
+the profile adds up to exactly the units the VM reported (the tests check
+that). Three kinds of syscall cost what the trace can't tell (it holds no
+memory): `sol_log_data`, `sol_sha256` and a call of another program.
+Given the units the VM reported (`--cu`), they get what is left; a
+profile with more than one of them, or without `--cu`, marks its totals
+with `~`. Units in the arithmetic helpers for 128-bit values show as
+`(runtime helpers)`; those in the code an `#[accounts]` struct or the
+instruction dispatch generates, at the attribute that asked for it.
+
+```text
+537 compute units: 337 instructions executed, 200 in syscalls
+
+Top 10 lines
+
+   units      %  line                   source
+     147  27.4%  (runtime helpers)
+     121  22.5%  amm.rt:109             log_u64(amount_in, out, reserve_in + amount_in, reserve_out - out, 0);
+     103  19.2%  amm.rt:108             log("swap: in, out, reserve in, reserve out");
+      22   4.1%  amm.rt:69              let fee = amount_in / 1000 * FEE_PER_THOUSAND + (amount_in % 1000) * FEE_PER_THOUSAND / 1000;
+```
+
+`rattle-svm build --emit-asm` lists each instruction with the source line
+and column it was compiled from.
+
 ### A language server
 
 `rattle-svm lsp` is a language server on standard input and output (the

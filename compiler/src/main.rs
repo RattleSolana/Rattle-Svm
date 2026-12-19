@@ -9,6 +9,8 @@ fn usage() -> ExitCode {
     eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
     eprintln!("       rattle-svm annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     eprintln!("       rattle-svm fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
+    eprintln!("       rattle-svm profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--no-opt]");
+    eprintln!("                                              compute units by source line, from a register trace");
     eprintln!("       rattle-svm lsp                         a language server, on standard input and output");
     ExitCode::from(2)
 }
@@ -33,6 +35,9 @@ fn run() -> ExitCode {
     if args.first().map(String::as_str) == Some("lsp") {
         let code = rattle_svm::lsp::serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock());
         return ExitCode::from(code as u8);
+    }
+    if args.first().map(String::as_str) == Some("profile") {
+        return profile(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("fmt") {
         return fmt(&args[1..]);
@@ -87,7 +92,7 @@ fn run() -> ExitCode {
         }
     };
     if emit_asm {
-        print!("{}", rattle_svm::asm::listing(&out));
+        print!("{}", rattle_svm::asm::listing_with_lines(&out));
     }
     let bytes = rattle_svm::elf::write(&out);
     if let Err(e) = std::fs::write(&output, &bytes) {
@@ -182,4 +187,51 @@ fn fmt(args: &[String]) -> ExitCode {
         }
     }
     if unformatted { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// `rattle-svm profile <input.rt> <trace.regs> [--cu N] [--top N] [--no-opt]`:
+/// where a run spent its compute units, by source line.
+fn profile(args: &[String]) -> ExitCode {
+    let (Some(input), Some(trace_path)) = (args.first(), args.get(1)) else { return usage() };
+    let mut options = rattle_svm::Options::default();
+    let (mut reported, mut top) = (None, 15);
+    let mut i = 2;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1).and_then(|v| v.parse::<u64>().ok())) {
+            ("--cu", Some(v)) => reported = Some(v),
+            ("--top", Some(v)) => top = v as usize,
+            ("--no-opt", _) => {
+                options.optimize = false;
+                i += 1;
+                continue;
+            }
+            _ => return usage(),
+        }
+        i += 2;
+    }
+    let src = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rattle-svm: can't read {input}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let trace = match std::fs::read(trace_path).map_err(|e| e.to_string()).and_then(|b| rattle_svm::profile::parse_regs(&b)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rattle-svm: {trace_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut read = |name: &str| std::fs::read_to_string(name).ok();
+    match rattle_svm::profile_files(input, &src, &mut read, options, &trace, reported, top) {
+        Ok((text, _)) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rattle-svm: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

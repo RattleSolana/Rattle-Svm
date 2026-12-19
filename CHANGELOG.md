@@ -5,6 +5,16 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Tools
+- `rattle-svm profile program.rt trace.regs [--cu N] [--top N]`: compute
+  units by source line from a VM register trace (litesvm's
+  `SBF_TRACE_DIR`), with the costliest lines, each function's units and an
+  annotated listing. Syscall costs are worked out from their arguments;
+  the profiles of the examples add up to exactly the units the VM
+  reported (tested from the trace alone, over 23 AMM calls among others).
+- The compiler records each instruction's source place (`Output::lines`),
+  kept through the optimizer; `--emit-asm` shows it.
+
+### Tools
 - `rattle-svm fmt [--check] file.rt ..`: a formatter that keeps tokens,
   comments and line breaks, and sets indentation and spacing. Every
   example and the programs in the tests are formatted; formatting is

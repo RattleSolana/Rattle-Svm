@@ -67,3 +67,21 @@ pub fn listing(out: &Output) -> String {
     }
     s
 }
+
+/// The listing with each instruction's source line, as `line:col` (in a
+/// module's file, `file#:line:col`).
+pub fn listing_with_lines(out: &Output) -> String {
+    let mut s = String::new();
+    for (pc, insn) in out.text.iter().enumerate() {
+        if let Some((name, _)) = out.functions.iter().find(|(_, start)| *start == pc) {
+            s.push_str(&format!("\n{name}:\n"));
+        }
+        let at = match out.lines.get(pc) {
+            Some(p) if p.file != 0 => format!("{}:{}:{}", p.file, p.line, p.col),
+            Some(p) => format!("{}:{}", p.line, p.col),
+            None => String::new(),
+        };
+        s.push_str(&format!("  {pc:5}  {:<40} ; {at}\n", mnemonic(insn)));
+    }
+    s
+}

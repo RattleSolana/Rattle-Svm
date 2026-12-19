@@ -7,7 +7,7 @@ description = "Runs programs compiled by rattle-svm in Solana's VM"
 
 [dependencies]
 rattle-svm = { path = "../compiler" }
-litesvm = "0.18.4"
+litesvm = { version = "0.18.4", features = ["register-tracing"] }
 solana-keypair = "3"
 solana-message = "4"
 solana-signer = "3"

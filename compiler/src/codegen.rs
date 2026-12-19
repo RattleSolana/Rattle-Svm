@@ -24,6 +24,9 @@ const R9: Reg = 9;
 /// A compiled program, before it is put in an ELF file.
 pub struct Output {
     pub text: Vec<Insn>,
+    /// For each instruction (both halves of an `lddw`), the source place
+    /// of the expression or statement it was compiled from.
+    pub lines: Vec<Pos>,
     pub rodata: Vec<u8>,
     /// Each function's name and the index of its first instruction.
     pub functions: Vec<(String, usize)>,
@@ -160,6 +163,8 @@ pub fn compile_inlined(program: &Program) -> Result<Output, Error> {
 fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result<Output, Error> {
     let mut g = Gen {
         text: Vec::new(),
+        lines: Vec::new(),
+        here: Pos::default(),
         fixups: Vec::new(),
         labels: Vec::new(),
         rodata: vec![0; 8], // nothing lives at address 0
@@ -293,12 +298,14 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         let (helper, label) = g.helpers[done];
         functions.push((helper.symbol().to_string(), g.text.len()));
         g.place(label);
+        // Runtime helpers belong to no source line.
+        g.here = Pos::default();
         g.emit_helper(helper);
         done += 1;
     }
     let entry = functions.iter().find(|(n, _)| *n == entry_name).map(|(_, i)| *i).unwrap_or(0);
     g.resolve()?;
-    Ok(Output { text: g.text, rodata: g.rodata, functions, entry })
+    Ok(Output { text: g.text, lines: g.lines, rodata: g.rodata, functions, entry })
 }
 
 /// The functions worth compiling into their callers: tiny (12 expressions
@@ -426,6 +433,10 @@ struct Gen {
     /// File names by `Pos::file`, for panic messages.
     files: Vec<String>,
     text: Vec<Insn>,
+    /// Where each instruction comes from, and where the code being
+    /// compiled now is.
+    lines: Vec<Pos>,
+    here: Pos,
     fixups: Vec<(usize, Fixup)>,
     /// Instruction index of each label, once placed.
     labels: Vec<Option<usize>>,
@@ -481,6 +492,7 @@ impl Gen {
 
     fn emit(&mut self, opc: u8, dst: Reg, src: Reg, off: i16, imm: i32) {
         self.text.push(Insn::new(opc, dst, src, off, imm));
+        self.lines.push(self.here);
     }
 
     fn new_label(&mut self) -> usize {
@@ -607,6 +619,7 @@ impl Gen {
     // --------------------------------------------------------------- functions
 
     fn function(&mut self, f: &FnDef) -> Result<(), Error> {
+        self.here = f.pos;
         self.scopes = vec![HashMap::new()];
         self.next_slot = 0;
         self.max_slot = 0;
@@ -644,6 +657,7 @@ impl Gen {
             let semicolon = f.body.tail.is_none() && matches!(f.body.stmts.last(), Some(Stmt::Expr(_)));
             return Err(if semicolon { e.help("remove the `;` after the last expression to return its value") } else { e });
         }
+        self.here = f.pos;
         self.emit(sbpf::EXIT, 0, 0, 0, 0);
         Ok(())
     }
@@ -668,6 +682,16 @@ impl Gen {
     }
 
     fn stmt(&mut self, s: &Stmt) -> Result<(), Error> {
+        let saved = self.here;
+        if let Stmt::Let { pos, .. } = s {
+            self.here = *pos;
+        }
+        let r = self.stmt_at(s);
+        self.here = saved;
+        r
+    }
+
+    fn stmt_at(&mut self, s: &Stmt) -> Result<(), Error> {
         match s {
             Stmt::Let { name, mutable, ty, init, pos } if matches!(init.kind, ExprKind::Array(_) | ExprKind::Repeat(..)) => {
                 self.let_array(name, *mutable, *ty, init, *pos)?;
@@ -769,6 +793,14 @@ impl Gen {
 
     /// Generates code that leaves the expression's value in r0 (and r1).
     fn expr(&mut self, e: &Expr, expected: Option<Type>) -> Result<Type, Error> {
+        let saved = self.here;
+        self.here = e.pos;
+        let r = self.expr_at(e, expected);
+        self.here = saved;
+        r
+    }
+
+    fn expr_at(&mut self, e: &Expr, expected: Option<Type>) -> Result<Type, Error> {
         let pos = e.pos;
         match &e.kind {
             ExprKind::Int(v, suffix) => {

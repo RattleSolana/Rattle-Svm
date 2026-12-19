@@ -18,6 +18,7 @@ pub mod lsp;
 pub mod modules;
 pub mod optimize;
 pub mod parser;
+pub mod profile;
 pub mod sbpf;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
@@ -90,6 +91,36 @@ pub fn compile_files(
         optimize::optimize(&mut out);
     }
     Ok(out)
+}
+
+/// A profile of a run of the program whose root file `root_name` holds
+/// `root`, from its register trace (see `profile`), as text: the `top`
+/// costliest lines, the functions, and an annotated listing. `reported` is
+/// the units the VM reported for the run, if known.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn profile_files(
+    root_name: &str,
+    root: &str,
+    read: &mut dyn FnMut(&str) -> Option<String>,
+    options: Options,
+    trace: &[profile::Step],
+    reported: Option<u64>,
+    top: usize,
+) -> Result<(String, u64), String> {
+    let mut names = Vec::new();
+    let mut sources = Vec::new();
+    let mut reader = |name: &str| {
+        let s = read(name);
+        if let Some(text) = &s {
+            names.push(name.to_string());
+            sources.push(text.clone());
+        }
+        s
+    };
+    let out = compile_files(root_name, root, &mut reader, options).map_err(|e| e.render())?;
+    let (_, files) = modules::load(root_name, root, &mut |n| sources.iter().zip(&names).find(|x| x.1 == n).map(|x| x.0.clone()));
+    let p = profile::profile(&out, trace, reported)?;
+    Ok((profile::report(&out, &p, &files.names, &files.sources, top), p.total))
 }
 
 /// `log`, a program's log, with what its panics, error codes and faults
