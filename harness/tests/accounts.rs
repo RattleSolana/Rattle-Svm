@@ -40,7 +40,8 @@ fn setup(optimize: bool) -> Setup {
     let user = Keypair::new();
     svm.airdrop(&user.pubkey(), 10_000_000_000).unwrap();
     let pool = Address::new_unique();
-    svm.set_account(pool, Account { lamports: 1_000_000_000, data: vec![0; 24], owner: id, executable: false, rent_epoch: 0 }).unwrap();
+    // Not yet initialized: `init` writes `Pool`'s discriminator.
+    svm.set_account(pool, Account { lamports: 1_000_000_000, data: vec![0; 32], owner: id, executable: false, rent_epoch: 0 }).unwrap();
     Setup { svm, id, user, pool }
 }
 
@@ -66,7 +67,8 @@ fn usual(s: &Setup) -> Vec<AccountMeta> {
 fn reserves(s: &Setup) -> (u64, u64, u64) {
     let d = s.svm.get_account(&s.pool).unwrap().data;
     let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
-    (word(0), word(8), word(16))
+    assert_eq!(word(0), rattle_svm::accounts::discriminator("Pool"));
+    (word(8), word(16), word(24))
 }
 
 #[test]
@@ -122,12 +124,16 @@ fn the_generated_checks_refuse_what_they_should() {
         s.svm.set_account(foreign, Account { lamports: 1_000_000_000, data: vec![0; 24], owner: Address::new_unique(), executable: false, rent_epoch: 0 }).unwrap();
         let small = Address::new_unique();
         s.svm.set_account(small, Account { lamports: 1_000_000_000, data: vec![0; 16], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+        let blank = Address::new_unique();
+        s.svm.set_account(blank, Account { lamports: 1_000_000_000, data: vec![0; 32], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
 
         let cases: Vec<(&str, Vec<AccountMeta>, Vec<u8>, u32, &str)> = vec![
             ("too few accounts", vec![AccountMeta::new(user, true)], data(1, 1000, 0), 2000, "needs 2 accounts"),
             ("the pool read-only", vec![AccountMeta::new(user, true), AccountMeta::new_readonly(pool, false)], data(1, 1000, 0), 2003, "account `pool` (1): must be writable"),
             ("someone else's pool", vec![AccountMeta::new(user, true), AccountMeta::new(foreign, false)], data(1, 1000, 0), 2004, "account `pool` (1): not owned by this program"),
             ("a pool too small", vec![AccountMeta::new(user, true), AccountMeta::new(small, false)], data(1, 1000, 0), 2005, "account `pool` (1): data too small"),
+            ("a pool never initialized", vec![AccountMeta::new(user, true), AccountMeta::new(blank, false)], data(1, 1000, 0), 2007, "account `pool` (1): wrong discriminator"),
+            ("initializing the pool again", usual(&s), data(0, 5, 5), 2014, "account `pool` (1): already initialized"),
             ("the same account twice", vec![AccountMeta::new(user, true), AccountMeta::new(user, true)], data(1, 1000, 0), 2001, "account `pool` (1): passed twice"),
             ("an unknown instruction", usual(&s), data(9, 1000, 0), 100, "unknown instruction"),
             ("too little data", usual(&s), vec![1, 2, 3], 101, "swap_x: the instruction data must be 17 bytes"),
@@ -198,7 +204,9 @@ fn entrypoint(input: u64) -> u64 {
         svm.set_account(token, Account { lamports: 5, data: vec![0; 165], owner: token_program, executable: false, rent_epoch: 0 }).unwrap();
         let fake_token = Address::new_unique();
         svm.set_account(fake_token, Account { lamports: 5, data: vec![0; 165], owner: Address::new_unique(), executable: false, rent_epoch: 0 }).unwrap();
+        // The explicit discriminator, then the `Vault`: tag, amount.
         let mut vault_data = 0x5641554c54u64.to_le_bytes().to_vec();
+        vault_data.extend_from_slice(&0u64.to_le_bytes());
         vault_data.extend_from_slice(&77u64.to_le_bytes());
         let vault = Address::new_unique();
         svm.set_account(vault, Account { lamports: 9, data: vault_data.clone(), owner: id, executable: false, rent_epoch: 0 }).unwrap();
@@ -266,9 +274,12 @@ fn a_client_built_from_the_idl_works() {
     assert_eq!(reserves(&s), (1, 1_005_000, 2_000_000 - want));
     // The error the IDL names for a code is the one the program returns.
     let (err, _) = call(&mut s, "init", &[1, 1]).unwrap_err();
-    assert!(err.contains("Custom(3)"), "{err}");
+    assert!(err.contains("Custom(2014)"), "{err}");
+    let disc: Vec<u8> = idl["accounts"][0]["discriminator"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
+    assert_eq!(disc, rattle_svm::accounts::discriminator("Pool").to_le_bytes());
     let names: Vec<_> = idl["errors"].as_array().unwrap().iter().map(|e| (e["code"].as_u64().unwrap(), e["name"].as_str().unwrap().to_string())).collect();
     assert!(names.contains(&(2003, "NotWritable".to_string())));
+    assert!(names.contains(&(2014, "DiscriminatorAlreadySet".to_string())));
     assert!(names.contains(&(5, "Slippage".to_string())));
     assert!(names.contains(&(7, "NoLiquidity".to_string())));
 }
@@ -295,7 +306,9 @@ fn set_owner(a: &SetOwner, owner: Pubkey, amount: u64) -> u64 {
     let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
     s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
-    s.svm.set_account(s.pool, Account { lamports: 1_000_000_000, data: vec![0; 40], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    let mut vault = rattle_svm::accounts::discriminator("Vault").to_le_bytes().to_vec();
+    vault.extend_from_slice(&[0; 40]);
+    s.svm.set_account(s.pool, Account { lamports: 1_000_000_000, data: vault, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
     let key = Address::new_unique();
     let mut d = vec![0u8];
     d.extend_from_slice(key.as_ref());
@@ -303,8 +316,8 @@ fn set_owner(a: &SetOwner, owner: Pubkey, amount: u64) -> u64 {
     let accounts = usual(&s);
     send(&mut s, accounts, d).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
     let data = s.svm.get_account(&s.pool).unwrap().data;
-    assert_eq!(&data[8..40], key.as_ref());
-    assert_eq!(u64::from_le_bytes(data[0..8].try_into().unwrap()), 7 + key.as_ref()[31] as u64);
+    assert_eq!(&data[16..48], key.as_ref());
+    assert_eq!(u64::from_le_bytes(data[8..16].try_into().unwrap()), 7 + key.as_ref()[31] as u64);
 }
 
 #[test]
@@ -338,7 +351,9 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
     let (mint, other_mint, from) = (Address::new_unique(), Address::new_unique(), Address::new_unique());
     let account = |data: Vec<u8>, owner: Address| Account { lamports: 1_000_000_000, data, owner, executable: false, rent_epoch: 0 };
     for v in [vault, wrong_vault] {
-        s.svm.set_account(v, account(vec![0; 8], s.id)).unwrap();
+        let mut d = rattle_svm::accounts::discriminator("Vault").to_le_bytes().to_vec();
+        d.extend_from_slice(&[0; 8]);
+        s.svm.set_account(v, account(d, s.id)).unwrap();
     }
     for m in [mint, other_mint] {
         s.svm.set_account(m, account(mint_data(false), token_program)).unwrap();
@@ -356,7 +371,7 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
     // The right accounts pass, and the struct holds the canonical bump.
     s.svm.set_account(from, account(token_data(&mint, &user), token_program)).unwrap();
     assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 0);
-    let amount = u64::from_le_bytes(s.svm.get_account(&vault).unwrap().data[0..8].try_into().unwrap());
+    let amount = u64::from_le_bytes(s.svm.get_account(&vault).unwrap().data[8..16].try_into().unwrap());
     assert_eq!(amount, 5 + bump as u64 * 1000);
 
     // Someone else's vault.
@@ -522,4 +537,40 @@ fn error_codes_stay_clear_of_the_generated_ones() {
         let e = rattle_svm::compile(&src(code)).err().unwrap_or_else(|| panic!("{code} compiled"));
         assert!(e.to_string().contains("reserved") || e.to_string().contains("1 to"), "{code}: {e}");
     }
+}
+
+#[test]
+fn an_account_of_one_type_cannot_pose_as_another() {
+    // Two structs of the same size, both in accounts this program owns.
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Config { admin: u64, fee: u64 }
+#[repr(C)]
+struct Note { author: u64, text: u64 }
+#[accounts]
+struct S { #[signer] user: Account, config: Account<Config> }
+#[instruction(0)]
+fn f(a: &S) -> u64 { if a.config.admin == 7 { 0 } else { 9 } }
+"#;
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let account = |data: Vec<u8>| Account { lamports: 1_000_000_000, data, owner: s.id, executable: false, rent_epoch: 0 };
+    let with_disc = |name: &str, body: &[u64]| {
+        let mut d = rattle_svm::accounts::discriminator(name).to_le_bytes().to_vec();
+        for w in body {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        d
+    };
+    let (config, note) = (Address::new_unique(), Address::new_unique());
+    s.svm.set_account(config, account(with_disc("Config", &[7, 30]))).unwrap();
+    // A note, written by anyone through the program's note instructions,
+    // its text where the admin would be.
+    s.svm.set_account(note, account(with_disc("Note", &[7, 30]))).unwrap();
+    let user = s.user.pubkey();
+    let metas = |k: Address| vec![AccountMeta::new(user, true), AccountMeta::new_readonly(k, false)];
+    send(&mut s, metas(config), vec![0]).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    let e = send(&mut s, metas(note), vec![0]).unwrap_err().0;
+    assert!(e.contains("Custom(2007)"), "{e}");
 }

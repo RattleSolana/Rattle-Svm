@@ -258,10 +258,10 @@ fn accounts_and_instructions() {
     // init(1000, 2000) with a signing user and a pool the program owns, as
     // Solana lays out the input; then the same with the pool not writable.
     let init: Vec<u8> = [vec![0u8], 1000u64.to_le_bytes().to_vec(), 2000u64.to_le_bytes().to_vec()].concat();
-    let o = run(input(&[([1; 32], true, true, [0; 32], 0), ([2; 32], false, true, id, 24)], &init, &id));
+    let o = run(input(&[([1; 32], true, true, [0; 32], 0), ([2; 32], false, true, id, 32)], &init, &id));
     assert_eq!(o.result, Ok(0), "{:?}", o.logs);
     assert_eq!(o.logs[1], "0x3e8, 0x7d0, 0x0, 0x0, 0x0");
-    let o = run(input(&[([1; 32], true, true, [0; 32], 0), ([2; 32], false, false, id, 24)], &init, &id));
+    let o = run(input(&[([1; 32], true, true, [0; 32], 0), ([2; 32], false, false, id, 32)], &init, &id));
     assert_eq!(o.result, Ok(2003));
     assert_eq!(o.logs, vec!["account `pool` (1): must be writable".to_string()]);
 

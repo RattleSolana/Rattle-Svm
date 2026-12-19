@@ -874,7 +874,8 @@ whose data is a `T`), with attributes for what to check:
 | `#[owner(program)]` | this program owns it; the default for `Account<T>` |
 | `#[owner("base58")]` | that address owns it |
 | `#[address("base58")]` | it is that address |
-| `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian |
+| `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator |
+| `#[init]` | for a `#[writable]` `Account<T>` being created: its discriminator is still 0, and once every check passes, loading writes it (else 2014 `DiscriminatorAlreadySet`) |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes or another account's name (its key), up to 15 seeds (the bump makes 16, the runtime's limit) |
 | `#[token(mint = m, authority = u)]` | it is an initialized, unfrozen SPL token account of mint `m` (under the same token program as `m`), owned by `u`; both are optional and name other accounts. Owned by the Token or Token-2022 program, and 165 bytes, or a Token-2022 account with extensions (its account type byte saying token account). Add `allow_frozen` to accept a frozen account too |
 | `#[mint]` | it is an initialized SPL token mint: owned by a token program, and 82 bytes, or a Token-2022 mint with extensions (more than 165 bytes, its account type byte saying mint); never a token account, whose fields would read as a forged supply and decimals |
@@ -903,7 +904,14 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
 }
 ```
 
-An `Account<T>` also needs at least `T::SIZE` bytes of data. No account may
+An `Account<T>`'s data starts with `T`'s discriminator, the first 8 bytes
+of SHA-256(`"account:T"`) (`T` without its module path), little-endian;
+the `T` follows it, at byte 8. Every `Account<T>` checks it (2007
+`WrongDiscriminator`), so an account of another type, of the same size and
+owned by the same program, can't be passed as a `T`. It needs at least
+`8 + T::SIZE` bytes of data. An account is made a `T` by an instruction
+that declares it `#[init]`: the account must hold zeros where the
+discriminator goes, and loading the accounts writes it. No account may
 be passed twice among the declared ones; more accounts may follow them.
 The struct the program receives holds, for each account, a reference:
 `name` is the `T` for an `Account<T>` (so `a.counter.count` is its data) or

@@ -33,7 +33,7 @@ pub const STRUCT_AT: u64 = HEAP_END - 2048;
 pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
-pub const ERRORS: [(u64, &str); 16] = [
+pub const ERRORS: [(u64, &str); 17] = [
     (100, "UnknownInstruction"),
     (101, "InstructionDataLength"),
     (2000, "NotEnoughAccounts"),
@@ -50,6 +50,7 @@ pub const ERRORS: [(u64, &str); 16] = [
     (2011, "WrongAccountType"),
     (2012, "NotInitialized"),
     (2013, "Frozen"),
+    (2014, "DiscriminatorAlreadySet"),
 ];
 
 /// The SPL Token programs, either of which may own a token account or mint.
@@ -64,6 +65,15 @@ pub struct TokenCheck {
     pub authority: Option<String>,
     /// `allow_frozen`: a frozen account passes too.
     pub allow_frozen: bool,
+}
+
+/// The discriminator of an `Account<T>`: the first 8 bytes of
+/// SHA-256("account:T"), little-endian, at the start of the account's data.
+/// `T` is the struct's own name, without its module path.
+pub fn discriminator(type_name: &str) -> u64 {
+    let short = type_name.rsplit("::").next().unwrap_or(type_name);
+    let hash = crate::sha256::digest(format!("account:{short}").as_bytes());
+    u64::from_le_bytes(hash[..8].try_into().unwrap())
 }
 
 /// One seed of a program-derived address: a string, or another account's key.
@@ -94,6 +104,9 @@ pub struct AccField {
     pub owner: Owner,
     pub address: Option<(String, [u64; 4])>,
     pub discriminator: Option<u64>,
+    /// `#[init]`: an `Account<T>` being created, its discriminator still 0;
+    /// loading it writes the discriminator.
+    pub init: bool,
     /// `#[seeds(..)]`: the account is this program's address for them, with
     /// the canonical bump, which the struct holds as `name_bump`.
     pub seeds: Option<Vec<Seed>>,
@@ -297,18 +310,21 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         if let Some((text, words)) = &f.address {
             s.push_str(&key_check(&format!("a{k} + 8"), words, &format!("{who}: must be {text}"), 2006));
         }
-        // The discriminator, when there is one, is read whole: at least 8
-        // bytes, even for a smaller `T`.
+        // An `Account<T>`'s data is its discriminator, then a `T`.
         let min = match (&f.data, f.discriminator) {
-            (Some(t), Some(_)) => Some(format!("{t}::SIZE.max(8)")),
-            (Some(t), None) => Some(format!("{t}::SIZE")),
+            (Some(t), _) => Some(format!("8 + {t}::SIZE")),
             (None, Some(_)) => Some("8".to_string()),
             (None, None) => None,
         };
         if let Some(min) = min {
             s.push_str(&format!("    if sol::load_u64(a{k} + 80) < {min} {{\n        sol::log(\"{who}: data too small\");\n        return 2005;\n    }}\n"));
         }
-        if let Some(d) = f.discriminator {
+        // Every `Account<T>` has one, so an account of another type of the
+        // same size can't pose as a `T`.
+        let disc = f.discriminator.or(f.data.as_deref().map(discriminator));
+        if f.init {
+            s.push_str(&format!("    if sol::load_u64(a{k} + 88) != 0 {{\n        sol::log(\"{who}: already initialized\");\n        return 2014;\n    }}\n"));
+        } else if let Some(d) = disc {
             s.push_str(&format!("    if sol::load_u64(a{k} + 88) != {d:#x} {{\n        sol::log(\"{who}: wrong discriminator\");\n        return 2007;\n    }}\n"));
         }
     }
@@ -399,11 +415,17 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
     for (k, f) in fields.iter().enumerate() {
         let at = |field: &str| slots.iter().find(|s| s.0 == field).unwrap().2;
         if f.data.is_some() {
-            s.push_str(&format!("    sol::store_u64({STRUCT_AT:#x} + {}, a{k} + 88);\n", at(&f.name)));
+            s.push_str(&format!("    sol::store_u64({STRUCT_AT:#x} + {}, a{k} + 96);\n", at(&f.name)));
             s.push_str(&format!("    sol::store_u64({STRUCT_AT:#x} + {}, a{k});\n", at(&format!("{}_info", f.name))));
         } else {
             s.push_str(&format!("    sol::store_u64({STRUCT_AT:#x} + {}, a{k});\n", at(&f.name)));
         }
+    }
+    // Every check has passed: an `#[init]` account becomes a `T`. (If the
+    // instruction then fails, the runtime undoes this.)
+    for (k, f) in fields.iter().enumerate().filter(|(_, f)| f.init) {
+        let d = f.discriminator.or(f.data.as_deref().map(discriminator)).unwrap_or(0);
+        s.push_str(&format!("    sol::store_u64(a{k} + 88, {d:#x});\n"));
     }
     s.push_str(&format!("    {STRUCT_AT:#x}\n}}\n\n"));
     s.push_str(&format!(
@@ -580,6 +602,9 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             if let Some(d) = f.discriminator {
                 parts.push(format!("\"discriminator\": {d}"));
             }
+            if f.init {
+                parts.push("\"init\": true".into());
+            }
             if let Some(seeds) = &f.seeds {
                 let list = seeds
                     .iter()
@@ -623,12 +648,17 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
     for (k, d) in data_types.iter().enumerate() {
         out.push_str(if k == 0 { "\n" } else { ",\n" });
         let short = d.rsplit("::").next().unwrap_or(d);
+        let disc = discriminator(d).to_le_bytes().map(|b| b.to_string()).join(", ");
         let Some(s) = find(d) else {
-            out.push_str(&format!("    {{ \"name\": {} }}", json_str(short)));
+            out.push_str(&format!("    {{ \"name\": {}, \"discriminator\": [{disc}] }}", json_str(short)));
             continue;
         };
         let layout = s.layout();
-        out.push_str(&format!("    {{\n      \"name\": {},\n      \"size\": {},\n      \"fields\": [", json_str(short), layout.size));
+        out.push_str(&format!(
+            "    {{\n      \"name\": {},\n      \"discriminator\": [{disc}],\n      \"size\": {},\n      \"fields\": [",
+            json_str(short),
+            layout.size
+        ));
         for (j, (fname, off, ft)) in layout.fields.iter().enumerate() {
             out.push_str(if j == 0 { "\n" } else { ",\n" });
             let pubkey = s.fields.iter().any(|f| &f.name == fname && f.pubkey);

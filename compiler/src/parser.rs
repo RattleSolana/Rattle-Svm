@@ -618,6 +618,7 @@ impl Parser {
                 owner,
                 address: None,
                 discriminator: None,
+                init: false,
                 seeds: None,
                 token: None,
                 mint: false,
@@ -628,6 +629,7 @@ impl Parser {
                 match a.as_str() {
                     "signer" => f.signer = true,
                     "writable" | "mut" => f.writable = true,
+                    "init" if args.is_empty() => f.init = true,
                     "owner" if args == "program" => f.owner = accounts::Owner::Program,
                     "owner" => {
                         let text = quoted().ok_or_else(|| Error::at(apos, "`#[owner(..)]` takes `program` or a base58 address in quotes"))?;
@@ -675,9 +677,12 @@ impl Parser {
                     }
                     other => {
                         return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))
-                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "seeds", "token", "mint"])));
+                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint"])));
                     }
                 }
+            }
+            if f.init && (f.data.is_none() || !f.writable) {
+                return Err(Error::at(fpos, format!("`{}`: `#[init]` is for a `#[writable]` `Account<T>`, whose discriminator it writes", f.name)));
             }
             if (f.token.is_some() || f.mint) && f.data.is_some() {
                 return Err(Error::at(fpos, format!("`{}`: a token account or mint is an `Account`, its data the token program's", f.name)));
@@ -975,22 +980,26 @@ impl Parser {
             &[("+", BinOp::Add), ("-", BinOp::Sub)],
             &[("*", BinOp::Mul), ("/", BinOp::Div), ("%", BinOp::Rem)],
         ];
-        if level == LEVELS.len() {
-            return self.cast();
-        }
-        let mut lhs = self.binary(level + 1)?;
+        // Precedence climbing: an operand, then each operator at `level` or
+        // tighter, its right side parsed one level tighter, so operators of
+        // one level associate to the left. One frame per operand, not one
+        // per level, keeps deep nesting within a small stack (WebAssembly's).
+        let mut lhs = self.cast()?;
+        let mut compared = false;
         loop {
-            let found = LEVELS[level].iter().find(|(p, _)| self.is_punct(p));
-            let Some(&(_, op)) = found else { break };
+            let found = LEVELS.iter().enumerate().skip(level).find_map(|(l, ops)| ops.iter().find(|(p, _)| self.is_punct(p)).map(|&(_, op)| (l, op)));
+            let Some((l, op)) = found else { break };
+            // Comparisons don't chain, as in Rust: `a < b < c` stops here.
+            if op.is_comparison() && compared {
+                break;
+            }
             self.deeper()?;
             let pos = self.pos();
             self.bump();
-            let rhs = self.binary(level + 1)?;
+            let rhs = self.binary(l + 1)?;
+            // What binds looser than a comparison ends the chain of them.
+            compared = op.is_comparison() || (compared && l > 2);
             lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), pos };
-            // Comparisons don't chain, as in Rust.
-            if op.is_comparison() {
-                break;
-            }
         }
         Ok(lhs)
     }

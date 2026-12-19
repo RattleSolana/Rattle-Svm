@@ -42,6 +42,7 @@ in `playground/rattle_svm.js`, which returns it parsed.
   "accounts": [
     {
       "name": "Pool",
+      "discriminator": [241, 154, 109, 4, 17, 177, 109, 188],
       "size": 24,
       "fields": [
         { "name": "initialized", "type": "u64", "offset": 0 },
@@ -81,7 +82,8 @@ in `playground/rattle_svm.js`, which returns it parsed.
 | `owner` | Absent: not checked. `"program"`: owned by this program. Otherwise a base58 address the owner must equal. |
 | `address` | Absent: not checked. Otherwise the base58 address the account must have. |
 | `data` | Absent: untyped. Otherwise the name of an entry in `accounts`: the account's data must be at least that size. |
-| `discriminator` | Absent or `null`: not checked. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
+| `discriminator` | Absent or `null`: an untyped account's first 8 bytes aren't checked, a typed one's must be its type's `discriminator`. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
+| `init` | Present and `true`: the account is being made a `data`: its first 8 bytes must be 0, and the program writes the discriminator there. |
 | `seeds` | Absent: not checked. Otherwise the account is the program's address for these seeds, in order: `{ "const": "text" }` (the string's bytes) or `{ "account": "name" }` (that account's key). A client can derive it. |
 | `token` | Absent: not checked. Otherwise an initialized SPL token account, `mint` and `authority` (each optional) naming the accounts that must be its mint and owner, and `allowFrozen: true` when a frozen one passes too. |
 | `mint` | Present and `true`: an SPL token mint. |
@@ -99,9 +101,11 @@ times the element's; `ref` 8; `pubkey` 32.
 
 ### `accounts[]`
 
-Data layouts of the structs named by `Account<T>`: `size` in bytes, and
-each field with its byte `offset` (`#[repr(C)]` alignment, or none when
-packed).
+Data layouts of the structs named by `Account<T>`: the account's data is
+the 8 bytes of `discriminator` (the first 8 bytes of
+SHA-256("account:Name")), then the struct, of `size` bytes, each field at
+its byte `offset` from the struct's start, so at `8 + offset` in the data
+(`#[repr(C)]` alignment, or none when packed).
 
 ### `errors[]`
 
@@ -123,12 +127,13 @@ names one error.
 | 2004 | `WrongOwner` | The owner check failed. |
 | 2005 | `DataTooSmall` | The account's data is smaller than its type. |
 | 2006 | `WrongAddress` | The `#[address]` check failed. |
-| 2007 | `WrongDiscriminator` | The `#[discriminator]` check failed. |
+| 2007 | `WrongDiscriminator` | The account's data doesn't start with its type's discriminator, or the `#[discriminator]` given. |
 | 2008 | `WrongSeeds` | The account isn't the address of its `#[seeds]`. |
 | 2009 | `WrongMint` | A `#[token]` account is of another mint. |
 | 2010 | `WrongAuthority` | A `#[token]` account is owned by someone else. |
 | 2011 | `WrongAccountType` | A `#[mint]` isn't a mint, or a `#[token]` account isn't a token account. |
 | 2012 | `NotInitialized` | A `#[mint]` or `#[token]` account isn't initialized. |
 | 2013 | `Frozen` | A `#[token]` account is frozen, without `allow_frozen`. |
+| 2014 | `DiscriminatorAlreadySet` | An `#[init]` account already has a discriminator: it was initialized before. |
 
 Each failed check also logs which account failed and why.

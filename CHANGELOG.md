@@ -34,6 +34,18 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   is success, or past 2^32 - 1, where codes read as the runtime's own
   errors. 100 to 2999 are now reserved, and an error code must be 1 to
   2^32 - 1.
+- **Breaking: account data layout.** `Account<T>` checked only the owner
+  and size, so an account of another type the program owns, of the same
+  size, could be passed as a `T` (a `Note` as a `Config`). Every
+  `Account<T>` now starts with an 8-byte discriminator, the first 8 bytes
+  of SHA-256("account:T"), and the `T` follows at byte 8: the check is
+  2007 `WrongDiscriminator`, and the data needs `8 + T::SIZE` bytes. The
+  new `#[init]` attribute is how an account becomes a `T`: its first 8
+  bytes must be 0 (else 2014 `DiscriminatorAlreadySet`, which also stops
+  re-initialization) and loading writes the discriminator. The IDL gives
+  each account type's `discriminator`. `#[discriminator(N)]` still sets
+  the value instead. Existing accounts and clients must move their data 8
+  bytes on; programs that create accounts declare them `#[init]`.
 
 ### Compiler
 - Declared PDAs and token accounts in `#[accounts]` structs:
