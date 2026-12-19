@@ -830,3 +830,31 @@ fn entrypoint() -> u64 {
     assert_eq!(o.result, Ok(0), "{:?}", o.logs);
     assert_eq!(o.logs, ["0x2, 0x0, 0x0, 0x0, 0x0", "0x1, 0x0, 0x0, 0x0, 0x0", "0x2a, 0x7, 0x2, 0x0, 0x0"]);
 }
+
+/// Audit of e53de27, LOW: a `&[S; N]` parameter holds N elements: given a
+/// slice of another length, the function stops before its body runs. And
+/// a `&[S]` where a `&mut [S]` is needed says which is which.
+#[test]
+fn an_array_parameter_has_its_length() {
+    let src = r#"
+use sol::*;
+#[repr(C)]
+struct O { p: u64 }
+#[repr(C)]
+struct M { two: [O; 2], three: [O; 3] }
+fn last(xs: &[O; 3]) -> u64 { log_u64(1, 0, 0, 0, 0); xs[2].p }
+fn entrypoint() -> u64 {
+    let m = M::at(0x300000000);
+    m.three[2].p = 9;
+    log_u64(last(m.three), 0, 0, 0, 0);
+    last(m.two)
+}
+"#;
+    let o = compile_and_interpret(src);
+    assert_eq!(o.logs[..2], ["0x1, 0x0, 0x0, 0x0, 0x0", "0x9, 0x0, 0x0, 0x0, 0x0"].map(String::from), "{:?}", o.logs);
+    assert_eq!(o.logs.len(), 3, "{:?}", o.logs);
+    assert!(o.logs[2].contains("`xs` is a `&[O; 3]` but has another length"), "{:?}", o.logs);
+    let bad = "#[repr(C)]\nstruct O { p: u64 }\nfn f(xs: &mut [O]) { xs[0].p = 1; }\nfn g(xs: &[O]) { f(xs); }\nfn entrypoint() -> u64 { 0 }";
+    let e = rattlec::compile(bad).unwrap_err().render();
+    assert!(e.contains("&mut [O]"), "{e}");
+}

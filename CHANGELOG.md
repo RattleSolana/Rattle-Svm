@@ -14,6 +14,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of e53de27, LOW: a `&[S; N]` parameter took a slice of any
+  length, so `xs[N - 1]` could be past it (bounds-checked, but not the
+  promised N). A function now checks such a parameter's length as it
+  starts. A `&mut [S]` is now named so in errors (`expected &[O], found
+  &[O]` read as no difference). Tested in the interpreter and the VM.
 - Audit of e53de27, LOW (miscompile): a `List` method bound its
   receiver and arguments to names a program could also use (`__l`,
   `__a0`), so `let __a0 = 42; b.prices.set(0, __a0)` stored 0. Its names

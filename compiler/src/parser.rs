@@ -152,6 +152,9 @@ struct Parser {
     helpers: Vec<bool>,
     /// The places generated source was made at (`generated`).
     made_at: Vec<Pos>,
+    /// The length of the `&[S; N]` that `ty` read last, as written, for a
+    /// parameter to check.
+    array_len: Option<(String, u64)>,
     /// Whether the file's top level got them.
     top_helpers: bool,
     interface: accounts::Interface,
@@ -169,7 +172,7 @@ struct Parser {
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
         let enums = scan_enums(&tokens);
-        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new(), made_at: Vec::new() }
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new(), made_at: Vec::new(), array_len: None }
     }
 
     fn is_enum(&self, name: &str) -> bool {
@@ -921,12 +924,18 @@ impl Parser {
         }
         self.expect_punct("(")?;
         let mut params = Vec::new();
+        // `&[S; N]` parameters, to check their length on entry.
+        let mut sized = Vec::new();
         while !self.eat_punct(")") {
             let ppos = self.pos();
             self.eat_ident("mut");
             let pname = self.ident()?;
             self.expect_punct(":")?;
+            self.array_len = None;
             let (ty, shape) = self.param_type()?;
+            if let Some((written, n)) = self.array_len.take() {
+                sized.push((pname.clone(), written, n, ppos));
+            }
             if matches!(ty, Type::Tuple(_)) {
                 return Err(Error::at(ppos, format!("`{pname}`: a tuple can't be a parameter")).help("pass its elements"));
             }
@@ -950,7 +959,17 @@ impl Parser {
             let text = self.skip_group()?;
             contracts.push(format!("{kind}{label} {text}"));
         }
-        let body = self.block()?;
+        let mut body = self.block()?;
+        // `sol::__assert(xs.len() == N, "..")` for each, first.
+        for (k, (pname, written, n, ppos)) in sized.into_iter().enumerate() {
+            let e = |kind| Expr { kind, pos: ppos };
+            let len = e(ExprKind::MethodCall(Box::new(e(ExprKind::Path(vec![pname.clone()]))), "len".into(), vec![]));
+            let test = e(ExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(e(ExprKind::Int(n as u128, Some(Type::U64))))));
+            let msg = e(ExprKind::Str(format!("`{pname}` is a `{written}` but has another length").into_bytes()));
+            let call = e(ExprKind::Call(vec!["sol".into(), "__assert".into()], vec![test, msg]));
+            self.made_at.push(ppos);
+            body.stmts.insert(k, Stmt::Expr(call));
+        }
         Ok(FnDef { name, params, ret, body, attrs, contracts, public: false, pos })
     }
 
@@ -1091,7 +1110,7 @@ impl Parser {
                             .help(format!("a local array is `let a = [0{inner}; N];`, and one in memory a field `[{inner}; N]` of a struct")));
                     }
                     match self.bump().tok {
-                        Tok::Int(..) => {}
+                        Tok::Int(n, _) => self.array_len = Some((format!("&{}[{inner}; {n}]", if mut_slice { "mut " } else { "" }), n as u64)),
                         _ => return Err(Error::at(pos, "an array's length must be a number")),
                     }
                 }

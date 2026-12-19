@@ -437,7 +437,9 @@ fn entrypoint() -> u64 {
 ```
 
 A parameter `&[S; N]` or `&[S]` of structs is a slice of them (see
-[Slices](#slices)), which an array field `[S; N]` passes as it is; of
+[Slices](#slices)), which an array field `[S; N]` passes as it is; a
+`&[S; N]` one is checked to have N elements as the function starts
+(`` `xs` is a `&[S; N]` but has another length `` otherwise); of
 integers, `&[u64; N]` isn't anything, and the error says what to write.
 
 ### Tuples

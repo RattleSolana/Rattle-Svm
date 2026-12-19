@@ -238,7 +238,7 @@ impl Type {
             Type::Tuple(ts) => Box::leak(format!("({})", ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")).into_boxed_str()),
             Type::Option(t) => Box::leak(format!("Option<{}>", t.name()).into_boxed_str()),
             Type::Slice(Type::Bytes) => "&[Pubkey]",
-            Type::Slice(Type::Struct(s, _)) => Box::leak(format!("&[{s}]").into_boxed_str()),
+            Type::Slice(Type::Struct(s, m)) => Box::leak(format!("&{}[{s}]", if *m { "mut " } else { "" }).into_boxed_str()),
             Type::Slice(t) => Box::leak(format!("&[{}]", t.name()).into_boxed_str()),
             Type::List(l) => {
                 let e = match l.elem {
