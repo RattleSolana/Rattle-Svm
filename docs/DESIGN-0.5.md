@@ -104,7 +104,8 @@ argument), and tuples only as `let` and return values of up to 4 words.
   in registers, forward stores to loads or remove dead stores leave a
   marked slot alone. This is also what audit L1's suggested follow-up
   (copying padded struct arguments to the stack, not the heap at
-  `0x3_0000_7000`) needs; that change can come with this one.
+  `0x3_0000_7000`) needs; that change can come with this one. *Done:*
+  up to 256 bytes, the copy is a struct value in the dispatcher's frame.
 - **Tuples** become values the same way: as parameters, in struct fields,
   and in arrays. *As built:* as parameters (and `mut` ones), with
   element and whole assignment; they stay in registers and slots, as

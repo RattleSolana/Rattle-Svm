@@ -60,6 +60,14 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
 - `mut` on a parameter is kept for struct values (it was accepted and
   ignored).
 
+### Instruction arguments
+- Audit L1's follow-up: a struct argument with padding, of up to 256
+  bytes, is copied into a struct value in the dispatcher's stack frame,
+  not the heap at `0x3_0000_7000`, so no store the program makes can
+  change it after its checks. A larger one keeps the heap copy (and the
+  warning). Tested failing first: an instruction that writes over the old
+  copy area, with a padded argument and an `Option` of one.
+
 ### Tuple values
 - A tuple can be a parameter (`fn f(t: (u64, bool))`), passed in
   registers as its elements would be, and a `let mut` tuple's elements

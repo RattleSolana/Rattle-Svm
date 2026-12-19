@@ -245,3 +245,45 @@ fn borsh_and_the_idl_agree() {
     }
     assert!(own.contains(r#"{ "name": "Params", "fields": [{ "name": "fee", "type": "u16" }"#), "{own}");
 }
+
+#[test]
+fn a_padded_argument_is_the_instructions_own() {
+    // Audit L1: a struct argument with padding was copied to the heap at a
+    // fixed address, where a store changed it after its checks. It is now
+    // a value in the dispatcher's frame, which no address names.
+    let src = format!(
+        "use sol::*;
+
+#[accounts]
+struct Nothing {{}}
+
+#[repr(C)]
+struct Params {{
+    fee: u16,
+    amount: u64,
+    open: bool,
+    tag: [u8; 3],
+}}
+
+#[instruction(1)]
+fn overwrite(a: &Nothing, p: &Params, maybe: Option<&Params>) -> u64 {{
+    let mut i: u64 = 0;
+    while i < 64 {{
+        store_u64({:#x} + i * 8, 0xdddddddddddddddd);
+        i += 1;
+    }}
+    log_u64(p.fee as u64, p.amount, p.open as u64, p.tag[2] as u64, 0);
+    if let Some(q) = maybe {{
+        log_u64(q.fee as u64, q.amount, q.open as u64, q.tag[0] as u64, 0);
+    }}
+    0
+}}
+",
+        rattlec::accounts::ARG_COPY
+    );
+    let p = Params { fee: 30, amount: 1 << 40, open: true, tag: [7, 8, 9] };
+    let q = Params { fee: 5, amount: 6, open: false, tag: [4, 0, 0] };
+    let (got, end) = run(&src, &data(1, (p, Some(q))));
+    assert!(matches!(end, Ending::Success), "{end:?} {got:?}");
+    assert_eq!(got, ["0x1e, 0x10000000000, 0x1, 0x9, 0x0", "0x5, 0x6, 0x0, 0x4, 0x0"]);
+}

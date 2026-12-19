@@ -949,6 +949,9 @@ struct Decoder<'a> {
     n: usize,
     /// Bytes of `ARG_COPY` used.
     copy: u64,
+    /// The struct values padded arguments are copied into, declared where
+    /// they last until the instruction returns.
+    prelude: String,
     utf8: bool,
     pos: Pos,
 }
@@ -1102,8 +1105,29 @@ impl Decoder<'_> {
                 self.check_bools(o, name, "at")?;
                 if self.unpadded(name)? {
                     self.out.push_str(&format!("{o}let {var} = {name}::at(at);\n"));
+                } else if self.strukt(name)?.layout().size <= 256 {
+                    // Copy it, field by field, into its own layout: a struct
+                    // value in the dispatcher's frame, which no address the
+                    // program can write names (audit L1).
+                    let layout = self.strukt(name)?.layout();
+                    let (c, r, d) = (self.fresh(), self.fresh(), self.fresh());
+                    self.prelude.push_str(&format!("        let mut {c}: {name} = {name}::zeroed();\n"));
+                    self.out.push_str(&format!("{o}let {r}: &mut {name} = &mut {c};\n{o}let {d} = {r} as u64;\n"));
+                    let mut from = 0;
+                    for (_, coff, ft) in &layout.fields {
+                        let n = ft.size();
+                        match n {
+                            1 | 2 | 4 | 8 | 16 if !matches!(ft, crate::ast::FieldTy::Bytes(_) | crate::ast::FieldTy::Array(..)) => {
+                                let w = n * 8;
+                                self.out.push_str(&format!("{o}sol::store_u{w}({d} + {coff}, sol::load_u{w}(at + {from}));\n"));
+                            }
+                            _ => self.out.push_str(&format!("{o}sol::memcpy({d} + {coff}, at + {from}, {n});\n")),
+                        }
+                        from += n;
+                    }
+                    self.out.push_str(&format!("{o}let {var} = {r};\n"));
                 } else {
-                    // Copy it, field by field, into its own layout.
+                    // Past what a value can be: the heap, below the events.
                     let s = self.strukt(name)?.clone();
                     let layout = s.layout();
                     let dst = ARG_COPY + self.copy;
@@ -1294,7 +1318,7 @@ fn entrypoint(input: u64) -> u64 {
     );
     let mut utf8 = false;
     for ins in instrs {
-        let mut d = Decoder { ins: &ins.name, structs, out: String::new(), n: 0, copy: 0, utf8: false, pos: ins.pos };
+        let mut d = Decoder { ins: &ins.name, structs, out: String::new(), n: 0, copy: 0, prelude: String::new(), utf8: false, pos: ins.pos };
         let ind = "        ";
         d.out.push_str(&format!("{ind}let end = data + len;\n{ind}let mut at = data + 1;\n"));
         let mut reads = Vec::new();
@@ -1319,7 +1343,7 @@ fn entrypoint(input: u64) -> u64 {
         d.fail(ind, "the instruction data is longer than its arguments");
         d.out.push_str(&format!("{ind}}}\n"));
         utf8 |= d.utf8;
-        let mut checks = d.out;
+        let mut checks = d.prelude + &d.out;
         // The arguments, by name, for seeds that use them (`check` makes
         // sure each one a struct's seeds use is listed).
         let listed: Vec<&(String, String, String)> = seeds.iter().take(MAX_ARG_SEEDS as usize).collect();
