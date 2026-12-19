@@ -15,6 +15,10 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   removes a local array's index check while the index can be out of bounds
   (`harness/tests/bounds.rs`: eight programs over every byte of input,
   in the VM and the interpreter).
+- Audit of 482d38e, R3: each syscall given an address in a stack frame
+  (the rent and clock sysvars, `sha256`'s slice) is checked, when it is
+  compiled, to reach no more bytes than the region made for it; a test
+  holds those sizes to the runtime's `Rent` and `Clock`.
 
 ### Optimizer
 - Slots are private one by one, not a whole frame at a time. A function

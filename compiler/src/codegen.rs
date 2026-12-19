@@ -132,6 +132,12 @@ fn width_type(bits: u32) -> Type {
 
 /// The most words of arguments a function takes. The first five go in
 /// registers; past five, the fifth register points at the rest.
+/// The syscalls the code generator gives an address in a stack frame, and
+/// how many bytes each reaches from it: the rent sysvar (24 bytes) and the
+/// clock (40) it writes, the one (address, length) slice `sol_sha256`
+/// reads. A test holds these to the runtime's own sizes.
+pub const FRAME_SYSCALLS: [(&str, u64); 3] = [("sol_get_rent_sysvar", 24), ("sol_get_clock_sysvar", 40), ("sol_sha256", 16)];
+
 const MAX_ARG_WORDS: usize = 32;
 
 /// The module that holds rattlec's builtins, as `sol::log`.
@@ -633,6 +639,17 @@ impl Gen {
         self.exposed.push((lo, hi));
         self.emit(sbpf::MOV64_X, reg, R10, 0, 0);
         self.emit(sbpf::ADD64_K, reg, 0, 0, Self::slot_off(at) as i32);
+    }
+
+    /// Calls a syscall given, in r1, the address of slot `at` of a region
+    /// `from ..= at` made by `frame_addr`, and checks that the bytes the
+    /// syscall reaches from there (`FRAME_SYSCALLS`) fit the region: past
+    /// it they would be slots the optimizer keeps private.
+    fn frame_syscall(&mut self, name: &str, at: usize, from: usize) {
+        let size = FRAME_SYSCALLS.iter().find(|s| s.0 == name).map(|s| s.1);
+        let room = 8 * (at - from + 1) as u64;
+        assert!(size.is_some_and(|s| s <= room), "`{name}` reaches {size:?} bytes of a frame region of {room}");
+        self.syscall(name);
     }
 
     fn store(&mut self, slot: usize, reg: Reg) {
@@ -1872,7 +1889,7 @@ impl Gen {
                 }
                 let base = self.alloc(3, pos)?;
                 self.frame_addr(R1, base + 2, base, 3);
-                self.syscall("sol_get_rent_sysvar");
+                self.frame_syscall("sol_get_rent_sysvar", base + 2, base);
                 self.load(R0, base + 2 - (off as usize / 8));
                 self.next_slot = base;
                 return Ok(Type::U64);
@@ -1896,7 +1913,7 @@ impl Gen {
                 self.emit(sbpf::MOV64_X, R3, R0, 0, 0);
                 self.frame_addr(R1, base + 1, base, 2);
                 self.emit(sbpf::MOV64_K, R2, 0, 0, 1);
-                self.syscall("sol_sha256");
+                self.frame_syscall("sol_sha256", base + 1, base);
                 self.next_slot = base;
                 return Ok(Type::Unit);
             }
@@ -1924,7 +1941,7 @@ impl Gen {
                 }
                 let base = self.alloc(5, pos)?;
                 self.frame_addr(R1, base + 4, base, 5);
-                self.syscall("sol_get_clock_sysvar");
+                self.frame_syscall("sol_get_clock_sysvar", base + 4, base);
                 self.load(R0, base + 4);
                 self.next_slot = base;
                 return Ok(Type::U64);

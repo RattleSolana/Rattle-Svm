@@ -729,3 +729,15 @@ fn entrypoint() -> u64 {
     let w = (1u128 + n as u128 * 1_000_000_000_000) >> 40;
     assert!(seen[0][1].starts_with(&format!("0x7, {:#x}, {:#x}, 0x1, ", big[11], w as u64)), "{}", seen[0][1]);
 }
+
+/// Audit of 482d38e, R3: the bytes each syscall given a frame address
+/// reaches (the code generator checks they fit the region it made) are
+/// the runtime's own sizes.
+#[test]
+fn frame_syscalls_reach_what_their_regions_hold() {
+    let size = |n: &str| rattlec::codegen::FRAME_SYSCALLS.iter().find(|s| s.0 == n).unwrap().1 as usize;
+    assert_eq!(size("sol_get_clock_sysvar"), std::mem::size_of::<solana_clock::Clock>());
+    assert_eq!(size("sol_get_rent_sysvar"), std::mem::size_of::<solana_rent::Rent>());
+    // One slice for sol_sha256: a 64-bit address and a 64-bit length.
+    assert_eq!(size("sol_sha256"), 16);
+}

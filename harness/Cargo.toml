@@ -16,6 +16,7 @@ solana-transaction = "4"
 solana-address = "2"
 solana-account = "4"
 solana-clock = "3"
+solana-rent = "4"
 
 [dev-dependencies]
 serde_json = "1"
