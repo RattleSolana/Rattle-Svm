@@ -9,6 +9,9 @@ const $ = (id) => document.getElementById(id);
 const conn = new Connection(new URLSearchParams(location.search).get("rpc") ?? "https://api.devnet.solana.com", "confirmed");
 const explorer = (kind, id) => `https://explorer.solana.com/${kind}/${id}?cluster=devnet`;
 let compiler = null;
+// The compiler our devnet programs were built with: output has changed since,
+// so Verify tries it too, and says which version matched.
+let compiler010 = null;
 let last = null; // the last successful compile
 let wallet = null;
 
@@ -134,8 +137,16 @@ async function verify() {
   }
   setResult(out, "Fetching the program from devnet…");
   try {
-    const v = sameProgram(await fetchProgramBytes(conn, id), r.so);
-    setResult(out, v.same ? `✓ Match: ${v.why}. This program is exactly the source in the editor.` : `✕ Mismatch: ${v.why}.`, v.same ? "ok" : "error", explorer("address", id.toBase58()));
+    const bytes = await fetchProgramBytes(conn, id);
+    let v = sameProgram(bytes, r.so);
+    let by = "";
+    if (!v.same) {
+      compiler010 ??= await loadCompiler(await (await fetch("rattle_svm-0.1.0.wasm")).arrayBuffer());
+      const old = compiler010.compile($("source").value);
+      const w = old.ok ? sameProgram(bytes, old.so) : null;
+      if (w?.same) [v, by] = [w, " as compiled by rattle-svm 0.1.0 (this page's compiler is newer and makes different code)"];
+    }
+    setResult(out, v.same ? `✓ Match: ${v.why}. This program is exactly the source in the editor${by}.` : `✕ Mismatch: ${v.why}.`, v.same ? "ok" : "error", explorer("address", id.toBase58()));
   } catch (e) {
     setResult(out, `✕ ${e.message ?? e}`, "error");
   }

@@ -1,12 +1,13 @@
 // Checks our devnet programs against the examples' source, through the
-// WebAssembly compiler: node playground/verify-devnet.mjs
+// WebAssembly compiler they were built with, 0.1.0:
+// node playground/verify-devnet.mjs
 import { readFileSync } from "node:fs";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { loadCompiler } from "./rattle_svm.js";
 import { fetchProgramBytes, sameProgram } from "./verify.js";
 
 const root = new URL("..", import.meta.url).pathname;
-const compiler = await loadCompiler(readFileSync(root + "playground/rattle_svm.wasm"));
+const compiler = await loadCompiler(readFileSync(root + "playground/rattle_svm-0.1.0.wasm"));
 const conn = new Connection("https://api.devnet.solana.com", "confirmed");
 const live = {
   unlock: "AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC",
