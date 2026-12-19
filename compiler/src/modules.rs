@@ -404,6 +404,11 @@ impl Resolver<'_> {
             Item::Struct(s) => {
                 let mut s = s.clone();
                 s.name = self.qualified(&s.name);
+                for f in &mut s.fields {
+                    if let FieldTy::Scalar(t) = f.ty {
+                        f.ty = FieldTy::Scalar(r.ty(t, f.pos)?);
+                    }
+                }
                 Item::Struct(s)
             }
             other => other.clone(),

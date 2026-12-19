@@ -333,7 +333,31 @@ fn entrypoint() -> u64 {
 }
 ```
 
-- Fields are integers, `bool` or `[u8; N]`.
+- Fields are integers, `bool`, `[u8; N]`, or a reference to another
+  struct, `&S` or `&mut S` (8 bytes: its address). Reading a reference
+  field gives a reference you can read fields through, so
+  `pair.left.balance` works; writing through a `&S` field is an error, as
+  through any `&S`.
+
+```rust
+use sol::log_u64;
+
+#[repr(C)]
+struct Leaf { value: u64 }
+
+#[repr(C)]
+struct Pair { left: &mut Leaf, right: &Leaf }
+
+fn entrypoint() -> u64 {
+    let pair = Pair::at(0x3_0000_0000);
+    pair.left = Leaf::at(0x3_0000_0100);
+    pair.right = Leaf::at(0x3_0000_0200);
+    pair.left.value = 7;
+    log_u64(pair.left.value, pair.right.value, Pair::SIZE, 0, 0);
+    0
+}
+```
+
 - `S::at(address)` is a `&mut S` over the bytes at `address`, and
   `S::SIZE` is the struct's size in bytes. rattle-svm provides both for every
   struct; in Rust they'd be a small `impl` with an `unsafe` cast. Nothing

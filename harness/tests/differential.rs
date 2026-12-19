@@ -293,7 +293,19 @@ impl Gen {
             return self.rng.pick(&vars).name.clone();
         }
         let off = self.rng.below(9) * 8 + if self.rng.chance(10) { self.rng.below(8) } else { 0 };
-        format!("S{i}::at({HEAP:#x} + {off})")
+        let direct = format!("S{i}::at({HEAP:#x} + {off})");
+        // Through another struct's reference field: stored, then read back
+        // in one block, so the field never holds an address nobody wrote.
+        let holders: Vec<(usize, usize)> = (0..self.structs.len())
+            .flat_map(|j| self.structs[j].iter().enumerate().filter_map(move |(k, f)| matches!(f, Fld::Scalar(Ty::Ref(r)) if *r == i).then_some((j, k))))
+            .collect();
+        if !holders.is_empty() && self.rng.chance(20) {
+            let (j, k) = *self.rng.pick(&holders);
+            let hoff = 96 + self.rng.below(8) * 8;
+            let holder = format!("S{j}::at({HEAP:#x} + {hoff})");
+            return format!("{{ {holder}.f{k} = {direct}; {holder}.f{k} }}");
+        }
+        direct
     }
 
     /// A read of a struct field of type `ty`, if some struct has one.
@@ -342,7 +354,7 @@ impl Gen {
         let (k, t) = *self.rng.pick(&scalars);
         let base = self.struct_ref(i);
         let depth = self.max_depth;
-        if t != Ty::Bool && self.rng.chance(40) {
+        if t != Ty::Bool && !matches!(t, Ty::Ref(_)) && self.rng.chance(40) {
             let op = *self.rng.pick(&["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]);
             let value = self.expr(t, depth, true);
             Some(format!("{base}.f{k} {op} {value};"))
@@ -866,7 +878,10 @@ fn generate(seed: u64) -> String {
         let mut fields = Vec::new();
         let mut text = format!("{}\nstruct S{i} {{\n", if packed { "#[repr(C, packed)]" } else { "#[repr(C)]" });
         for k in 0..1 + g.rng.below(6) {
-            let f = if g.rng.chance(20) {
+            let f = if i > 0 && g.rng.chance(15) {
+                // A reference to an earlier struct.
+                Fld::Scalar(Ty::Ref(g.rng.below(i) as usize))
+            } else if g.rng.chance(20) {
                 Fld::Array(1 + g.rng.below(12))
             } else {
                 Fld::Scalar(*g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]))
@@ -1049,6 +1064,8 @@ fn the_generator_covers_its_constructs() {
         "#[repr(C, packed)]",
         "::at(",
         "::SIZE",
+        ": &mut S0,",
+        "{ S1::at(",
         ": [u8;",
         "mod helpers {",
         "use super::*;",

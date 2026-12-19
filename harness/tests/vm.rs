@@ -325,3 +325,28 @@ fn reads_the_clock() {
     let logs = svm.send_transaction(tx).map(|m| m.logs).map_err(|e| e.meta.logs).unwrap();
     assert!(logs.iter().any(|l| l == "Program log: 0x1e240, 0x0, 0x0, 0x0, 0x0"), "{logs:#?}");
 }
+
+#[test]
+fn struct_fields_hold_references() {
+    let src = "use sol::*;
+#[repr(C)]
+struct Inner { a: u64, b: u8 }
+#[repr(C)]
+struct Outer { flag: u8, inner: &mut Inner, other: &Inner }
+fn entrypoint() -> u64 {
+    let i = Inner::at(0x3_0000_0100);
+    i.a = 41;
+    let o = Outer::at(0x3_0000_0000);
+    o.inner = i;
+    o.other = Inner::at(0x3_0000_0100);
+    o.inner.a += 1;
+    log_u64(o.inner.a, o.other.a, Outer::SIZE, 0, 0);
+    o.other.a - 42
+}";
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap();
+        let r = run(&rattle_svm::elf::write(&out), &[]);
+        assert!(r.ok, "{}", r.err);
+        assert!(r.logs.iter().any(|l| l == "Program log: 0x2a, 0x2a, 0x18, 0x0, 0x0"), "{:?}", r.logs);
+    }
+}

@@ -349,6 +349,18 @@ impl Parser {
     /// A struct field's type: an integer, `bool`, or `[u8; N]`.
     fn field_ty(&mut self) -> Result<FieldTy, Error> {
         let pos = self.pos();
+        // `&S` or `&mut S`: the address of a struct, 8 bytes.
+        if self.eat_punct("&") {
+            let mutable = self.eat_ident("mut");
+            let mut inner = self.ident()?;
+            while self.eat_punct("::") {
+                inner = format!("{inner}::{}", self.ident()?);
+            }
+            if Type::from_name(&inner).is_some() || inner == "str" {
+                return Err(Error::at(pos, format!("a field can't be a `&{inner}`; only a reference to a struct")));
+            }
+            return Ok(FieldTy::Scalar(Type::struct_ref(&inner, mutable)));
+        }
         if self.eat_punct("[") {
             let inner = self.ident()?;
             self.expect_punct(";")?;
@@ -368,7 +380,7 @@ impl Parser {
         let name = self.ident()?;
         match Type::from_name(&name) {
             Some(t) => Ok(FieldTy::Scalar(t)),
-            None => Err(Error::at(pos, format!("a field can't be a `{name}`: use an integer, `bool` or `[u8; N]`"))),
+            None => Err(Error::at(pos, format!("a field can't be a `{name}`: use an integer, `bool`, `[u8; N]` or `&Struct`"))),
         }
     }
 

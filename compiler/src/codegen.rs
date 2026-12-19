@@ -169,6 +169,13 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
                     return Err(Error::at(f.pos, format!("`{}` has two fields named `{}`", st.name, f.name)));
                 }
             }
+            for f in &st.fields {
+                if let FieldTy::Scalar(Type::Struct(name, _)) = f.ty {
+                    if !program.items.iter().any(|i| matches!(i, Item::Struct(s) if s.name == name)) {
+                        return Err(Error::at(f.pos, format!("unknown struct `{name}`")));
+                    }
+                }
+            }
             let layout = st.layout();
             if layout.size > i16::MAX as u64 - 16 {
                 return Err(Error::at(st.pos, format!("`{}` is larger than 32 KiB", st.name)));
@@ -1450,7 +1457,7 @@ impl Gen {
                 self.expr(&combined, Some(vt))?
             }
         };
-        if t != vt {
+        if !vt.accepts(t) {
             return Err(Error::at(pos, format!("`{name}` is `{}` but is given a `{}`", vt.name(), t.name())));
         }
         let slot = self.alloc(2, pos)?;

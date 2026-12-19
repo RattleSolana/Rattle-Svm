@@ -5,6 +5,8 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- A struct field can hold a reference to another struct (`left: &mut Leaf`),
+  read and written like any field; reading it gives a typed reference.
 - The compiler never crashes on broken input. Seeded mutation testing
   (27,000 broken programs) runs in the tests; nesting deeper than 256 levels
   is an error instead of a stack overflow; the WebAssembly build has a 16 MB

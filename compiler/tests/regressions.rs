@@ -209,3 +209,32 @@ fn deep_nesting() {
         rattle_svm::compile(&src).unwrap();
     }
 }
+
+/// A struct field can hold a reference to another struct: reading it gives
+/// a typed reference, a `&mut` can be stored where a `&` is wanted, and
+/// writing through a `&` field is refused.
+#[test]
+fn struct_fields_hold_references() {
+    let src = "use sol::*;
+#[repr(C)]
+struct Inner { a: u64, b: u8 }
+#[repr(C)]
+struct Outer { flag: u8, inner: &mut Inner, other: &Inner }
+fn entrypoint() -> u64 {
+    let i = Inner::at(0x3_0000_0100);
+    i.a = 41;
+    let o = Outer::at(0x3_0000_0000);
+    o.inner = i;
+    o.other = Inner::at(0x3_0000_0100);
+    o.inner.a += 1;
+    log_u64(o.inner.a, o.other.a, Outer::SIZE, 0, 0);
+    o.other.a - 42
+}";
+    let o = compile_and_interpret(src);
+    assert_eq!(o.result, Ok(0));
+    assert_eq!(o.logs, vec!["0x2a, 0x2a, 0x18, 0x0, 0x0".to_string()]);
+    let e = rattle_svm::compile("struct I { a: u64 }\nstruct O { x: &I }\nfn entrypoint() -> u64 { let o = O::at(0x300000000); o.x.a = 1; 0 }").unwrap_err();
+    assert!(e.to_string().contains("needs a `&mut I`"), "{e}");
+    let e = rattle_svm::compile("struct O { x: &Nope }\nfn entrypoint() -> u64 { 0 }").unwrap_err();
+    assert!(e.to_string().contains("unknown struct `Nope`"), "{e}");
+}
