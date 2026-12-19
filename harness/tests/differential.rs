@@ -252,7 +252,82 @@ impl Gen {
                 }
             }
         }
+        // Local arrays aren't values: `arrays` lists them.
+        seen.retain(|v| !v.name.starts_with("arr"));
         seen
+    }
+
+    /// The local arrays in scope (`len` their length), of `ty` if given.
+    fn arrays(&self, ty: Option<Ty>) -> Vec<Var> {
+        self.scopes.iter().flatten().filter(|v| v.name.starts_with("arr") && ty.is_none_or(|t| v.ty == t)).cloned().collect()
+    }
+
+    /// An element of a local array of `ty`, if there is one.
+    fn element(&mut self, ty: Ty) -> Option<String> {
+        let arrays = self.arrays(Some(ty));
+        if arrays.is_empty() {
+            return None;
+        }
+        let a = self.rng.pick(&arrays).clone();
+        let idx = self.index(a.len);
+        Some(format!("{}[{idx}]", a.name))
+    }
+
+    /// `let arrN = [..];`: a local array of a few integers or `bool`s.
+    fn let_array(&mut self) {
+        let depth = self.max_depth.min(3);
+        let ty = self.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::U128, Ty::Bool]);
+        let most = if self.rng.chance(20) { 20 } else { 5 };
+        let n = 1 + self.rng.below(most);
+        let name = self.fresh("arr");
+        let m = if self.rng.chance(70) { "mut " } else { "" };
+        // With the type written, the elements may leave theirs to it.
+        let annotated = self.rng.chance(30);
+        let init = if self.rng.chance(40) {
+            let x = self.expr(ty, depth, annotated);
+            format!("[{x}; {n}]")
+        } else {
+            let xs: Vec<String> = (0..n).map(|i| self.expr(ty, depth, annotated || i > 0)).collect();
+            format!("[{}]", xs.join(", "))
+        };
+        if annotated {
+            self.line(&format!("let {m}{name}: [{}; {n}] = {init};", ty.name()));
+        } else {
+            self.line(&format!("let {m}{name} = {init};"));
+        }
+        self.declare(Var { name, ty, assignable: !m.is_empty(), len: n });
+    }
+
+    /// A write to an element of a local array, or a loop over one.
+    fn array_write(&mut self) {
+        let arrays: Vec<Var> = self.arrays(None).into_iter().filter(|a| a.assignable).collect();
+        if arrays.is_empty() {
+            return self.let_array();
+        }
+        let a = self.rng.pick(&arrays).clone();
+        let depth = self.max_depth.min(3);
+        let op = if a.ty != Ty::Bool && self.rng.chance(40) { *self.rng.pick(&["+=", "-=", "*=", "|=", "^="]) } else { "=" };
+        if self.rng.chance(30) && self.loops < 2 {
+            // Over every element, by its index.
+            let i = self.fresh("i");
+            self.line(&format!("for {i} in 0..{}.len() {{", a.name));
+            self.indent += 1;
+            self.scopes.push(vec![Var { name: i.clone(), ty: Ty::U64, assignable: false, len: 0 }]);
+            self.loops += 1;
+            let value = self.expr(a.ty, depth - 1, true);
+            self.line(&format!("{}[{i}] {op} {value};", a.name));
+            if self.rng.chance(30) {
+                self.log();
+            }
+            self.loops -= 1;
+            self.scopes.pop();
+            self.indent -= 1;
+            self.line("}");
+        } else {
+            let idx = self.index(a.len);
+            let value = self.expr(a.ty, depth, true);
+            self.line(&format!("{}[{idx}] {op} {value};", a.name));
+        }
     }
 
     fn vars_of(&self, ty: Ty) -> Vec<Var> {
@@ -476,6 +551,16 @@ impl Gen {
                         format!("{}({len})", self.builtin("rent_minimum"))
                     }
                 };
+            }
+            if self.rng.chance(15) {
+                if let Some(e) = self.element(ty) {
+                    return e;
+                }
+            }
+            if ty == Ty::U64 && self.rng.chance(5) {
+                if let Some(a) = self.arrays(None).first() {
+                    return format!("{}.len()", a.name);
+                }
             }
             let vars = self.vars_of(ty);
             if !vars.is_empty() && self.rng.chance(65) {
@@ -724,6 +809,11 @@ impl Gen {
                     return e;
                 }
             }
+            if self.rng.chance(15) {
+                if let Some(e) = self.element(Ty::Bool) {
+                    return e;
+                }
+            }
             return if self.rng.chance(50) { "true".into() } else { "false".into() };
         }
         let d = depth - 1;
@@ -841,6 +931,8 @@ impl Gen {
                     self.line(&format!("{} = {value};", v.name));
                 }
             }
+            8 if self.rng.chance(50) => self.let_array(),
+            9 if self.rng.chance(50) => self.array_write(),
             8..=10 => self.log(),
             11 => {
                 let text = *self.rng.pick(&["", "a", "rattle", "sbpf v3", "0123456789abcdef"]);
@@ -1457,6 +1549,10 @@ fn the_generator_covers_its_constructs() {
         "for _ in",
         "..=255 {",
         "..=127 {",
+        "let mut arr",
+        "in 0..arr",
+        "] += ",
+        ": [i64; ",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }

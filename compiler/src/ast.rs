@@ -396,6 +396,10 @@ pub enum ExprKind {
     /// `base.field`, for a reference to a struct.
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
+    /// `[a, b, c]`: an array value, which only a `let` can hold.
+    Array(Vec<Expr>),
+    /// `[value; n]`, `n` a constant expression.
+    Repeat(Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, Type),
     If(Box<Expr>, Block, Option<Box<Expr>>),
     While(Box<Expr>, Block),

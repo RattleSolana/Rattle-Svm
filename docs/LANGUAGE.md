@@ -299,7 +299,7 @@ directory, so a program never carries where it was built.
 | `&S`, `&mut S` | 1 | a reference to a [struct](#structs) `S` in memory: its address |
 | `()` | 0 | no value |
 
-There are no arrays (outside struct fields), tuples or
+There are no tuples or
 references other than `&str`, `&[u8]` and references to structs yet. `T::MAX` and `T::MIN` give an integer type's
 limits.
 
@@ -385,6 +385,50 @@ fn entrypoint() -> u64 {
     let greeting: &str = "hi";
     log(greeting);
     if first_byte(b"Rattle") == 'R' as u8 && greeting.len() == 2 { 0 } else { 1 }
+}
+```
+
+### Local arrays
+
+A `let` can hold a fixed array of integers or `bool`s, all of one type:
+`[a, b, c]`, or `[value; n]` for `n` copies (`n` a constant expression,
+1 to 512). The type can be written, `let a: [u64; 4] = [0; 4];`, and must
+then agree with the value's length. `a[i]` reads an element and, for a
+`let mut` array, `a[i] = v` and `a[i] op= v` write one; an index past the
+end aborts with `index out of bounds`, as in Rust. `a.len()` is the
+length, so `for i in 0..a.len()` visits every element.
+
+```rust
+use sol::log_u64;
+
+fn entrypoint() -> u64 {
+    let prices = [100u64, 250, 75, 300];
+    let mut best = [0u64; 2];
+    for i in 0..prices.len() {
+        if prices[i] > best[1] {
+            best[0] = i;
+            best[1] = prices[i];
+        }
+    }
+    let mut deltas: [i64; 3] = [0; 3];
+    deltas[2] -= 40;
+    log_u64(best[0], best[1], deltas[2] as u64, prices.len(), 0);
+    0
+}
+```
+
+An array lives in its function's stack frame, a word for each element
+(two for a 128-bit integer), so the frame's 4 KiB bounds it. An array is
+not a value: it can't be assigned whole, passed, returned or copied, and
+its name alone is an error; use its elements. Arrays in accounts and
+other memory are [struct](#structs) fields.
+
+```rust,compile_fail
+// error: is an array
+fn entrypoint() -> u64 {
+    let a = [1u64, 2, 3];
+    let b = a;
+    0
 }
 ```
 
@@ -1099,7 +1143,7 @@ Each of these is refused with an error that says so:
 | `for` over anything but a range | `` `for` loops go over a range, `a..b` or `a..=b` `` |
 | enum variants with data | `` enum variants with data aren't supported yet `` |
 | `impl`, traits, generics, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
-| tuples, array and struct values | `` tuples aren't supported yet ``, `` array values .. ``, `` struct values .. `` |
+| tuples, struct values, arrays as values | `` tuples aren't supported yet ``, `` struct values .. ``, `` `a` is an array .. `` |
 | `if let`, `while let`, `?`, loop labels | `` `if let` isn't supported yet `` and the like |
 | `type`, `static`, `unsafe` | `` type aliases aren't supported yet `` and the like |
 | macros such as `println!` | ``macro `println!` is not supported`` |
@@ -1127,7 +1171,7 @@ fn entrypoint() -> u64 {
 ```
 
 Also not supported yet: structs by value (a field can hold a
-reference to one), enum variants with data, arrays outside struct fields,
-tuples, closures, traits, generics, `pub(crate)` and other restricted
+reference to one), enum variants with data, arrays of other than integers
+and `bool`s or passed as values, tuples, closures, traits, generics, `pub(crate)` and other restricted
 visibility, re-exports with `pub use`, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

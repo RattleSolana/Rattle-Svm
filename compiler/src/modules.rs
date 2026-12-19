@@ -537,6 +537,15 @@ impl Resolver<'_> {
                 }
             }
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) => self.expr(x)?,
+            ExprKind::Array(v) => {
+                for a in v {
+                    self.expr(a)?;
+                }
+            }
+            ExprKind::Repeat(a, b) => {
+                self.expr(a)?;
+                self.expr(b)?;
+            }
             ExprKind::Binary(_, a, b) | ExprKind::Assign(a, _, b) | ExprKind::Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;

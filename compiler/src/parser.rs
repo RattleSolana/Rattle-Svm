@@ -924,10 +924,49 @@ impl Parser {
                 self.bump();
                 let mutable = self.eat_ident("mut");
                 let name = self.ident()?;
-                let ty = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+                // `let a: [T; N] = ..`: the element type, and the length,
+                // which must agree with the value's.
+                let mut array_len = None;
+                let ty = if !self.eat_punct(":") {
+                    None
+                } else if self.is_punct("[") {
+                    self.bump();
+                    let t = self.ty()?;
+                    self.expect_punct(";")?;
+                    let n = match self.peek().clone() {
+                        Tok::Int(n, None) => {
+                            self.bump();
+                            n
+                        }
+                        _ => return Err(self.unexpected("the array's length, a number")),
+                    };
+                    self.expect_punct("]")?;
+                    array_len = Some(n);
+                    Some(t)
+                } else {
+                    Some(self.ty()?)
+                };
                 self.expect_punct("=")?;
                 let init = self.expr()?;
                 self.expect_punct(";")?;
+                let given = match &init.kind {
+                    ExprKind::Array(v) => Some(Some(v.len() as u128)),
+                    ExprKind::Repeat(_, n) => Some(match n.kind {
+                        ExprKind::Int(n, _) => Some(n),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                match (array_len, given) {
+                    (Some(want), Some(Some(n))) if want != n => {
+                        return Err(Error::at(init.pos, format!("`{name}` is declared with {want} elements but is given {n}")));
+                    }
+                    (Some(_), None) => return Err(Error::at(init.pos, format!("`{name}` is declared as an array but is given something else"))),
+                    (None, Some(_)) if ty.is_some() => {
+                        return Err(Error::at(init.pos, format!("`{name}` is declared as one value but is given an array")).help("declare it `[T; N]`"))
+                    }
+                    _ => {}
+                }
                 stmts.push(Stmt::Let { name, mutable, ty, init, pos: lpos });
                 continue;
             }
@@ -1154,6 +1193,28 @@ impl Parser {
             Tok::Str(s) => {
                 self.bump();
                 Ok(Expr { kind: ExprKind::Str(s), pos })
+            }
+            Tok::Punct("[") => {
+                // `[a, b, c]` or `[value; n]`.
+                self.bump();
+                if self.is_punct("]") {
+                    return Err(Error::at(pos, "an array needs at least one element"));
+                }
+                let first = self.expr()?;
+                if self.eat_punct(";") {
+                    let n = self.expr()?;
+                    self.expect_punct("]")?;
+                    return Ok(Expr { kind: ExprKind::Repeat(Box::new(first), Box::new(n)), pos });
+                }
+                let mut elems = vec![first];
+                while self.eat_punct(",") {
+                    if self.is_punct("]") {
+                        break;
+                    }
+                    elems.push(self.expr()?);
+                }
+                self.expect_punct("]")?;
+                Ok(Expr { kind: ExprKind::Array(elems), pos })
             }
             Tok::Punct("(") => {
                 self.bump();
@@ -1533,7 +1594,6 @@ impl Parser {
     fn no_expression(&self, pos: Pos) -> Error {
         match self.peek() {
             Tok::Punct("|" | "||") => Error::at(pos, "closures aren't supported yet").help("write a function"),
-            Tok::Punct("[") => Error::at(pos, "array values aren't supported yet").help("an array lives in a struct field, `[u64; N]`, read and written by element"),
             Tok::Other('\'') | Tok::Punct("'") => Error::at(pos, "loop labels aren't supported yet").help("`break` and `continue` apply to the innermost loop"),
             Tok::Ident(w) if w == "unsafe" => Error::at(pos, "`unsafe` isn't needed in Rattle").help("`S::at`, `load_*` and `store_*` reach memory directly"),
             Tok::Ident(w) if w == "if" || w == "while" => Error::at(pos, format!("`{w} let` isn't supported yet")).help("use `match`, or compare the value"),

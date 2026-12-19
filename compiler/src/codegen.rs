@@ -129,8 +129,12 @@ enum Fixup {
 #[derive(Clone)]
 struct Local {
     slot: usize,
+    /// The value's type; for an array, its elements'.
     ty: Type,
     mutable: bool,
+    /// For a local array, its length: element `i` is in the slots from
+    /// `slot + i * ty.words()`.
+    array: Option<u64>,
 }
 
 struct Signature {
@@ -376,7 +380,11 @@ fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit_expr(a, f);
             visit_expr(b, f);
         }
-        ExprKind::Call(_, args) => args.iter().for_each(|a| visit_expr(a, f)),
+        ExprKind::Call(_, args) | ExprKind::Array(args) => args.iter().for_each(|a| visit_expr(a, f)),
+        ExprKind::Repeat(a, b) => {
+            visit_expr(a, f);
+            visit_expr(b, f);
+        }
         ExprKind::MethodCall(r, _, args) => {
             visit_expr(r, f);
             args.iter().for_each(|a| visit_expr(a, f));
@@ -628,7 +636,7 @@ impl Gen {
                 }
                 word += 1;
             }
-            self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false });
+            self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false, array: None });
         }
         let ty = self.block(&f.body, Some(f.ret))?;
         if !f.ret.accepts(ty) && ty != Type::Unit {
@@ -664,6 +672,9 @@ impl Gen {
 
     fn stmt(&mut self, s: &Stmt) -> Result<(), Error> {
         match s {
+            Stmt::Let { name, mutable, ty, init, pos } if matches!(init.kind, ExprKind::Array(_) | ExprKind::Repeat(..)) => {
+                self.let_array(name, *mutable, *ty, init, *pos)?;
+            }
             Stmt::Let { name, mutable, ty, init, pos } => {
                 if let Some(want) = ty {
                     self.known_type(*want, *pos)?;
@@ -680,7 +691,7 @@ impl Gen {
                 }
                 let slot = self.alloc(t.words(), *pos)?;
                 self.store_value(slot, t);
-                self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot, ty: t, mutable: *mutable });
+                self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot, ty: t, mutable: *mutable, array: None });
             }
             Stmt::Expr(e) => {
                 self.expr(e, None)?;
@@ -738,7 +749,7 @@ impl Gen {
                 "unsigned_abs" => self.type_of(recv).map(unsigned_of),
                 _ => self.type_of(recv),
             },
-            ExprKind::Index(base, _) => Some(self.array_field(base).map_or(Type::U8, |a| a.0)),
+            ExprKind::Index(base, _) => Some(self.array_field(base).or_else(|| self.local_array(base).map(|a| (a.0, a.1))).map_or(Type::U8, |a| a.0)),
             ExprKind::Cast(_, t) => Some(*t),
             ExprKind::If(_, then, _) => match &then.tail {
                 Some(t) => self.type_of(t),
@@ -777,6 +788,9 @@ impl Gen {
             ExprKind::Path(path) => {
                 if path.len() == 1 {
                     if let Some(l) = self.lookup(&path[0]).cloned() {
+                        if let Some(n) = l.array {
+                            return Err(Error::at(pos, format!("`{}` is an array, `[{}; {n}]`; use its elements, `{0}[i]`", path[0], l.ty.name())));
+                        }
                         self.load_value(l.slot, l.ty);
                         return Ok(l.ty);
                     }
@@ -805,6 +819,16 @@ impl Gen {
             ExprKind::Call(path, args) => self.call(path, args, pos),
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
             ExprKind::Field(base, name) => self.read_field(base, name, pos),
+            ExprKind::Array(_) | ExprKind::Repeat(..) => Err(Error::at(pos, "an array value can only start a `let`: `let a = [0u64; 4];`")),
+            ExprKind::Index(base, idx) if self.local_array(base).is_some() => {
+                let (t, n, slot, _) = self.local_array(base).unwrap();
+                self.local_element(slot, t, n, idx, pos)?;
+                if t.is_wide() {
+                    self.emit(sbpf::LDXDW, R1, R0, -8, 0);
+                }
+                self.emit(sbpf::LDXDW, R0, R0, 0, 0);
+                Ok(t)
+            }
             ExprKind::Index(base, idx) if self.array_field(base).is_some() => {
                 let (t, slot) = self.element_address(base, idx, pos)?;
                 match t {
@@ -1334,6 +1358,33 @@ impl Gen {
             return self.write_field(place, base, name, op, value, pos);
         }
         if let ExprKind::Index(array, idx) = &place.kind {
+            if let Some((vt, n, slot, mutable)) = self.local_array(array) {
+                let ExprKind::Path(p) = &array.kind else { unreachable!("a local") };
+                if !mutable {
+                    return Err(Error::at(pos, format!("`{}` is not `mut`", p[0])).help(format!("declare it `let mut {}`", p[0])));
+                }
+                let t = match op {
+                    None => self.expr(value, Some(vt))?,
+                    Some(op) => {
+                        let combined = Expr { kind: ExprKind::Binary(op, Box::new(place.clone()), Box::new(value.clone())), pos };
+                        self.expr(&combined, Some(vt))?
+                    }
+                };
+                if !vt.accepts(t) {
+                    return Err(Error::at(pos, format!("`{}` holds `{}`s but is given a `{}`", p[0], vt.name(), t.name())));
+                }
+                let tmp = self.alloc(2, pos)?;
+                self.store_value(tmp, vt);
+                self.local_element(slot, vt, n, idx, pos)?;
+                self.load(R3, tmp);
+                self.emit(sbpf::STXDW, R0, R3, 0, 0);
+                if vt.is_wide() {
+                    self.load(R4, tmp + 1);
+                    self.emit(sbpf::STXDW, R0, R4, -8, 0);
+                }
+                self.next_slot = tmp;
+                return Ok(Type::Unit);
+            }
             return self.write_element(place, array, idx, op, value, pos);
         }
         let ExprKind::Path(path) = &place.kind else {
@@ -1346,6 +1397,9 @@ impl Gen {
                 return Err(Error::at(pos, format!("unknown variable `{}`", path.join("::"))).maybe_help(help));
             }
         };
+        if local.array.is_some() {
+            return Err(Error::at(pos, format!("`{}` is an array; assign its elements, `{0}[i] = ..`", path[0])));
+        }
         if !local.mutable {
             return Err(Error::at(pos, format!("`{}` is not `mut`", path[0]))
                 .help(format!("declare it `let mut {}` to change it (a parameter: copy it with `let mut {0} = {0};`)", path[0])));
@@ -1476,7 +1530,7 @@ impl Gen {
                     self.store(slot + w, R1 + word as Reg);
                     word += 1;
                 }
-                self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false });
+                self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false, array: None });
             }
             self.block(&f.body, Some(f.ret))
         })();
@@ -1651,6 +1705,11 @@ impl Gen {
                 }
                 Ok(Type::U64)
             }
+            "len" if args.is_empty() && self.local_array(recv).is_some() => {
+                let n = self.local_array(recv).unwrap().1;
+                self.load_imm(R0, n);
+                Ok(Type::U64)
+            }
             "len" if args.is_empty() && self.array_field(recv).is_some() => {
                 let (_, n) = self.array_field(recv).unwrap();
                 self.load_imm(R0, n);
@@ -1781,6 +1840,97 @@ impl Gen {
             }
         }
         Ok(ft.value_type())
+    }
+
+    /// For a local array's name: its element type, length, first slot
+    /// and whether it is `mut`.
+    fn local_array(&self, e: &Expr) -> Option<(Type, u64, usize, bool)> {
+        let ExprKind::Path(p) = &e.kind else { return None };
+        let l = if p.len() == 1 { self.lookup(&p[0])? } else { return None };
+        Some((l.ty, l.array?, l.slot, l.mutable))
+    }
+
+    /// Leaves in r0 the address of a local array's element `idx` (its low
+    /// word; a high word is 8 bytes below), after checking the index.
+    fn local_element(&mut self, slot: usize, t: Type, n: u64, idx: &Expr, pos: Pos) -> Result<(), Error> {
+        let it = self.expr(idx, Some(Type::U64))?;
+        if it != Type::U64 {
+            return Err(Error::at(idx.pos, "an index must be a `usize`"));
+        }
+        self.load_imm(R2, n);
+        self.check(sbpf::JGT_X, R2, R0, 0, pos, "index out of bounds");
+        self.emit(sbpf::LSH64_K, R0, 0, 0, if t.is_wide() { 4 } else { 3 });
+        self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
+        self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(slot) as i32);
+        self.emit(sbpf::SUB64_X, R1, R0, 0, 0);
+        self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+        Ok(())
+    }
+
+    /// `let a = [x, y, z];` or `let a = [x; n];`: the elements in slots of
+    /// this frame, each a word (two for a 128-bit integer).
+    fn let_array(&mut self, name: &str, mutable: bool, ty: Option<Type>, init: &Expr, pos: Pos) -> Result<(), Error> {
+        if let Some(t) = ty {
+            self.known_type(t, pos)?;
+        }
+        let first = match &init.kind {
+            ExprKind::Array(v) => &v[0],
+            ExprKind::Repeat(x, _) => x,
+            _ => unreachable!("an array"),
+        };
+        let want = ty.or_else(|| match &init.kind {
+            ExprKind::Array(v) => v.iter().find_map(|e| self.type_of(e)),
+            _ => None,
+        });
+        let t = self.expr(first, want)?;
+        if !(t.is_int() || t == Type::Bool) || want.is_some_and(|w| !w.accepts(t)) {
+            return Err(Error::at(first.pos, format!("an array holds integers or `bool`s, all of one type; this is a `{}`", t.name())));
+        }
+        let w = t.words() as u64;
+        match &init.kind {
+            ExprKind::Array(v) => {
+                let slot = self.alloc(v.len() * w as usize, pos)?;
+                self.store_value(slot, t);
+                for (i, e) in v.iter().enumerate().skip(1) {
+                    let u = self.expr(e, Some(t))?;
+                    if !t.accepts(u) {
+                        return Err(Error::at(e.pos, format!("`{name}` holds `{}`s but is given a `{}`", t.name(), u.name())));
+                    }
+                    self.store_value(slot + i * w as usize, t);
+                }
+                self.scopes.last_mut().unwrap().insert(name.to_string(), Local { slot, ty: t, mutable, array: Some(v.len() as u64) });
+            }
+            ExprKind::Repeat(_, count) => {
+                let n = const_eval(count, &self.consts, Type::U64)?;
+                if n == 0 || n > 512 {
+                    return Err(Error::at(count.pos, "an array has 1 to 512 elements, and must fit the 4 KiB stack frame"));
+                }
+                let n = n as u64;
+                let slot = self.alloc((n * w) as usize, pos)?;
+                if n <= 8 {
+                    for i in 0..n {
+                        self.store_value(slot + (i * w) as usize, t);
+                    }
+                } else {
+                    // A loop down the slots, `r2` the element, `r3` the count.
+                    self.emit(sbpf::MOV64_X, R2, R10, 0, 0);
+                    self.emit(sbpf::ADD64_K, R2, 0, 0, Self::slot_off(slot) as i32);
+                    self.load_imm(R3, n);
+                    let top = self.new_label();
+                    self.place(top);
+                    self.emit(sbpf::STXDW, R2, R0, 0, 0);
+                    if w == 2 {
+                        self.emit(sbpf::STXDW, R2, R1, -8, 0);
+                    }
+                    self.emit(sbpf::SUB64_K, R2, 0, 0, 8 * w as i32);
+                    self.emit(sbpf::SUB64_K, R3, 0, 0, 1);
+                    self.jump(sbpf::JNE_K, R3, 0, 0, top);
+                }
+                self.scopes.last_mut().unwrap().insert(name.to_string(), Local { slot, ty: t, mutable, array: Some(n) });
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 
     /// For `s.f` where `f` is an array field (`[u8; N]` or `[T; N]`), its
@@ -2647,7 +2797,8 @@ fn breaks(b: &Block) -> bool {
             ExprKind::Loop(_) | ExprKind::While(..) => false,
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => expr(x),
             ExprKind::Binary(_, l, r) | ExprKind::Assign(l, _, r) | ExprKind::Index(l, r) => expr(l) || expr(r),
-            ExprKind::Call(_, args) => args.iter().any(expr),
+            ExprKind::Call(_, args) | ExprKind::Array(args) => args.iter().any(expr),
+            ExprKind::Repeat(x, _) => expr(x),
             ExprKind::MethodCall(recv, _, args) => expr(recv) || args.iter().any(expr),
             ExprKind::If(c, then, els) => expr(c) || breaks(then) || els.as_deref().is_some_and(expr),
             ExprKind::Block(b) => breaks(b),

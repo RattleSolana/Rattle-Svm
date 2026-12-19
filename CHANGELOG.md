@@ -92,6 +92,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   the instructions that use the struct (a compile error otherwise).
 
 ### Compiler
+- Local fixed arrays: `let a = [0u64; 4];`, `let b = [x, y, z];`, `let c:
+  [i64; 3] = ..`, of integers or `bool`s, read and written by
+  bounds-checked index (`a[i] += 1`), with `a.len()` for `for i in
+  0..a.len()`. They live in the stack frame. The interpreter and the
+  differential generator cover them.
 - Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with
   Rust's debug semantics: `+ - *` abort on overflow, `/` truncates toward
   zero, `MIN / -1` and `MIN % -1` abort, `>>` is arithmetic, negative or

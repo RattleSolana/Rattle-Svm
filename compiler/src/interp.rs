@@ -152,13 +152,15 @@ enum V {
     Bytes(Vec<u8>, Type),
     /// A `&[u8]` over memory: an address and a length (an array field).
     Mem(u64, u64),
+    /// A local array: its elements and their type.
+    Array(Vec<V>, Type),
     Unit,
 }
 
 impl V {
     fn ty(&self) -> Type {
         match self {
-            V::Int(_, t) | V::Bytes(_, t) => *t,
+            V::Int(_, t) | V::Bytes(_, t) | V::Array(_, t) => *t,
             V::Mem(..) => Type::Bytes,
             V::Bool(_) => Type::Bool,
             V::Unit => Type::Unit,
@@ -362,8 +364,14 @@ impl<'a> Machine<'a> {
                     Some((_, FieldTy::Array(t, _))) => Some(t),
                     _ => Some(Type::U8),
                 },
-                _ => Some(Type::U8),
+                // A local array's elements, or a string's bytes.
+                _ => match self.type_in(base, locals) {
+                    Some(t) if t.is_int() || t == Type::Bool => Some(t),
+                    _ => Some(Type::U8),
+                },
             },
+            ExprKind::Array(v) => v.iter().find_map(|x| self.type_in(x, locals)),
+            ExprKind::Repeat(x, _) => self.type_in(x, locals),
             ExprKind::Cast(_, t) => Some(*t),
             ExprKind::If(_, then, _) => self.block_type(then, locals),
             ExprKind::Block(b) => self.block_type(b, locals),
@@ -460,6 +468,30 @@ impl<'a> Machine<'a> {
                 self.write(at, &bytes)?;
                 Ok(V::Unit)
             }
+            ExprKind::Assign(place, op, value) if matches!(&place.kind, ExprKind::Index(a, _) if self.local_array(a).is_some()) => {
+                let ExprKind::Index(array, idx) = &place.kind else { unreachable!() };
+                let ExprKind::Path(p) = &array.kind else { unreachable!() };
+                let vt = self.local_array(array).unwrap().1;
+                let new = match op {
+                    None => self.expr(value, Some(vt))?,
+                    Some(op) => {
+                        let combined = Expr { kind: ExprKind::Binary(*op, place.clone(), value.clone()), pos };
+                        self.expr(&combined, Some(vt))?
+                    }
+                };
+                let i = self.expr(idx, Some(Type::U64))?.word();
+                let n = self.local_array(array).unwrap().0;
+                if i >= n {
+                    return Err(self.panic(pos, "index out of bounds"));
+                }
+                for scope in self.scopes.iter_mut().rev() {
+                    if let Some((V::Array(items, _), _)) = scope.get_mut(&p[0]) {
+                        items[i as usize] = new;
+                        break;
+                    }
+                }
+                Ok(V::Unit)
+            }
             ExprKind::Assign(place, op, value) if matches!(place.kind, ExprKind::Index(..)) => {
                 let ExprKind::Index(array, idx) = &place.kind else { unreachable!() };
                 let ExprKind::Field(base, name) = &array.kind else { return unsupported("assignment to a non-field element") };
@@ -498,6 +530,30 @@ impl<'a> Machine<'a> {
             }
             ExprKind::Call(path, args) => self.call(path, args, pos),
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
+            ExprKind::Index(base, idx) if self.local_array(base).is_some() => {
+                let i = self.expr(idx, Some(Type::U64))?.word();
+                let Some((V::Array(items, _), _)) = self.lookup_path(base) else { unreachable!() };
+                match items.get(i as usize) {
+                    Some(v) => Ok(v.clone()),
+                    None => Err(self.panic(pos, "index out of bounds")),
+                }
+            }
+            ExprKind::Array(v) => {
+                let want = expected.or_else(|| v.iter().find_map(|x| self.type_of(x)));
+                let first = self.expr(&v[0], want)?;
+                let t = first.ty();
+                let mut items = vec![first];
+                for x in &v[1..] {
+                    items.push(self.expr(x, Some(t))?);
+                }
+                Ok(V::Array(items, t))
+            }
+            ExprKind::Repeat(x, n) => {
+                let v = self.expr(x, expected)?;
+                let Ok(n) = crate::codegen::const_eval(n, &self.consts, Type::U64) else { return unsupported("an array length") };
+                let t = v.ty();
+                Ok(V::Array(vec![v; n as usize], t))
+            }
             ExprKind::Index(base, idx) if self.array_field(base).is_some() => {
                 let (at, t) = self.element_address(base, idx, pos)?;
                 self.load_value(at, t)
@@ -689,8 +745,24 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// A local array's length and element type, for its name.
+    fn local_array(&self, e: &Expr) -> Option<(u64, Type)> {
+        match self.lookup_path(e)? {
+            (V::Array(items, t), _) => Some((items.len() as u64, *t)),
+            _ => None,
+        }
+    }
+
+    fn lookup_path(&self, e: &Expr) -> Option<&(V, bool)> {
+        match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => self.lookup(&p[0]),
+            _ => None,
+        }
+    }
+
     fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>, pos: crate::error::Pos) -> R {
         match name {
+            "len" if self.local_array(recv).is_some() => Ok(V::Int(self.local_array(recv).unwrap().0 as u128, Type::U64)),
             "abs" | "unsigned_abs" if args.is_empty() => {
                 let want = self.type_of(recv).or(expected.filter(|_| name == "abs"));
                 let V::Int(a, t) = self.expr(recv, want)? else { return unsupported("abs of a non-integer") };
