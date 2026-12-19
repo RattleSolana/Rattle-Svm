@@ -10,6 +10,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   example and the programs in the tests are formatted; formatting is
   idempotent and keeps the compiled bytes (tested, also from badly laid
   out copies).
+- `rattle-svm lsp`: a language server over standard input and output:
+  diagnostics, hover (signatures, struct layouts with offsets), go to
+  definition, document symbols and completion. Written without new
+  dependencies; tested by driving the binary over stdio.
 
 ## [0.3.0] - 2026-12-19
 

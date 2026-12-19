@@ -9,6 +9,7 @@ fn usage() -> ExitCode {
     eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
     eprintln!("       rattle-svm annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     eprintln!("       rattle-svm fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
+    eprintln!("       rattle-svm lsp                         a language server, on standard input and output");
     ExitCode::from(2)
 }
 
@@ -28,6 +29,10 @@ fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("annotate") {
         return annotate(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("lsp") {
+        let code = rattle_svm::lsp::serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock());
+        return ExitCode::from(code as u8);
     }
     if args.first().map(String::as_str) == Some("fmt") {
         return fmt(&args[1..]);

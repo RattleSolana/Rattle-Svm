@@ -13,6 +13,8 @@ pub mod fmt;
 pub mod interp;
 pub mod error;
 pub mod lexer;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lsp;
 pub mod modules;
 pub mod optimize;
 pub mod parser;

@@ -1380,6 +1380,23 @@ x                                     x
 }                                 }
 ```
 
+### A language server
+
+`rattle-svm lsp` is a language server on standard input and output (the
+Language Server Protocol 3.17, the parts an editor needs most), for
+editors to start. It keeps each open file's text, whole, and offers:
+
+| Request | Gives |
+|---|---|
+| diagnostics | on opening and on every change, the compile errors (up to 10), each at its token; an error in a module's file at the `mod` that loads it |
+| hover | a function's signature and doc comment, a constant's declaration, a variable's `let` or parameter, a struct's layout (each field's offset, size and type), a field's type and offset |
+| go to definition | functions, structs, constants, enums and their variants, modules (their file), fields, variables |
+| document symbols | the file's items, nested: a struct's fields, an enum's variants, a module's items |
+| completion | attributes after `#[`, a value's fields after `.` (its struct's, when its declaration names one), a module's or enum's items after `::`, and otherwise keywords, types, builtins and the program's names |
+
+Files that a program loads with `mod` are read from the editor when open
+there, else from disk.
+
 ## Limits
 
 - At most 32 words of arguments per function and per call.
