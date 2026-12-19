@@ -188,6 +188,10 @@ struct Func {
     name: String,
     params: Vec<Ty>,
     ret: Ty,
+    /// Whether it can log a reference's address or store a reference: a
+    /// struct value's, whose address the VM and the interpreter don't
+    /// share, mustn't reach it.
+    escapes: bool,
 }
 
 /// A function returning a tuple: its name, parameters and elements.
@@ -234,6 +238,14 @@ struct Gen {
     call_prefix: &'static str,
     /// The enums `K0`, `K1`, ..: their variants' names.
     enums: Vec<Vec<String>>,
+    /// Per struct: whether it fits a struct value, and whether a literal
+    /// can give every field.
+    values: Vec<bool>,
+    literal: Vec<bool>,
+    /// The struct values in scope: name, struct, `mut`.
+    vlocals: Vec<(String, usize, bool)>,
+    /// Whether the function being made lets a reference escape (`Func`).
+    escapes: bool,
 }
 
 impl Gen {
@@ -700,6 +712,9 @@ impl Gen {
     /// An assignment to `place`, of type `t`, sometimes compound.
     fn assign(&mut self, place: &str, t: Ty) -> String {
         let depth = self.max_depth;
+        if matches!(t, Ty::Ref(_)) {
+            self.escapes = true;
+        }
         if t != Ty::Bool && !matches!(t, Ty::Ref(_)) && self.rng.chance(40) {
             let op = *self.rng.pick(&["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]);
             let value = self.ticked(t, depth);
@@ -979,6 +994,7 @@ impl Gen {
                 }
                 let i = *self.rng.pick(&callable);
                 let params = self.funcs[i].params.clone();
+                self.escapes |= self.funcs[i].escapes;
                 let args: Vec<String> = params.iter().map(|&p| self.expr(p, d, true)).collect();
                 format!("{}{}({})", self.call_prefix, self.funcs[i].name, args.join(", "))
             }
@@ -1159,6 +1175,7 @@ impl Gen {
                 }
                 let i = *self.rng.pick(&callable);
                 let params = self.funcs[i].params.clone();
+                self.escapes |= self.funcs[i].escapes;
                 let args: Vec<String> = params.iter().map(|&p| self.expr(p, d, true)).collect();
                 format!("{}{}({})", self.call_prefix, self.funcs[i].name, args.join(", "))
             }
@@ -1174,6 +1191,9 @@ impl Gen {
             let ints: Vec<&Var> = vars.iter().filter(|v| v.ty != Ty::Str && v.ty != Ty::Bytes).collect();
             let arg = if !ints.is_empty() && self.rng.chance(60) {
                 let v = (*self.rng.pick(&ints)).clone();
+                if matches!(v.ty, Ty::Ref(_)) {
+                    self.escapes = true;
+                }
                 if v.ty == Ty::U64 { v.name } else { format!("{} as u64", v.name) }
             } else {
                 let ty = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool]);
@@ -1281,6 +1301,7 @@ impl Gen {
                 let what = if self.rng.chance(50) { "break" } else { "continue" };
                 self.line(&format!("if {c} {{ {what}; }}"));
             }
+            17 if self.rng.chance(40) && self.values.iter().any(|v| *v) => self.value_block(),
             17 if self.rng.chance(50) && !self.structs.is_empty() => {
                 if self.rng.chance(30) {
                     // A reference in a variable, for later reads and writes.
@@ -1341,6 +1362,7 @@ impl Gen {
                 }
                 let i = *self.rng.pick(&callable);
                 let params = self.funcs[i].params.clone();
+                self.escapes |= self.funcs[i].escapes;
                 let args: Vec<String> = params.iter().map(|&p| self.expr(p, 2, true)).collect();
                 let call = format!("{}{}({})", self.call_prefix, self.funcs[i].name, args.join(", "));
                 if self.rng.chance(50) {
@@ -1654,6 +1676,10 @@ fn generate(seed: u64) -> String {
         in_module: false,
         call_prefix: "",
         enums: Vec::new(),
+        values: Vec::new(),
+        literal: Vec::new(),
+        vlocals: Vec::new(),
+        escapes: false,
     };
     let _ = writeln!(g.out, "// differential case {seed}");
     g.qualified = g.rng.chance(30);
@@ -1724,6 +1750,26 @@ fn generate(seed: u64) -> String {
         }
         g.structs.push(fields);
     }
+    // Which structs fit a value (at most 256 bytes: a bound on each
+    // field's size and padding), and which a literal can give whole.
+    let mut bound: Vec<u64> = Vec::new();
+    for i in 0..g.structs.len() {
+        let b: u64 = g.structs[i].iter().map(|f| 16 + match *f {
+            Fld::Scalar(_) => 16,
+            Fld::Array(_, n) | Fld::List(_, n) => 16 + 16 * n,
+            Fld::Embed(j) => bound[j],
+            Fld::Structs(j, n) | Fld::Lists(j, n) => 16 + n * bound[j],
+        }).sum();
+        bound.push(b);
+        g.values.push(b <= 256);
+        let lit = g.structs[i].iter().all(|f| match *f {
+            Fld::Scalar(Ty::Ref(_)) => false,
+            Fld::Scalar(_) => true,
+            Fld::Embed(j) => g.literal[j],
+            _ => false,
+        });
+        g.literal.push(lit);
+    }
     let helpers = g.rng.below(4);
     // Sometimes the helpers live in a module, which sees the root's items
     // through `use super::*`.
@@ -1756,10 +1802,12 @@ fn generate(seed: u64) -> String {
         let ret = g.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]);
         let name = format!("f{i}");
         let fuel = 1 + g.rng.below(6) as usize;
+        g.escapes = false;
         g.function(&name, &params, ret, fuel);
         // Declared after its body, so functions only call earlier ones and
         // no call recurses.
-        g.funcs.push(Func { name, params, ret });
+        let escapes = g.escapes;
+        g.funcs.push(Func { name, params, ret, escapes });
     }
     if g.in_module {
         g.indent = 0;
@@ -1771,6 +1819,11 @@ fn generate(seed: u64) -> String {
         }
         g.in_module = false;
     }
+    for i in 0..g.structs.len() {
+        if g.values[i] {
+            value_fn(&mut g, i);
+        }
+    }
     let log = g.builtin("log_u64");
     g.out.push_str(&format!("fn tick(k: u64, v: u64) -> u64 {{\n    {log}(k, v, 0, 0, 0);\n    v\n}}\n\n"));
     for i in 0..g.rng.below(3) {
@@ -1780,6 +1833,208 @@ fn generate(seed: u64) -> String {
     g.entry = true;
     g.function("entrypoint", &[], Ty::U64, fuel);
     g.out
+}
+
+/// `fn vI(mut a: SI, n: u64, b: &mut SI) -> SI`: changes its copy, and
+/// returns it, a copy of `*b`, or a value made in its own frame.
+fn value_fn(g: &mut Gen, i: usize) {
+    let fields = g.structs[i].clone();
+    let mut body = Vec::new();
+    for (k, f) in fields.iter().enumerate() {
+        match *f {
+            Fld::Scalar(Ty::Bool) => body.push(format!("a.f{k} = !a.f{k};")),
+            Fld::Scalar(Ty::Ref(_)) => {}
+            Fld::Scalar(t) => body.push(format!("a.f{k} = a.f{k} ^ (n as {});", t.name())),
+            Fld::Embed(_) if g.rng.chance(50) => body.push(format!("a.f{k} = b.f{k};")),
+            _ => {}
+        }
+    }
+    let k = g.rng.below(fields.len() as u64);
+    let made = match fields[k as usize] {
+        Fld::Scalar(t) if t != Ty::Bool && !matches!(t, Ty::Ref(_)) => format!("c.f{k} = a.f{k} | (n as {});", t.name()),
+        _ => String::new(),
+    };
+    let returns = if g.rng.chance(50) { format!("return *b;") } else { format!("return a;") };
+    g.out.push_str(&format!(
+        "fn v{i}(mut a: S{i}, n: u64, b: &mut S{i}) -> S{i} {{\n    {}\n    if n % 3 == 1 {{\n        {returns}\n    }}\n    if n % 3 == 2 {{\n        let mut c = S{i}::zeroed();\n        {made}\n        return c;\n    }}\n    a\n}}\n\n",
+        body.join("\n    ")
+    ));
+}
+
+impl Gen {
+    /// A `SI` value: a literal, `zeroed`, a copy through `*`, of a value in
+    /// scope or of a field holding one, a helper's, or a branch's.
+    fn value(&mut self, i: usize, depth: u32) -> String {
+        let mut opts = vec![1, 2];
+        if self.literal[i] {
+            opts.extend([0, 0, 0]);
+        }
+        let locals: Vec<String> = self.vlocals.iter().filter(|v| v.1 == i).map(|v| v.0.clone()).collect();
+        if !locals.is_empty() {
+            opts.extend([3, 3]);
+        }
+        let holders: Vec<(usize, usize)> = (0..self.structs.len())
+            .flat_map(|j| self.structs[j].iter().enumerate().filter_map(move |(k, f)| matches!(f, Fld::Embed(e) if *e == i).then_some((j, k))))
+            .collect();
+        if !holders.is_empty() {
+            opts.push(4);
+        }
+        if depth < 2 {
+            opts.extend([5, 6]);
+        }
+        match *self.rng.pick(&opts) {
+            0 => {
+                let fields = self.structs[i].clone();
+                let mut ks: Vec<usize> = (0..fields.len()).collect();
+                if self.rng.chance(50) {
+                    ks.reverse();
+                }
+                let parts: Vec<String> = ks
+                    .into_iter()
+                    .map(|k| {
+                        let v = match fields[k] {
+                            Fld::Scalar(t) => self.expr(t, 2, true),
+                            Fld::Embed(j) => self.value(j, depth + 1),
+                            _ => unreachable!(),
+                        };
+                        format!("f{k}: {v}")
+                    })
+                    .collect();
+                format!("S{i} {{ {} }}", parts.join(", "))
+            }
+            1 => format!("S{i}::zeroed()"),
+            2 => format!("*({})", self.struct_ref(i)),
+            3 => self.rng.pick(&locals).clone(),
+            4 => {
+                let (j, k) = *self.rng.pick(&holders);
+                let outer: Vec<String> = self.vlocals.iter().filter(|v| v.1 == j).map(|v| v.0.clone()).collect();
+                // Taken in place by a `let` or an assignment; read with `*`
+                // anywhere.
+                let star = if depth > 0 || self.rng.chance(30) { "*" } else { "" };
+                if !outer.is_empty() && self.rng.chance(50) {
+                    format!("{star}{}.f{k}", self.rng.pick(&outer))
+                } else {
+                    format!("{star}{}.f{k}", self.struct_ref(j))
+                }
+            }
+            5 => {
+                let a = self.value(i, depth + 1);
+                let n = self.expr(Ty::U64, 1, true);
+                let b = self.struct_ref(i);
+                format!("v{i}({a}, {n}, {b})")
+            }
+            _ => {
+                let c = self.bool_expr(1);
+                let a = self.value(i, depth + 1);
+                let b = self.value(i, depth + 1);
+                format!("if {c} {{ {a} }} else {{ {b} }}")
+            }
+        }
+    }
+
+    /// A block with a struct value in it: changed, copied, passed, read,
+    /// and copied back out to the heap.
+    fn value_block(&mut self) {
+        let is: Vec<usize> = (0..self.structs.len()).filter(|&i| self.values[i]).collect();
+        let i = *self.rng.pick(&is);
+        self.line("{");
+        self.indent += 1;
+        self.scopes.push(Vec::new());
+        let mark = self.vlocals.len();
+        let name = self.fresh("w");
+        let m = self.rng.chance(75);
+        let init = self.value(i, 0);
+        // Unannotated, `r.f` holding a struct in place is a reference to
+        // it: only what is surely a value goes without.
+        let surely = init.starts_with(&format!("S{i} {{")) || init.starts_with(&format!("S{i}::zeroed")) || init.starts_with('*') || init.starts_with('v');
+        let annotated = self.rng.chance(60) || !surely;
+        let ty = if annotated { format!(": S{i}") } else { String::new() };
+        self.line(&format!("let {}{name}{ty} = {init};", if m { "mut " } else { "" }));
+        self.vlocals.push((name.clone(), i, m));
+        for _ in 0..1 + self.rng.below(5) {
+            match self.rng.below(9) {
+                0 | 1 if m => {
+                    let w = self.write_in(i, 0).replace("@B", &name);
+                    self.line(&w);
+                }
+                2 if m => {
+                    let v = self.value(i, 0);
+                    self.line(&format!("{name} = {v};"));
+                }
+                3 => {
+                    let r = self.struct_ref(i);
+                    let v = if self.rng.chance(70) { name.clone() } else { self.value(i, 0) };
+                    self.line(&format!("*({r}) = {v};"));
+                }
+                4 => {
+                    // A field holding a struct in place, given a value.
+                    let fields = self.structs[i].clone();
+                    let embeds: Vec<(usize, usize)> = fields.iter().enumerate().filter_map(|(k, f)| match f {
+                        Fld::Embed(j) => Some((k, *j)),
+                        _ => None,
+                    }).collect();
+                    if embeds.is_empty() {
+                        if let Some(w) = self.field_write() {
+                            self.line(&w);
+                        }
+                    } else {
+                        let (k, j) = *self.rng.pick(&embeds);
+                        let place = if m && self.rng.chance(60) { format!("{name}.f{k}") } else { format!("{}.f{k}", self.struct_ref(i)) };
+                        let v = self.value(j, 1);
+                        self.line(&format!("{place} = {v};"));
+                    }
+                }
+                5 => {
+                    let other = self.fresh("w");
+                    let v = self.value(i, 0);
+                    let om = self.rng.chance(50);
+                    self.line(&format!("let {}{other}: S{i} = {v};", if om { "mut " } else { "" }));
+                    self.vlocals.push((other, i, om));
+                }
+                6 if m => {
+                    // A helper given `&mut` the value.
+                    let fs: Vec<usize> = (0..self.funcs.len()).filter(|&f| self.funcs[f].params.contains(&Ty::Ref(i)) && !self.funcs[f].escapes).collect();
+                    if fs.is_empty() {
+                        if let Some(w) = self.field_write() {
+                            self.line(&w);
+                        }
+                        continue;
+                    }
+                    let f = *self.rng.pick(&fs);
+                    let (fname, params) = (self.funcs[f].name.clone(), self.funcs[f].params.clone());
+                    let mut given = false;
+                    let args: Vec<String> = params
+                        .iter()
+                        .map(|&p| if p == Ty::Ref(i) && !given { given = true; format!("&mut {name}") } else { self.expr(p, 1, true) })
+                        .collect();
+                    let log = self.builtin("log_u64");
+                    self.line(&format!("{log}({}{fname}({}) as u64, 0, 0, 0, 0);", self.call_prefix, args.join(", ")));
+                }
+                7 => {
+                    if let Some(w) = self.field_write() {
+                        self.line(&w);
+                    }
+                }
+                _ => {
+                    // A read may change a list (`pop`): of a `mut` value only.
+                    let a = self.read_in(i, Ty::U64, 0).map(|r| r.replace("@B", &name)).filter(|r| m || !r.contains(".pop(")).unwrap_or(format!("S{i}::SIZE"));
+                    let b = match self.vlocals.last().cloned() {
+                        Some((o, j, om)) => self.read_in(j, Ty::U64, 0).map(|r| r.replace("@B", &o)).filter(|r| om || !r.contains(".pop(")).unwrap_or("7".into()),
+                        None => "7".into(),
+                    };
+                    let log = self.builtin("log_u64");
+                    self.line(&format!("{log}({a}, {b}, 0, 0, 0);"));
+                }
+            }
+        }
+        // Out to the heap, where later reads see it.
+        let r = self.struct_ref(i);
+        self.line(&format!("*({r}) = {name};"));
+        self.vlocals.truncate(mark);
+        self.scopes.pop();
+        self.indent -= 1;
+        self.line("}");
+    }
 }
 
 // -------------------------------------------------------------- comparison
@@ -1928,6 +2183,15 @@ fn the_generator_covers_its_constructs() {
         "#[repr(C, packed)]",
         "::at(",
         "::SIZE",
+        "::zeroed()",
+        "S0 { f0: ",
+        "= *(S",
+        "*(S0::at(",
+        "(mut a: S0, n: u64, b: &mut S0) -> S0",
+        "return *b;",
+        "= v0(",
+        "(&mut w",
+        "} else { S",
         ": &mut S0,",
         "{ S1::at(",
         ": [u8;",

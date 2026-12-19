@@ -786,6 +786,82 @@ fn entrypoint() -> u64 {
 }
 ```
 
+### Struct values
+
+A struct can also be a value of its own, held in the function's stack
+frame: `let p: Point = Point { x: 1, y: 2 };`. A literal gives every
+field, in any order (`Point { x, y }` takes the locals `x` and `y`);
+`Point::zeroed()` is all zero bytes. Fields read and write as through a
+reference, `p.x += 1`, when `p` is `let mut`.
+
+A value is copied whenever it goes somewhere: `let q = p`, `q = p`,
+passing it and returning it. As with a `Copy` type in Rust, the copy is
+independent and `p` stays usable. `*r` reads the struct a reference points
+at, as a value, and `*r = v` writes one over it, so a value moves in and
+out of account data or the heap in one line. A field holding a struct in
+place takes a value too, `line.from = p`.
+
+A function can take a value (`fn f(p: Point)`, `mut p: Point` to change
+its own copy) and return one (`-> Point`). Where a `&Point` is expected, a
+value passes its own bytes; `&mut p` gives a `&mut Point` to a `let mut`
+value. A value is at most 256 bytes: a frame is 4 KiB. A larger struct
+stays in memory, behind a reference.
+
+```rust
+use sol::*;
+
+#[repr(C)]
+struct Point { x: u64, y: u64 }
+
+#[repr(C)]
+struct Line { from: Point, to: Point }
+
+fn mid(a: Point, b: Point) -> Point {
+    Point { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+}
+
+fn nudge(p: &mut Point) {
+    p.x += 1;
+}
+
+fn entrypoint() -> u64 {
+    let stored = Point::at(0x3_0000_0000);
+    stored.x = 4;
+    stored.y = 10;
+    let mut p = *stored;          // a copy of the bytes in the heap
+    p.x = 40;                     // `stored.x` is still 4
+    nudge(&mut p);
+    let line = Line { from: *stored, to: p };
+    let m = mid(line.from, line.to);
+    *Point::at(0x3_0000_0010) = m;   // a copy out
+    log_u64(stored.x, p.x, m.x, m.y, Point::at(0x3_0000_0010).x);
+    0
+}
+```
+
+A literal gives each field an integer, a `bool`, a struct value or, for
+bytes, a slice of exactly that length (checked when the program runs);
+a struct with an array or `List` field starts from `S::zeroed()`. Values
+aren't compared with `==`, held in tuples or `Option`s, or given to `log_u64`.
+Unannotated, `let r = m.best` is a reference to the field, as before;
+`let v: Order = m.best` or `let v = *m.best` is a copy.
+
+```rust,compile_fail
+// error: `p` is not `mut`
+#[repr(C)]
+struct Point { x: u64, y: u64 }
+
+fn nudge(p: &mut Point) {
+    p.x += 1;
+}
+
+fn entrypoint() -> u64 {
+    let p = Point { x: 1, y: 2 };
+    nudge(&mut p);
+    p.x
+}
+```
+
 ### Lists
 
 `List<T, N>` is a vector with room for N elements, kept in place in a

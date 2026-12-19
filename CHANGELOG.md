@@ -32,6 +32,31 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   frame). Tested: the register use, and a VM program with every kind of
   pointer into its frame, optimizer on and off.
 
+### Struct values
+- A struct can be a value in the stack frame, not only a reference to
+  memory: `let p = Point { x: 1, y: 2 }`, `Point::zeroed()`, `let mut`,
+  field reads and writes, copies (`let q = p`, `q = p`), `*r` to read the
+  struct a reference points at and `*r = v` to write one over it, a value
+  given to a field holding that struct in place, values passed
+  (`fn f(p: Point)`, `mut p`) and returned (`-> Point`), `&mut p`, and a
+  value where a `&Point` is expected. A literal's padding is zero, never
+  what the stack held before (found by the differential test: copied out,
+  it would have put old stack bytes in memory; tested with a frame left
+  dirty by an earlier call). Up to 256 bytes; copies are exact,
+  unrolled up to 64 bytes and `sol_memcpy_` past that. Tuples and
+  `Option`s of values, comparing values and logging them are refused with
+  errors. In the interpreter too. Tested: VM programs (literals, copies,
+  nesting, bytes fields of the wrong length, passing and returning, copies
+  in and out of the heap that don't alias, a value replaced by one built
+  from it), errors for misuse, and the differential generator, which now
+  makes value blocks and value helpers (100k cases agree).
+- A statement that starts with `if`, a loop, `match` or a block ends with
+  it, as in Rust: `if c { .. }` followed by `*r = v` on the next line is
+  two statements, not a multiplication. `{ .. }.f = v` still parses as
+  one.
+- `mut` on a parameter is kept for struct values (it was accepted and
+  ignored).
+
 ### Docs
 - `docs/DESIGN-0.5.md`: the plan for 0.5.0's generics (monomorphized)
   and structs and tuples by value, and the roadmap entry for it.

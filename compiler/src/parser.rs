@@ -1016,11 +1016,16 @@ impl Parser {
         let mut sized = Vec::new();
         while !self.eat_punct(")") {
             let ppos = self.pos();
-            self.eat_ident("mut");
+            let pmut = self.eat_ident("mut");
             let pname = self.ident()?;
             self.expect_punct(":")?;
             self.array_len = None;
             let (ty, shape) = self.param_type()?;
+            // `mut p: S`: the function's own copy, which it can change.
+            let ty = match ty {
+                Type::Val(s, _) if pmut => Type::Val(s, true),
+                t => t,
+            };
             if let Some((written, n)) = self.array_len.take() {
                 sized.push((pname.clone(), written, n, ppos));
             }
@@ -1228,9 +1233,12 @@ impl Parser {
             return Ok(Type::struct_ref(&inner, mutable));
         }
         let mut name = self.ident()?;
+        let mut full = name.clone();
         while self.eat_punct("::") {
             name = self.ident()?;
-            if !self.is_punct("::") && !self.is_enum(&name) {
+            full = format!("{full}::{name}");
+            let value = name.starts_with(|c: char| c.is_ascii_uppercase());
+            if !self.is_punct("::") && !self.is_enum(&name) && !value {
                 return Err(Error::at(pos, format!("type `{name}` is not supported yet")));
             }
         }
@@ -1245,6 +1253,11 @@ impl Parser {
         // An address: 32 bytes, as a `&[u8]`.
         if name == "Pubkey" {
             return Ok(Type::Bytes);
+        }
+        // A struct value; the code generator checks the struct exists.
+        let known = matches!(name.as_str(), "String" | "Result" | "Vec" | "Option" | "Self" | "Box" | "HashMap");
+        if name.starts_with(|c: char| c.is_ascii_uppercase()) && !known && !self.is_punct("<") {
+            return Ok(Type::Val(Box::leak(full.into_boxed_str()), false));
         }
         Type::from_name(&name).ok_or_else(|| {
             let e = Error::at(pos, format!("type `{name}` is not supported yet"));
@@ -1506,7 +1519,22 @@ impl Parser {
                 stmts.push(Stmt::Let { name, mutable, ty, init, pos: lpos });
                 continue;
             }
-            let e = self.expr()?;
+            // As in Rust, a statement that starts with `if`, a loop or a
+            // block ends with it (method calls aside): `if c { .. }` then
+            // `*r = v` on the next line is two statements, not a product.
+            let block_like = matches!(self.peek(), Tok::Ident(w) if matches!(w.as_str(), "if" | "while" | "loop" | "for" | "match")) || self.is_punct("{");
+            let saved = (self.i, self.pending.len(), self.made_at.len(), self.matches, self.errors.len());
+            let mut e = if block_like { self.postfix()? } else { self.expr()? };
+            // `{ .. }.f = v`: a block reached into, which goes on as an
+            // expression; parsed again, whole.
+            if block_like && !ends_with_block(&e) && !self.is_punct(";") && !self.is_punct("}") {
+                self.i = saved.0;
+                self.pending.truncate(saved.1);
+                self.made_at.truncate(saved.2);
+                self.matches = saved.3;
+                self.errors.truncate(saved.4);
+                e = self.expr()?;
+            }
             if self.eat_punct(";") {
                 stmts.push(Stmt::Expr(e));
             } else if self.is_punct("}") {
@@ -1651,13 +1679,54 @@ impl Parser {
             let e = self.unary()?;
             return Ok(Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(e)), pos });
         }
+        if self.eat_punct("*") {
+            self.deeper()?;
+            let e = self.unary()?;
+            return Ok(Expr { kind: ExprKind::Unary(UnOp::Deref, Box::new(e)), pos });
+        }
+        if self.is_punct("&") && matches!(self.peek_at(1), Tok::Ident(w) if w == "mut") {
+            // `&mut x`: a reference that can change what it points at.
+            self.bump();
+            self.bump();
+            self.deeper()?;
+            let e = self.unary()?;
+            return Ok(Expr { kind: ExprKind::Unary(UnOp::Ref(true), Box::new(e)), pos });
+        }
         if self.is_punct("&") {
-            // `&expr` borrows; slices and string literals are already references.
+            // `&expr` borrows; slices, string literals and struct
+            // references are already references, and a struct value read
+            // through `&` is as good as a copy (nothing can change it
+            // while the borrow lasts).
             self.bump();
             self.deeper()?;
             return self.unary();
         }
         self.postfix()
+    }
+
+    /// `S { a: x, b, .. }` after its name: each field once, `b` short
+    /// for `b: b`.
+    fn struct_lit(&mut self, name: String, pos: Pos) -> Result<Expr, Error> {
+        self.expect_punct("{")?;
+        let mut fields: Vec<(String, Expr)> = Vec::new();
+        while !self.eat_punct("}") {
+            let at = self.pos();
+            let field = self.ident()?;
+            let value = if self.eat_punct(":") {
+                self.expr()?
+            } else {
+                Expr { kind: ExprKind::Path(vec![field.clone()]), pos: at }
+            };
+            if fields.iter().any(|f| f.0 == field) {
+                return Err(Error::at(at, format!("`{field}` is given twice")));
+            }
+            fields.push((field, value));
+            if !self.eat_punct(",") {
+                self.expect_punct("}")?;
+                break;
+            }
+        }
+        Ok(Expr { kind: ExprKind::StructLit(name, fields), pos })
     }
 
     fn postfix(&mut self) -> Result<Expr, Error> {
@@ -1865,7 +1934,7 @@ impl Parser {
                     // `S { a: 1 }`: a struct value.
                     let upper = path.last().is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase()));
                     if upper && self.is_punct("{") && matches!(self.peek_at(1), Tok::Ident(_)) && matches!(self.peek_at(2), Tok::Punct(":" | ",")) {
-                        return Err(struct_value(pos, &path));
+                        return self.struct_lit(path.join("::"), pos);
                     }
                     Ok(Expr { kind: ExprKind::Path(path), pos })
                 }
@@ -2253,13 +2322,6 @@ fn option_of(t: Type, pos: Pos) -> Result<Type, Error> {
     Ok(Type::option(t))
 }
 
-/// The error for `S { a: 1 }`.
-#[cold]
-#[inline(never)]
-fn struct_value(pos: Pos, path: &[String]) -> Error {
-    Error::at(pos, "struct values aren't supported yet")
-        .help(format!("a struct lives in memory: `let s = {}::at(address);`, then set its fields", path.join("::")))
-}
 
 /// An attribute's arguments, split at the commas outside quotes.
 fn split_args(args: &str) -> Vec<String> {

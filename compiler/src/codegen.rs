@@ -132,6 +132,9 @@ fn width_type(bits: u32) -> Type {
 
 /// The most words of arguments a function takes. The first five go in
 /// registers; past five, the fifth register points at the rest.
+/// The largest struct value, in bytes: a frame is 4 KiB.
+const MAX_VALUE: u64 = 256;
+
 /// The syscalls the code generator gives an address in a stack frame, and
 /// how many bytes each reaches from it: the rent sysvar (24 bytes) and the
 /// clock (40) it writes, the one (address, length) slice `sol_sha256`
@@ -197,6 +200,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         next_slot: 0,
         max_slot: 0,
         exposed: Vec::new(),
+        ret_ptr: None,
         loops: Vec::new(),
         want_option: None,
         ret: Type::Unit,
@@ -339,6 +343,10 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
 /// chain of calls.
 fn inline_candidates(program: &Program) -> HashMap<String, FnDef> {
     let fns: HashMap<&str, &FnDef> = program.items.iter().filter_map(|i| match i {
+        // A function taking or returning a struct value keeps its frame:
+        // its argument is a copy in the caller's, its result goes where
+        // the caller says.
+        Item::Fn(f) if matches!(f.ret, Type::Val(..)) || f.params.iter().any(|p| matches!(p.ty, Type::Val(..))) => None,
         Item::Fn(f) => Some((f.name.as_str(), f)),
         _ => None,
     }).collect();
@@ -414,6 +422,7 @@ fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit_expr(b, f);
         }
         ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().for_each(|a| visit_expr(a, f)),
+        ExprKind::StructLit(_, fields) => fields.iter().for_each(|(_, a)| visit_expr(a, f)),
         ExprKind::Repeat(a, b) => {
             visit_expr(a, f);
             visit_expr(b, f);
@@ -484,6 +493,9 @@ struct Gen {
     /// The current function's frame bytes that a pointer can reach
     /// (`frame_addr`), for the optimizer.
     exposed: Vec<(i16, i16)>,
+    /// In a function returning a struct value: the slot holding the
+    /// address its caller gave for it.
+    ret_ptr: Option<usize>,
     /// For each enclosing loop: the labels of its end and of its next iteration.
     loops: Vec<(usize, usize)>,
     ret: Type,
@@ -683,16 +695,29 @@ impl Gen {
         self.max_slot = 0;
         self.loops.clear();
         self.ret = f.ret;
-        let words: usize = f.params.iter().map(|p| p.ty.words()).sum();
+        self.ret_ptr = None;
+        for t in f.params.iter().map(|p| (p.ty, p.pos)).chain([(f.ret, f.pos)]) {
+            self.known_type(t.0, t.1)?;
+        }
+        // A struct value comes back through an address the caller gives
+        // first, in r1.
+        let hidden = matches!(f.ret, Type::Val(..));
+        let words: usize = f.params.iter().map(|p| p.ty.words()).sum::<usize>() + hidden as usize;
         if words > MAX_ARG_WORDS {
             return Err(Error::at(f.pos, format!("a function can take at most {MAX_ARG_WORDS} words of arguments")));
         }
-        if f.ret.words() > 1 && !f.ret.is_wide() && !matches!(f.ret, Type::Tuple(_) | Type::Option(_) | Type::Slice(_) | Type::Str | Type::Bytes) {
+        if f.ret.words() > 1 && !f.ret.is_wide() && !matches!(f.ret, Type::Tuple(_) | Type::Option(_) | Type::Slice(_) | Type::Str | Type::Bytes | Type::Val(..)) {
             return Err(Error::at(f.pos, format!("returning `{}` is not supported yet", f.ret.name())));
         }
         // Spill the arguments from r1..r5 into their slots. Past five words,
         // r5 points at the rest, in the caller's frame (see `args`).
         let mut word = 0;
+        if hidden {
+            let slot = self.alloc(1, f.pos)?;
+            self.store(slot, R1);
+            self.ret_ptr = Some(slot);
+            word = 1;
+        }
         for p in &f.params {
             let slot = self.alloc(p.ty.words(), p.pos)?;
             for w in 0..p.ty.words() {
@@ -707,6 +732,11 @@ impl Gen {
             self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false, array: None });
         }
         let ty = self.block(&f.body, Some(f.ret))?;
+        if let (Type::Val(s, _), Type::Val(..)) = (f.ret, ty) {
+            if f.ret.accepts(ty) {
+                self.return_value(s, f.body.pos)?;
+            }
+        }
         if !f.ret.accepts(ty) && ty != Type::Unit {
             return Err(Error::at(f.body.pos, format!("`{}` returns `{}` but its body gives `{}`", f.name, f.ret.name(), ty.name())));
         }
@@ -775,6 +805,14 @@ impl Gen {
                 if let Some(want) = ty {
                     self.known_type(*want, *pos)?;
                 }
+                // A struct value: a region of this frame, and a slot with
+                // its address.
+                if let Some(Type::Val(s, _)) = ty.or_else(|| self.type_of(init)) {
+                    let ptr = self.val_region(s, *pos)?;
+                    self.value_into(init, s, ptr)?;
+                    self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot: ptr, ty: Type::Val(s, *mutable), mutable: *mutable, array: None });
+                    return Ok(());
+                }
                 let mut t = self.expr(init, *ty)?;
                 if let Some(want) = ty {
                     if !want.accepts(t) {
@@ -784,6 +822,9 @@ impl Gen {
                 }
                 if t == Type::Unit {
                     return Err(Error::at(*pos, format!("`{name}` would hold no value")));
+                }
+                if let Type::Val(s, _) = t {
+                    return Err(Error::at(*pos, format!("`{name}` holds a `{s}`: write its type, `let {name}: {s} = ..`")));
                 }
                 let slot = self.alloc(t.words(), *pos)?;
                 self.store_value(slot, t);
@@ -842,7 +883,16 @@ impl Gen {
                 let ts: Option<Vec<Type>> = elems.iter().map(|e| self.type_of(e)).collect();
                 ts.map(Type::tuple)
             }
+            ExprKind::Unary(UnOp::Deref, x) => match self.type_of(x)? {
+                Type::Struct(s, _) => Some(Type::Val(s, false)),
+                _ => None,
+            },
+            ExprKind::Unary(UnOp::Ref(true), x) => match self.type_of(x)? {
+                Type::Val(s, _) | Type::Struct(s, _) => Some(Type::Struct(s, true)),
+                _ => None,
+            },
             ExprKind::Unary(_, x) => self.type_of(x),
+            ExprKind::StructLit(name, _) => Some(Type::Val(Box::leak(name.clone().into_boxed_str()), false)),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
                     Some(Type::Bool)
@@ -853,13 +903,16 @@ impl Gen {
                 }
             }
             ExprKind::Assign(..) => Some(Type::Unit),
+            ExprKind::Call(path, _) if path.len() == 2 && path[1] == "zeroed" && self.structs.contains_key(&path[0]) => {
+                Some(Type::Val(Box::leak(path[0].clone().into_boxed_str()), false))
+            }
             ExprKind::Call(path, _) if path.len() == 2 && self.structs.contains_key(&path[0]) => {
                 Some(Type::struct_ref(&path[0], true))
             }
             ExprKind::Call(path, _) => {
                 let name = path.last()?;
                 match name.as_str() {
-                    _ if self.fns.contains_key(name) => self.fns.get(name).map(|s| s.ret),
+                    _ if self.fns.contains_key(name) => self.fns.get(name).map(|s| val_rvalue(s.ret)),
                     _ => match builtin(name) {
                         Some(Builtin::Load(bits)) => Some(width_type(bits)),
                         Some(Builtin::Slot | Builtin::Rent(_) | Builtin::RentMinimum | Builtin::Walk("walk_table")) | Some(Builtin::Syscall { returns: true, .. }) => Some(Type::U64),
@@ -1025,6 +1078,13 @@ impl Gen {
                 Ok(t)
             }
             ExprKind::Field(base, name) => self.read_field(base, name, pos),
+            ExprKind::StructLit(name, _) => {
+                let s = self.struct_name(name, pos)?;
+                let ptr = self.val_region(s, pos)?;
+                self.value_into(e, s, ptr)?;
+                self.load(R0, ptr);
+                Ok(Type::Val(s, false))
+            }
             ExprKind::Array(_) | ExprKind::Repeat(..) => Err(Error::at(pos, "an array value can only start a `let`: `let a = [0u64; 4];`")),
             ExprKind::Index(base, idx) if self.local_array(base).is_some() => {
                 let (t, n, slot, _) = self.local_array(base).unwrap();
@@ -1149,6 +1209,9 @@ impl Gen {
                 if !want.accepts(ty) {
                     return Err(Error::at(pos, format!("returns `{}` where `{}` is expected", ty.name(), want.name())));
                 }
+                if let Type::Val(s, _) = want {
+                    self.return_value(s, pos)?;
+                }
                 self.emit(sbpf::EXIT, 0, 0, 0, 0);
                 Ok(Type::Unit)
             }
@@ -1195,8 +1258,17 @@ impl Gen {
             None => Type::Unit,
         };
         self.place(end);
+        // Two struct values: a copy of either is taken, whatever their
+        // names allow.
+        let (t1, t2) = (val_rvalue(t1), val_rvalue(t2));
         if els.is_some() && t1 != t2 && !ends_in_return(then) {
-            return Err(Error::at(pos, format!("`if` gives `{}` but `else` gives `{}`", t1.name(), t2.name())));
+            let e = Error::at(pos, format!("`if` gives `{}` but `else` gives `{}`", t1.name(), t2.name()));
+            return Err(match (t1, t2) {
+                (Type::Val(a, _), Type::Struct(b, _)) | (Type::Struct(b, _), Type::Val(a, _)) if a == b => {
+                    e.help(format!("read the `{a}` the reference points at with `*`"))
+                }
+                _ => e,
+            });
         }
         Ok(if els.is_some() { t1 } else { Type::Unit })
     }
@@ -1212,6 +1284,27 @@ impl Gen {
                 self.load_int((*v as i128).wrapping_neg() as u128, ty);
                 return Ok(ty);
             }
+        }
+        if op == UnOp::Deref {
+            return match self.expr(x, None)? {
+                // The bytes it points at: whoever takes the value copies them.
+                Type::Struct(s, _) => Ok(Type::Val(s, false)),
+                t => Err(Error::at(pos, format!("`*` reads a struct through a reference, not a `{}`", t.name()))),
+            };
+        }
+        if op == UnOp::Ref(true) {
+            let place = matches!(&x.kind, ExprKind::Path(p) if p.len() == 1);
+            return match self.expr(x, None)? {
+                Type::Val(s, true) if place => Ok(Type::Struct(s, true)),
+                Type::Val(s, false) if place => {
+                    let ExprKind::Path(p) = &x.kind else { unreachable!() };
+                    Err(Error::at(pos, format!("`{}` is not `mut`", p[0])).help(format!("declare it `let mut {}: {s} = ..`", p[0])))
+                }
+                Type::Val(..) => Err(Error::at(pos, "`&mut` takes a variable, a field or a reference")),
+                t @ Type::Struct(_, true) => Ok(t),
+                Type::Struct(s, false) => Err(Error::at(pos, format!("this is a `&{s}`, which can't change what it points at"))),
+                t => Err(Error::at(pos, format!("`&mut` takes a struct value or reference, not a `{}`", t.name()))),
+            };
         }
         let ty = self.expr(x, expected)?;
         match (op, ty) {
@@ -1566,6 +1659,41 @@ impl Gen {
     }
 
     fn assign(&mut self, place: &Expr, op: Option<BinOp>, value: &Expr, pos: Pos) -> Result<Type, Error> {
+        // A struct value copied over a variable, a field holding one, or
+        // what a `&mut` points at: the value first, into a copy, so that it
+        // can read the place it replaces.
+        let target = match (&place.kind, self.type_of(place)) {
+            (ExprKind::Unary(UnOp::Deref, r), _) => Some(Some(r.as_ref())),
+            (ExprKind::Field(..), Some(Type::Struct(..))) if self.embedded(place) => Some(None),
+            (ExprKind::Path(p), Some(Type::Val(..))) if p.len() == 1 && self.lookup(&p[0]).is_some() => Some(None),
+            _ => None,
+        };
+        if let Some(deref) = target {
+            if op.is_some() {
+                return Err(Error::at(pos, "a struct value can only be assigned with `=`"));
+            }
+            let s = match self.type_of(deref.unwrap_or(place)) {
+                Some(Type::Struct(s, _) | Type::Val(s, _)) => s,
+                _ => return Err(Error::at(pos, "`*` assigns through a struct reference")),
+            };
+            let mark = self.next_slot;
+            let size = self.val_size(s, pos)?;
+            let tmp = self.val_region(s, pos)?;
+            self.value_into(value, s, tmp)?;
+            match self.expr(deref.unwrap_or(place), None)? {
+                Type::Struct(_, true) | Type::Val(_, true) => {}
+                Type::Val(..) => {
+                    let ExprKind::Path(p) = &place.kind else { unreachable!() };
+                    return Err(Error::at(pos, format!("`{}` is not `mut`", p[0])).help(format!("declare it `let mut {}`", p[0])));
+                }
+                _ => return Err(Error::at(pos, format!("writing a `{s}` here needs a `&mut {s}`"))),
+            }
+            self.emit(sbpf::MOV64_X, R1, R0, 0, 0);
+            self.load(R2, tmp);
+            self.copy_bytes(size);
+            self.next_slot = mark;
+            return Ok(Type::Unit);
+        }
         if let ExprKind::Field(base, name) = &place.kind {
             return self.write_field(place, base, name, op, value, pos);
         }
@@ -1645,10 +1773,50 @@ impl Gen {
 
     /// Evaluates arguments into temporaries, then loads them into r1..r5.
     fn args(&mut self, args: &[Expr], types: &[Option<Type>], pos: Pos) -> Result<Vec<Type>, Error> {
+        self.args_with(args, types, None, pos)
+    }
+
+    /// `args`, with `hidden`, a slot holding a word, passed before them:
+    /// the address a struct value is returned to. A struct value is passed
+    /// as the address of a copy in this frame; a struct value where a
+    /// reference is expected, as the address of its own bytes.
+    fn args_with(&mut self, args: &[Expr], types: &[Option<Type>], hidden: Option<usize>, pos: Pos) -> Result<Vec<Type>, Error> {
         let mut slots = Vec::new();
         let mut tys = Vec::new();
+        // Copies (and values read in place) must outlive the call, and an
+        // inlined body's slots come after these.
+        let mut keep = false;
         for (a, want) in args.iter().zip(types) {
-            let t = self.expr(a, *want)?;
+            let t = match want {
+                Some(Type::Val(s, _)) => {
+                    keep = true;
+                    let ptr = self.val_region(s, a.pos)?;
+                    self.value_into(a, s, ptr)?;
+                    self.load(R0, ptr);
+                    Type::Val(s, false)
+                }
+                Some(Type::Struct(s, m)) if matches!(self.type_of(a), Some(Type::Val(..))) => {
+                    keep = true;
+                    if *m {
+                        return Err(Error::at(a.pos, format!("this needs a `&mut {s}`: pass `&mut` and a `let mut` variable")));
+                    }
+                    match self.expr(a, None)? {
+                        Type::Val(v, _) if v == *s => Type::struct_ref(s, false),
+                        t => return Err(Error::at(a.pos, format!("expected `&{s}`, found `{}`", t.name()))),
+                    }
+                }
+                _ => {
+                    let t = self.expr(a, *want)?;
+                    if let Type::Val(s, _) = t {
+                        let e = Error::at(a.pos, format!("a `{s}` value can't go here"));
+                        return Err(match want {
+                            Some(w) => e.help(format!("expected `{}`", w.name())),
+                            None => e,
+                        });
+                    }
+                    t
+                }
+            };
             if let Some(w) = want {
                 if !w.accepts(t) {
                     return Err(Error::at(a.pos, format!("expected `{}`, found `{}`", w.name(), t.name())));
@@ -1658,6 +1826,11 @@ impl Gen {
             self.store_value(slot, t);
             slots.push(slot);
             tys.push(t);
+        }
+        let first_arg = slots.first().copied();
+        if let Some(h) = hidden {
+            slots.insert(0, h);
+            tys.insert(0, Type::U64);
         }
         let words: usize = tys.iter().map(|t| t.words()).sum();
         if words > MAX_ARG_WORDS {
@@ -1683,8 +1856,12 @@ impl Gen {
         if let Some(block) = extra {
             self.frame_addr(R5, block, block, words - 4);
         }
-        if let Some(first) = slots.first() {
-            self.next_slot = *first;
+        match first_arg {
+            Some(first) if !keep => self.next_slot = first,
+            _ => {}
+        }
+        if hidden.is_some() {
+            tys.remove(0);
         }
         Ok(tys)
     }
@@ -1705,7 +1882,7 @@ impl Gen {
                 _ => t,
             };
             let ot = Type::option(t);
-            if matches!(t, Type::Unit | Type::Tuple(_) | Type::Option(_)) || ot.words() > 4 {
+            if matches!(t, Type::Unit | Type::Tuple(_) | Type::Option(_) | Type::Val(..)) || ot.words() > 4 {
                 return Err(Error::at(pos, format!("`Option<{}>` is not supported", t.name())));
             }
             // The value moves up a register; r0 says `Some`.
@@ -1785,6 +1962,19 @@ impl Gen {
             }
             return Ok(Type::Str);
         }
+        // `S::zeroed()`: a struct value, all its bytes 0.
+        if path.len() == 2 && path[1] == "zeroed" && self.structs.contains_key(&path[0]) {
+            if !args.is_empty() {
+                return Err(Error::at(pos, format!("`{}::zeroed` takes no arguments", path[0])));
+            }
+            let s = self.struct_name(&path[0], pos)?;
+            let size = self.val_size(s, pos)?;
+            let ptr = self.val_region(s, pos)?;
+            self.load(R1, ptr);
+            self.zero_bytes(size);
+            self.load(R0, ptr);
+            return Ok(Type::Val(s, false));
+        }
         // `S::at(address)`: a `&mut S` over the bytes at `address`.
         if path.len() == 2 && self.structs.contains_key(&path[0]) {
             if path[1] != "at" {
@@ -1817,12 +2007,21 @@ impl Gen {
             return Err(Error::at(pos, format!("`{name}` takes {} arguments but is given {}", params.len(), args.len())));
         }
         let wants: Vec<Option<Type>> = params.iter().map(|t| Some(*t)).collect();
-        self.args(args, &wants, pos)?;
+        // A struct value comes back in a region of this frame, whose
+        // address goes first.
+        let hidden = match ret {
+            Type::Val(s, _) => Some(self.val_region(s, pos)?),
+            _ => None,
+        };
+        self.args_with(args, &wants, hidden, pos)?;
         if let Some(f) = self.inline.get(name).cloned() {
             return self.inline_body(&f);
         }
         self.call_fn(name);
-        Ok(ret)
+        if let Some(ptr) = hidden {
+            self.load(R0, ptr);
+        }
+        Ok(val_rvalue(ret))
     }
 
     /// The body of `f` in place of a call to it, its arguments already in
@@ -2124,8 +2323,212 @@ impl Gen {
             Type::Struct(name, _) if !self.structs.contains_key(name) => {
                 Err(Error::at(pos, format!("unknown struct `{name}`")))
             }
+            Type::Val(name, _) => self.val_size(name, pos).map(|_| ()),
             _ => Ok(()),
         }
+    }
+
+    // ----------------------------------------------------------- struct values
+
+    /// Whether `e` is a field holding a struct in place (not a reference
+    /// to one): its bytes are a value.
+    fn embedded(&self, e: &Expr) -> bool {
+        let ExprKind::Field(base, name) = &e.kind else { return false };
+        let Some(bt) = self.type_of(base) else { return false };
+        matches!(self.field_of(bt, name, e.pos), Ok((_, FieldTy::Embed(..))))
+    }
+
+    /// The struct named `name`, by the name its layout is kept under.
+    fn struct_name(&self, name: &str, pos: Pos) -> Result<&'static str, Error> {
+        if !self.structs.contains_key(name) {
+            let e = Error::at(pos, format!("unknown struct `{name}`"));
+            return Err(e.maybe_help(crate::error::did_you_mean(name, self.structs.keys().map(String::as_str))));
+        }
+        Ok(Box::leak(name.to_string().into_boxed_str()))
+    }
+
+    /// A struct value's size in bytes: it must have one, and fit a frame
+    /// comfortably.
+    fn val_size(&self, s: &str, pos: Pos) -> Result<u64, Error> {
+        let layout = self.structs.get(s).ok_or_else(|| {
+            let e = Error::at(pos, format!("unknown type `{s}`"));
+            e.maybe_help(crate::error::did_you_mean(s, self.structs.keys().map(String::as_str)))
+        })?;
+        if layout.size == 0 {
+            return Err(Error::at(pos, format!("`{s}` has no fields, so a value of it would hold nothing")));
+        }
+        if layout.size > MAX_VALUE {
+            return Err(Error::at(pos, format!("a `{s}` is {} bytes; a struct value is at most {MAX_VALUE}", layout.size))
+                .help(format!("keep it in memory and use a reference, `&{s}`")));
+        }
+        Ok(layout.size)
+    }
+
+    /// A region of this frame for a `s` value, and a slot holding its
+    /// address, which this gives.
+    fn val_region(&mut self, s: &str, pos: Pos) -> Result<usize, Error> {
+        let words = self.val_size(s, pos)?.div_ceil(8) as usize;
+        let region = self.alloc(words, pos)?;
+        let ptr = self.alloc(1, pos)?;
+        // Its first byte is at the lowest address, its last slot's.
+        self.frame_addr(R0, region + words - 1, region, words);
+        self.store(ptr, R0);
+        Ok(ptr)
+    }
+
+    /// Copies `size` bytes from the address in r2 to the address in r1,
+    /// exactly those bytes (a value in account data may end where the
+    /// account does). Uses r0..r5.
+    fn copy_bytes(&mut self, size: u64) {
+        if size > 64 {
+            self.load_imm(R3, size);
+            self.syscall("sol_memcpy_");
+            return;
+        }
+        let mut off = 0u64;
+        for (w, ld, st) in [(8, sbpf::LDXDW, sbpf::STXDW), (4, sbpf::LDXW, sbpf::STXW), (2, sbpf::LDXH, sbpf::STXH), (1, sbpf::LDXB, sbpf::STXB)] {
+            while size - off >= w {
+                self.emit(ld, R3, R2, off as i16, 0);
+                self.emit(st, R1, R3, off as i16, 0);
+                off += w;
+            }
+        }
+    }
+
+    /// Zeroes `size` bytes at the address in r1.
+    fn zero_bytes(&mut self, size: u64) {
+        self.emit(sbpf::MOV64_K, R3, 0, 0, 0);
+        let mut off = 0u64;
+        for (w, st) in [(8, sbpf::STXDW), (4, sbpf::STXW), (2, sbpf::STXH), (1, sbpf::STXB)] {
+            while size - off >= w {
+                self.emit(st, R1, R3, off as i16, 0);
+                off += w;
+            }
+        }
+    }
+
+    /// Copies the struct value in r0 (an address) to the address the
+    /// caller gave, and returns that address.
+    fn return_value(&mut self, s: &str, pos: Pos) -> Result<(), Error> {
+        let size = self.val_size(s, pos)?;
+        let ptr = self.ret_ptr.ok_or_else(|| Error::at(pos, "a struct value is returned only from a function"))?;
+        self.emit(sbpf::MOV64_X, R2, R0, 0, 0);
+        self.load(R1, ptr);
+        self.copy_bytes(size);
+        self.load(R0, ptr);
+        Ok(())
+    }
+
+    /// Evaluates `e`, a `s` value, into the bytes at the address in slot
+    /// `dst`, which nothing `e` reads can reach (a new region).
+    fn value_into(&mut self, e: &Expr, s: &'static str, dst: usize) -> Result<(), Error> {
+        let size = self.val_size(s, e.pos)?;
+        let mismatch = |got: &str| Error::at(e.pos, format!("expected `{s}`, found `{got}`"));
+        match &e.kind {
+            ExprKind::StructLit(name, fields) => {
+                if name != s {
+                    return Err(mismatch(name));
+                }
+                self.struct_lit(s, fields, dst, e.pos)
+            }
+            ExprKind::Call(p, args) if p.len() == 2 && p[1] == "zeroed" && self.structs.contains_key(&p[0]) => {
+                if p[0] != s {
+                    return Err(mismatch(&p[0]));
+                }
+                if !args.is_empty() {
+                    return Err(Error::at(e.pos, format!("`{s}::zeroed` takes no arguments")));
+                }
+                self.load(R1, dst);
+                self.zero_bytes(size);
+                Ok(())
+            }
+            _ => {
+                let saved = self.here;
+                self.here = e.pos;
+                let t = self.expr(e, Some(Type::Val(s, false)))?;
+                match t {
+                    Type::Val(got, _) if got == s => {}
+                    // A field holding a struct in place: its bytes, copied.
+                    Type::Struct(got, _) if got == s && self.embedded(e) => {}
+                    Type::Struct(got, _) if got == s => {
+                        return Err(mismatch(t.name()).help("read the value it points at with `*`"));
+                    }
+                    t => return Err(mismatch(t.name())),
+                }
+                self.emit(sbpf::MOV64_X, R2, R0, 0, 0);
+                self.load(R1, dst);
+                self.copy_bytes(size);
+                self.here = saved;
+                Ok(())
+            }
+        }
+    }
+
+    /// `S { a: x, .. }` into the bytes at the address in slot `dst`: each
+    /// field in the order written.
+    fn struct_lit(&mut self, s: &'static str, fields: &[(String, Expr)], dst: usize, pos: Pos) -> Result<(), Error> {
+        let layout = self.structs.get(s).cloned().ok_or_else(|| Error::at(pos, format!("unknown struct `{s}`")))?;
+        for (name, ..) in &layout.fields {
+            if !fields.iter().any(|f| &f.0 == name) {
+                return Err(Error::at(pos, format!("`{s} {{ .. }}` doesn't give `{name}`")).help(format!("give every field, or start from `{s}::zeroed()`")));
+            }
+        }
+        // Padding (and an embedded struct's) is zero, never what the frame
+        // held before: a copy takes it into memory, account data included.
+        let covered: u64 = layout.fields.iter().map(|f| f.2.size()).sum();
+        if covered < layout.size {
+            self.load(R1, dst);
+            self.zero_bytes(layout.size);
+        }
+        for (name, fe) in fields {
+            let (off, ft) = self.field_of(Type::Struct(s, true), name, fe.pos)?;
+            let saved = self.here;
+            self.here = fe.pos;
+            match ft {
+                FieldTy::Scalar(vt) => {
+                    let t = self.expr(fe, Some(vt))?;
+                    if !vt.accepts(t) {
+                        return Err(Error::at(fe.pos, format!("`{name}` is `{}` but is given a `{}`", vt.name(), t.name())));
+                    }
+                    self.load(R2, dst);
+                    let off = off as i16;
+                    match vt {
+                        t if t.is_wide() => {
+                            self.emit(sbpf::STXDW, R2, R0, off, 0);
+                            self.emit(sbpf::STXDW, R2, R1, off + 8, 0);
+                        }
+                        Type::Bool => self.emit(sbpf::STXB, R2, R0, off, 0),
+                        t => self.emit(store_opc(t.bits()), R2, R0, off, 0),
+                    }
+                }
+                FieldTy::Embed(Type::Struct(inner, _), ..) => {
+                    let sub = self.alloc(1, fe.pos)?;
+                    self.load(R0, dst);
+                    self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32);
+                    self.store(sub, R0);
+                    self.value_into(fe, inner, sub)?;
+                    self.next_slot = sub;
+                }
+                FieldTy::Bytes(n) => {
+                    let t = self.expr(fe, Some(Type::Bytes))?;
+                    if t != Type::Bytes {
+                        return Err(Error::at(fe.pos, format!("`{name}` is {n} bytes, given a `{}`", t.name())));
+                    }
+                    self.load_imm(R3, n);
+                    self.check(sbpf::JEQ_X, R1, R3, 0, fe.pos, "a field of bytes is given another length");
+                    self.emit(sbpf::MOV64_X, R2, R0, 0, 0);
+                    self.load(R1, dst);
+                    self.emit(sbpf::ADD64_K, R1, 0, 0, off as i32);
+                    self.copy_bytes(n);
+                }
+                _ => {
+                    return Err(Error::at(fe.pos, format!("`{s} {{ .. }}` can't give `{name}`, a `{}`", ft.written()))
+                        .help(format!("start from `{s}::zeroed()` and set its elements")));
+                }
+            }
+            self.here = saved;
+        }
+        Ok(())
     }
 
     /// The element type of `name::slice_at`: an integer type, `bool`,
@@ -2263,7 +2666,7 @@ impl Gen {
 
     /// A field's offset and type, for a reference of type `t`.
     fn field_of(&self, t: Type, name: &str, pos: Pos) -> Result<(u64, FieldTy), Error> {
-        let Type::Struct(s, _) = t else {
+        let (Type::Struct(s, _) | Type::Val(s, _)) = t else {
             return Err(Error::at(pos, format!("`{}` has no fields", t.name())));
         };
         let layout = self.structs.get(s).ok_or_else(|| Error::at(pos, format!("unknown struct `{s}`")))?;
@@ -2460,6 +2863,13 @@ impl Gen {
         if let Type::Struct(s, false) = bt {
             return Err(Error::at(pos, format!("writing a field needs a `&mut {s}`, not a `&{s}`")));
         }
+        if let Type::Val(s, false) = bt {
+            let e = Error::at(pos, format!("this `{s}` can't change"));
+            return Err(match &base.kind {
+                ExprKind::Path(p) if p.len() == 1 => e.help(format!("declare it `let mut {}`", p[0])),
+                _ => e,
+            });
+        }
         let t = match op {
             None => self.expr(value, Some(vt))?,
             Some(op) => {
@@ -2502,6 +2912,13 @@ impl Gen {
         if let Type::Struct(s, false) = bt {
             return Err(Error::at(pos, format!("writing a field needs a `&mut {s}`, not a `&{s}`")));
         }
+        if let Type::Val(s, false) = bt {
+            let e = Error::at(pos, format!("this `{s}` can't change"));
+            return Err(match &base.kind {
+                ExprKind::Path(p) if p.len() == 1 => e.help(format!("declare it `let mut {}`", p[0])),
+                _ => e,
+            });
+        }
         let FieldTy::Scalar(vt) = ft else {
             return Err(Error::at(pos, format!("`{name}` is an array; write its bytes with `memcpy` or `store_u8`")));
         };
@@ -2538,7 +2955,15 @@ impl Gen {
 /// Whether a field reached through a reference of type `t` can be
 /// written: through a `&mut`.
 pub fn field_mut(t: Type) -> bool {
-    matches!(t, Type::Struct(_, true))
+    matches!(t, Type::Struct(_, true) | Type::Val(_, true))
+}
+
+/// A struct value a call gives: a copy no name holds, which can't change.
+fn val_rvalue(t: Type) -> Type {
+    match t {
+        Type::Val(s, _) => Type::Val(s, false),
+        t => t,
+    }
 }
 
 thread_local! {
@@ -3309,6 +3734,7 @@ fn breaks(b: &Block) -> bool {
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => expr(x),
             ExprKind::Binary(_, l, r) | ExprKind::Assign(l, _, r) | ExprKind::Index(l, r) => expr(l) || expr(r),
             ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().any(expr),
+            ExprKind::StructLit(_, fields) => fields.iter().any(|(_, x)| expr(x)),
             ExprKind::Repeat(x, _) => expr(x),
             ExprKind::MethodCall(recv, _, args) => expr(recv) || args.iter().any(expr),
             ExprKind::If(c, then, els) => expr(c) || breaks(then) || els.as_deref().is_some_and(expr),

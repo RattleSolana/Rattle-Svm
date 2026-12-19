@@ -477,7 +477,7 @@ impl Resolver<'_> {
             return Ok(());
         }
         // `S::at` and `S::SIZE` for a struct `S`, wherever it is.
-        if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load" | "slice_at")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
+        if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load" | "slice_at" | "zeroed")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
             if let Ok(Some(Target::Item { full, kind: Kind::Struct, .. })) = self.lookup(&path[..path.len() - 1], pos) {
                 let last = path.last().cloned().unwrap_or_default();
                 // `S::load(input)` for an `#[accounts]` struct: its loader;
@@ -515,9 +515,14 @@ impl Resolver<'_> {
             Type::Slice(inner) => return Ok(Type::slice(self.ty(*inner, pos)?)),
             _ => {}
         }
-        let Type::Struct(name, mutable) = t else { return Ok(t) };
+        let (name, mutable, value) = match t {
+            Type::Struct(name, mutable) => (name, mutable, false),
+            Type::Val(name, mutable) => (name, mutable, true),
+            _ => return Ok(t),
+        };
         let path: Vec<String> = name.split("::").map(str::to_string).collect();
         match self.lookup(&path, pos)? {
+            Some(Target::Item { full, kind: Kind::Struct, .. }) if value => Ok(Type::Val(Box::leak(full.into_boxed_str()), mutable)),
             Some(Target::Item { full, kind: Kind::Struct, .. }) => Ok(Type::struct_ref(&full, mutable)),
             None => Ok(t),
             Some(_) => Err(Error::at(pos, format!("`{name}` is not a struct"))),
@@ -559,6 +564,14 @@ impl Resolver<'_> {
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) => self.expr(x)?,
             ExprKind::Array(v) | ExprKind::Tuple(v) => {
                 for a in v {
+                    self.expr(a)?;
+                }
+            }
+            ExprKind::StructLit(name, fields) => {
+                if let Type::Val(full, _) = self.ty(Type::Val(Box::leak(name.clone().into_boxed_str()), false), pos)? {
+                    *name = full.to_string();
+                }
+                for (_, a) in fields {
                     self.expr(a)?;
                 }
             }

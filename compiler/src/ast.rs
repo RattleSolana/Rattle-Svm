@@ -40,6 +40,11 @@ pub enum Type {
     /// A `List<T, N>` field of a struct, by its address: a `u32` length,
     /// then the elements.
     List(&'static ListTy),
+    /// `S`, a struct value: its bytes, in a region of a stack frame (or
+    /// a caller's, for an argument). In a register it is the address of
+    /// those bytes, and whoever takes the value copies them at once. `true`
+    /// when the place holding it can change (a `let mut`).
+    Val(&'static str, bool),
 }
 
 /// What a `List<T, N>` holds, and where.
@@ -145,6 +150,7 @@ impl Type {
     pub fn accepts(self, got: Type) -> bool {
         self == got
             || matches!((self, got), (Type::Struct(a, false), Type::Struct(b, true)) if a == b)
+            || matches!((self, got), (Type::Val(a, _), Type::Val(b, _)) if a == b)
             || matches!((self, got), (Type::Option(a), Type::Option(b)) if a.accepts(*b))
             || matches!((self, got), (Type::Slice(a), Type::Slice(b)) if a.accepts(*b))
             || matches!((self, got), (Type::List(a), Type::List(b))
@@ -235,6 +241,7 @@ impl Type {
             Type::Struct(name, mutable) => {
                 Box::leak(format!("&{}{name}", if mutable { "mut " } else { "" }).into_boxed_str())
             }
+            Type::Val(name, _) => name,
             Type::Tuple(ts) => Box::leak(format!("({})", ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")).into_boxed_str()),
             Type::Option(t) => Box::leak(format!("Option<{}>", t.name()).into_boxed_str()),
             Type::Slice(Type::Bytes) => "&[Pubkey]",
@@ -649,6 +656,10 @@ impl BinOp {
 pub enum UnOp {
     Not,
     Neg,
+    /// `*r`: the struct value a reference points at.
+    Deref,
+    /// `&x` (`&mut x` when `true`): a reference to a struct value.
+    Ref(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -679,6 +690,9 @@ pub enum ExprKind {
     Repeat(Box<Expr>, Box<Expr>),
     /// `(a, b, ..)`: a tuple, of two or more elements.
     Tuple(Vec<Expr>),
+    /// `S { a: x, b: y }`: a struct value, its name and each field given,
+    /// in the order written.
+    StructLit(String, Vec<(String, Expr)>),
     Cast(Box<Expr>, Type),
     If(Box<Expr>, Block, Option<Box<Expr>>),
     While(Box<Expr>, Block),

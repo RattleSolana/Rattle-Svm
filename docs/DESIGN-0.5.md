@@ -87,7 +87,13 @@ argument), and tuples only as `let` and return values of up to 4 words.
 - **What "cheap" means.** A value of at most 4 words (32 bytes) is passed
   and returned in registers, as tuples are now. A larger one is passed
   by a pointer to a copy the caller makes, and returned through a slot
-  the caller provides. A value over 256 bytes is refused, with help to
+  the caller provides. *As built (struct values):* every struct value
+  is passed as a pointer to the caller's copy, whatever its size, and
+  returned through a pointer the caller passes first (in r1). One rule
+  for all sizes keeps a value's fields where its struct's layout puts
+  them (padding and alignment as in memory, so `*r = v` is one copy),
+  and costs a call two instructions more than registers would for the
+  smallest values. Functions taking or returning values aren't inlined. A value over 256 bytes is refused, with help to
   use a reference: the stack is small, and a frame's size is fixed when
   the function is compiled.
 - **Copies.** `let q = p`, `*r = q` and passing a value copy its bytes

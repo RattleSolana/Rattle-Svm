@@ -590,6 +590,7 @@ fn type_name(t: Type) -> String {
         Type::Str => "&str".into(),
         Type::Bytes => "&[u8]".into(),
         Type::Struct(name, m) => format!("&{}{name}", if m { "mut " } else { "" }),
+        Type::Val(name, _) => name.to_string(),
         Type::Tuple(ts) => format!("({})", ts.iter().map(|t| type_name(*t)).collect::<Vec<_>>().join(", ")),
         Type::Option(t) => format!("Option<{}>", type_name(*t)),
         Type::Slice(_) | Type::List(_) => t.name().to_string(),

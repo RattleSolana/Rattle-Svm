@@ -634,7 +634,7 @@ fn unsupported_rust_says_so() {
         ("fn g() -> u64 { let a = [\"x\"; 2]; 0 }", "an array holds integers or `bool`s"),
         ("fn g() -> u64 { 'outer: loop { break; } 0 }", "loop labels aren't supported yet"),
         ("fn g<T>(x: T) -> u64 { 0 }", "generic functions aren't supported yet"),
-        ("struct S { a: u64 }\nfn g() -> u64 { let s = S { a: 1 }; 0 }", "struct values aren't supported yet"),
+        ("struct S { a: u64 }\nfn g() -> u64 { let s = S { a: 1 }; let t = (s, 1u64); 0 }", "a tuple holds"),
         ("type A = u64;", "type aliases aren't supported yet"),
         ("static X: u64 = 1;", "`static` items aren't supported"),
         ("fn g() -> u64 { let x = 1u64; let y = x?; 0 }", "the `?` operator isn't supported yet"),
@@ -951,4 +951,35 @@ fn a_constant_stack_address_is_refused() {
     // stack's frames, where nothing is mapped (it faults when run).
     rattlec::compile("use sol::*;\nfn entrypoint() -> u64 { store_u64(0x3_0000_0000, 1); load_u64(0x4_0000_0000) }").unwrap();
     rattlec::compile("use sol::*;\nfn entrypoint() -> u64 { store_u128(0x2_a737_ea27, 1); 0 }").unwrap();
+}
+
+/// 0.5.0's struct values: what is refused, and with what message.
+#[test]
+fn struct_value_misuse_is_refused() {
+    let types = "use sol::*;\n#[repr(C)]\nstruct P { x: u64, y: u64 }\n#[repr(C)]\nstruct Huge { a: [u8; 300] }\n#[repr(C)]\nstruct WithArray { n: u64, a: [u64; 4] }\n#[repr(C)]\nstruct Empty {}\n";
+    for (body, want) in [
+        ("fn entrypoint() -> u64 { let p = P { x: 1 }; p.x }", "doesn't give `y`"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2, z: 3 }; p.x }", "has no field `z`"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, x: 2, y: 3 }; p.x }", "`x` is given twice"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; p.x = 5; p.x }", "can't change"),
+        ("fn f(p: &mut P) {}\nfn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; f(&mut p); 0 }", "is not `mut`"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; p = P { x: 3, y: 4 }; 0 }", "is not `mut`"),
+        ("fn entrypoint() -> u64 { let h = Huge::zeroed(); 0 }", "a struct value is at most 256"),
+        ("fn entrypoint() -> u64 { let w = WithArray { n: 1, a: 0 }; 0 }", "start from `WithArray::zeroed()`"),
+        ("fn entrypoint() -> u64 { let e = Empty::zeroed(); 0 }", "has no fields"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; let t = (p, 1u64); 0 }", "a tuple holds"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; let o = Some(p); 0 }", "is not supported"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; let q = P { x: 1, y: 2 }; if p == q { 1 } else { 0 } }", "compare"),
+        ("fn entrypoint() -> u64 { let r = P::at(0x3_0000_0000); let v: P = r; v.x }", "read the value it points at with `*`"),
+        ("fn entrypoint() -> u64 { let q = Q { x: 1 }; 0 }", "unknown type `Q`"),
+        ("fn f(p: Q) {}\nfn entrypoint() -> u64 { 0 }", "unknown type `Q`"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; log_u64(p, 0, 0, 0, 0); 0 }", "can't go here"),
+        ("fn entrypoint() -> P { P { x: 1, y: 2 } }", "the entry point must be"),
+        ("fn entrypoint() -> u64 { let p = P { x: 1, y: 2 }; let n = *p; 0 }", "`*` reads a struct through a reference"),
+        ("fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; p += P { x: 1, y: 1 }; 0 }", "only be assigned with `=`"),
+    ] {
+        let src = format!("{types}{body}");
+        let e = rattlec::compile(&src).map(|_| ()).expect_err(body).render();
+        assert!(e.contains(want), "{body}\n---\n{e}");
+    }
 }

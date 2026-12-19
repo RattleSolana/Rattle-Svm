@@ -19,6 +19,11 @@ use crate::ast::*;
 pub const HEAP_START: u64 = 0x3_0000_0000;
 pub const HEAP_SIZE: usize = 32 * 1024;
 pub const INPUT_START: u64 = 0x4_0000_0000;
+/// Struct values live in a stack of their own, as the compiled program's
+/// live in its frames: the same addresses, which no program can name (a
+/// constant one is refused) and nothing compares.
+pub const STACK_START: u64 = 0x2_0000_0000;
+const STACK_SIZE: usize = 256 * 1024;
 
 /// Why a run stopped without returning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +83,8 @@ pub fn run(program: &Program, config: Config) -> Outcome {
         logs: Vec::new(),
         heap: vec![0; HEAP_SIZE],
         input: config.input,
+        stack: vec![0; STACK_SIZE],
+        sp: 0,
         slot: config.slot,
         rent: config.rent,
         steps: 0,
@@ -229,6 +236,9 @@ struct Machine<'a> {
     logs: Vec<String>,
     heap: Vec<u8>,
     input: Vec<u8>,
+    /// Struct values, and the first free byte.
+    stack: Vec<u8>,
+    sp: usize,
     slot: u64,
     rent: (u64, f64),
     steps: u64,
@@ -262,6 +272,7 @@ impl<'a> Machine<'a> {
     }
 
     fn call_fn(&mut self, f: &'a FnDef, args: Vec<V>) -> R {
+        let sp = self.sp;
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret);
         for (p, v) in f.params.iter().zip(args) {
@@ -274,10 +285,14 @@ impl<'a> Machine<'a> {
         };
         self.scopes = saved_scopes;
         self.ret = saved_ret;
+        // A struct value it gives is read (copied) before anything else
+        // takes these bytes.
+        self.sp = sp;
         result
     }
 
     fn block(&mut self, b: &Block, expected: Option<Type>) -> R {
+        let sp = self.sp;
         self.scopes.push(HashMap::new());
         let result = (|| {
             for s in &b.stmts {
@@ -289,12 +304,21 @@ impl<'a> Machine<'a> {
             }
         })();
         self.scopes.pop();
+        if !matches!(result, Ok(V::Int(_, Type::Val(..)))) {
+            self.sp = sp;
+        }
         result
     }
 
     fn stmt(&mut self, s: &Stmt) -> Result<(), Flow> {
         match s {
             Stmt::Let { name, mutable, ty, init, .. } => {
+                if let Some(Type::Val(s, _)) = ty.or_else(|| self.type_of(init)) {
+                    let at = self.alloc_val(s)?;
+                    self.value_into(init, s, at)?;
+                    self.scopes.last_mut().unwrap().insert(name.clone(), (V::Int(at as u128, Type::Val(s, *mutable)), *mutable));
+                    return Ok(());
+                }
                 let v = self.expr(init, *ty)?;
                 self.scopes.last_mut().unwrap().insert(name.clone(), (v, *mutable));
             }
@@ -369,7 +393,16 @@ impl<'a> Machine<'a> {
                 let ts: Option<Vec<Type>> = elems.iter().map(|e| self.type_in(e, locals)).collect();
                 ts.map(Type::tuple)
             }
+            ExprKind::Unary(UnOp::Deref, x) => match self.type_in(x, locals)? {
+                Type::Struct(s, _) => Some(Type::Val(s, false)),
+                _ => None,
+            },
+            ExprKind::Unary(UnOp::Ref(true), x) => match self.type_in(x, locals)? {
+                Type::Val(s, _) | Type::Struct(s, _) => Some(Type::Struct(s, true)),
+                _ => None,
+            },
             ExprKind::Unary(_, x) => self.type_in(x, locals),
+            ExprKind::StructLit(name, _) => Some(Type::Val(Box::leak(name.clone().into_boxed_str()), false)),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
                     Some(Type::Bool)
@@ -380,13 +413,19 @@ impl<'a> Machine<'a> {
                 }
             }
             ExprKind::Assign(..) => Some(Type::Unit),
+            ExprKind::Call(path, _) if path.len() == 2 && path[1] == "zeroed" && self.structs.contains_key(&path[0]) => {
+                Some(Type::Val(Box::leak(path[0].clone().into_boxed_str()), false))
+            }
             ExprKind::Call(path, _) if path.len() == 2 && self.structs.contains_key(&path[0]) => {
                 Some(Type::struct_ref(&path[0], true))
             }
             ExprKind::Call(path, _) => {
                 let name = path.last()?;
                 if let Some(f) = self.fns.get(name) {
-                    return Some(f.ret);
+                    return Some(match f.ret {
+                        Type::Val(s, _) => Type::Val(s, false),
+                        t => t,
+                    });
                 }
                 Some(match name.as_str() {
                     "load_u8" => Type::U8,
@@ -470,6 +509,20 @@ impl<'a> Machine<'a> {
                 }
                 unsupported(format!("unknown name `{}`", path.join("::")))
             }
+            ExprKind::Unary(UnOp::Deref, x) => match self.expr(x, None)? {
+                V::Int(a, Type::Struct(s, _)) => Ok(V::Int(a, Type::Val(s, false))),
+                _ => unsupported("`*` of a non-reference"),
+            },
+            ExprKind::Unary(UnOp::Ref(true), x) => match self.expr(x, None)? {
+                V::Int(a, Type::Val(s, _) | Type::Struct(s, _)) => Ok(V::Int(a, Type::Struct(s, true))),
+                _ => unsupported("`&mut` of a non-struct"),
+            },
+            ExprKind::StructLit(name, _) => {
+                let s: &'static str = Box::leak(name.clone().into_boxed_str());
+                let at = self.alloc_val(s)?;
+                self.value_into(e, s, at)?;
+                Ok(V::Int(at as u128, Type::Val(s, false)))
+            }
             ExprKind::Unary(op, x) => {
                 // A negative literal: `-128i8` fits where `128i8` doesn't.
                 if let (UnOp::Neg, ExprKind::Int(v, suffix)) = (op, &x.kind) {
@@ -528,6 +581,16 @@ impl<'a> Machine<'a> {
                         Ok(V::Int(t.wrap(v), t))
                     }
                 }
+            }
+            ExprKind::Assign(place, None, value) if self.value_place(place).is_some() => {
+                let (target, s) = self.value_place(place).unwrap();
+                let tmp = self.alloc_val(s)?;
+                self.value_into(value, s, tmp)?;
+                let at = self.expr(target, None)?.word();
+                let size = self.structs.get(s).map_or(0, |l| l.size);
+                let bytes = self.read(tmp, size)?;
+                self.write(at, &bytes)?;
+                Ok(V::Unit)
             }
             ExprKind::Assign(place, Some(op), value)
                 if !matches!(place.kind, ExprKind::Path(_))
@@ -1020,6 +1083,11 @@ impl<'a> Machine<'a> {
                 _ => unsupported("__str_unchecked of a non-slice"),
             };
         }
+        if path.len() == 2 && self.structs.contains_key(&path[0]) && path[1] == "zeroed" {
+            let s: &'static str = Box::leak(path[0].clone().into_boxed_str());
+            let at = self.alloc_val(s)?;
+            return Ok(V::Int(at as u128, Type::Val(s, false)));
+        }
         if path.len() == 2 && self.structs.contains_key(&path[0]) && path[1] == "at" {
             let at = self.expr(&args[0], Some(Type::U64))?.word();
             return Ok(V::Int(at as u128, Type::struct_ref(&path[0], true)));
@@ -1030,11 +1098,38 @@ impl<'a> Machine<'a> {
             return self.builtin(name, args);
         }
         let Some(f) = self.fns.get(name).copied() else { return unsupported(format!("unknown function `{name}`")) };
+        // A struct value comes back to a region of the caller's, made first.
+        let dst = match f.ret {
+            Type::Val(s, _) => Some((s, self.alloc_val(s)?)),
+            _ => None,
+        };
         let mut values = Vec::new();
         for (a, p) in args.iter().zip(&f.params) {
-            values.push(self.expr(a, Some(p.ty))?);
+            values.push(match p.ty {
+                // A copy, in the caller's frame.
+                Type::Val(s, _) => {
+                    let at = self.alloc_val(s)?;
+                    self.value_into(a, s, at)?;
+                    V::Int(at as u128, Type::Val(s, false))
+                }
+                // A value where a reference goes: its own bytes.
+                Type::Struct(s, m) => match self.expr(a, Some(p.ty))? {
+                    V::Int(at, Type::Val(..)) => V::Int(at, Type::Struct(s, m)),
+                    v => v,
+                },
+                t => self.expr(a, Some(t))?,
+            });
         }
-        self.call_fn(f, values)
+        let v = self.call_fn(f, values)?;
+        match (dst, v) {
+            (Some((s, at)), V::Int(from, Type::Val(..))) => {
+                let size = self.structs.get(s).map_or(0, |l| l.size);
+                let bytes = self.read(from as u64, size)?;
+                self.write(at, &bytes)?;
+                Ok(V::Int(at as u128, Type::Val(s, false)))
+            }
+            (_, v) => Ok(v),
+        }
     }
 
     fn builtin(&mut self, name: &str, args: &[Expr]) -> R {
@@ -1178,7 +1273,7 @@ impl<'a> Machine<'a> {
     }
 
     fn field(&self, t: Type, name: &str) -> Option<(u64, FieldTy)> {
-        let Type::Struct(s, _) = t else { return None };
+        let (Type::Struct(s, _) | Type::Val(s, _)) = t else { return None };
         self.structs.get(s)?.fields.iter().find(|f| f.0 == name).map(|f| (f.1, f.2))
     }
 
@@ -1209,28 +1304,114 @@ impl<'a> Machine<'a> {
     }
 
     /// The region holding `len` bytes at `addr`, and the offset into it.
-    fn region(&mut self, addr: u64, len: u64) -> Result<(bool, usize), Flow> {
+    fn region(&mut self, addr: u64, len: u64) -> Result<(u8, usize), Flow> {
         let within = |start: u64, size: usize| addr >= start && addr.checked_add(len).is_some_and(|end| end <= start + size as u64);
         if within(HEAP_START, HEAP_SIZE) {
-            Ok((true, (addr - HEAP_START) as usize))
+            Ok((0, (addr - HEAP_START) as usize))
         } else if within(INPUT_START, self.input.len()) {
-            Ok((false, (addr - INPUT_START) as usize))
+            Ok((1, (addr - INPUT_START) as usize))
+        } else if within(STACK_START, self.stack.len()) {
+            Ok((2, (addr - STACK_START) as usize))
         } else {
             stop(Stop::Fault(format!("access to {len} bytes at {addr:#x}")))
         }
     }
 
+    fn memory(&mut self, which: u8) -> &mut Vec<u8> {
+        match which {
+            0 => &mut self.heap,
+            1 => &mut self.input,
+            _ => &mut self.stack,
+        }
+    }
+
     fn read(&mut self, addr: u64, len: u64) -> Result<Vec<u8>, Flow> {
-        let (heap, at) = self.region(addr, len)?;
-        let mem = if heap { &self.heap } else { &self.input };
-        Ok(mem[at..at + len as usize].to_vec())
+        let (which, at) = self.region(addr, len)?;
+        Ok(self.memory(which)[at..at + len as usize].to_vec())
     }
 
     fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), Flow> {
-        let (heap, at) = self.region(addr, bytes.len() as u64)?;
-        let mem = if heap { &mut self.heap } else { &mut self.input };
-        mem[at..at + bytes.len()].copy_from_slice(bytes);
+        let (which, at) = self.region(addr, bytes.len() as u64)?;
+        self.memory(which)[at..at + bytes.len()].copy_from_slice(bytes);
         Ok(())
+    }
+
+    // ------------------------------------------------------ struct values
+
+    /// A zeroed region of the stack for a `s` value: its address.
+    fn alloc_val(&mut self, s: &str) -> Result<u64, Flow> {
+        let size = self.structs.get(s).map_or(0, |l| l.size) as usize;
+        let words = size.div_ceil(8) * 8;
+        if self.sp + words > self.stack.len() {
+            return stop(Stop::Fault("the stack is full".to_string()));
+        }
+        let at = self.sp;
+        self.stack[at..at + words].fill(0);
+        self.sp += words;
+        Ok(STACK_START + at as u64)
+    }
+
+    /// For `place = value` with a struct value: the expression giving the
+    /// address the value goes to, and the struct.
+    fn value_place<'e>(&self, place: &'e Expr) -> Option<(&'e Expr, &'static str)> {
+        match &place.kind {
+            ExprKind::Unary(UnOp::Deref, r) => match self.type_of(r)? {
+                Type::Struct(s, _) => Some((r, s)),
+                _ => None,
+            },
+            ExprKind::Field(base, name) => match self.field(self.type_of(base)?, name)? {
+                (_, FieldTy::Embed(Type::Struct(s, _), ..)) => Some((place, s)),
+                _ => None,
+            },
+            ExprKind::Path(p) if p.len() == 1 => match self.lookup(&p[0])? {
+                (V::Int(_, Type::Val(s, _)), _) => Some((place, s)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `e`, a `s` value, into the bytes at `at`.
+    fn value_into(&mut self, e: &Expr, s: &'static str, at: u64) -> Result<(), Flow> {
+        let size = self.structs.get(s).map_or(0, |l| l.size);
+        match &e.kind {
+            ExprKind::StructLit(_, fields) => {
+                for (name, fe) in fields {
+                    let Some((off, ft)) = self.field(Type::Struct(s, true), name) else { return unsupported("an unknown field") };
+                    let to = at + off;
+                    match ft {
+                        FieldTy::Scalar(vt) => {
+                            let v = self.expr(fe, Some(vt))?;
+                            let width = if vt == Type::Bool { 1 } else { vt.bits() as usize / 8 };
+                            let bytes: Vec<u8> = (0..width).map(|i| (v.int() >> (8 * i)) as u8).collect();
+                            self.write(to, &bytes)?;
+                        }
+                        FieldTy::Embed(Type::Struct(inner, _), ..) => self.value_into(fe, inner, to)?,
+                        FieldTy::Bytes(n) => {
+                            let bytes = match self.expr(fe, Some(Type::Bytes))? {
+                                V::Bytes(b, _) => b,
+                                V::Mem(a, len) => self.read(a, len)?,
+                                _ => return unsupported("bytes of a non-slice"),
+                            };
+                            if bytes.len() as u64 != n {
+                                return Err(self.panic(fe.pos, "a field of bytes is given another length"));
+                            }
+                            self.write(to, &bytes)?;
+                        }
+                        _ => return unsupported("a struct literal giving an array"),
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Call(p, _) if p.len() == 2 && p[1] == "zeroed" && self.structs.contains_key(&p[0]) => {
+                self.write(at, &vec![0; size as usize])
+            }
+            _ => {
+                let from = self.expr(e, Some(Type::Val(s, false)))?.word();
+                let bytes = self.read(from, size)?;
+                self.write(at, &bytes)
+            }
+        }
     }
 }
 
