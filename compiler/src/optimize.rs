@@ -10,9 +10,15 @@
 //!    calls. A load or store of such a slot becomes a register move. A
 //!    function whose stack address escapes (`slot()`, long argument lists)
 //!    or that uses r6..r9 itself keeps its slots.
-//! 2. **Copy and constant propagation**, within straight-line code: a use of
-//!    a register that holds a copy of another uses the original, and one
-//!    that holds a known constant uses an immediate operand.
+//! 2. **Copy and constant propagation**, over each function's control flow
+//!    (where paths join, what they all agree on): a use of a register that
+//!    holds a copy of another uses the original, one that holds a known
+//!    constant uses an immediate operand, and a load or store at a constant
+//!    address goes through a register holding a nearby constant. It starts
+//!    from what is known on entry: arguments every call passes the same
+//!    constant in, and for the entry point, the input region's address in
+//!    r1. A function whose frame's address never leaves it keeps what it
+//!    knows about its stack slots across calls and stores elsewhere.
 //! 3. **Constant folding**: an operation on known values becomes a load of
 //!    the result, and a conditional jump on known values becomes a jump or
 //!    nothing, so checks that can't fail disappear.
@@ -204,6 +210,32 @@ fn removable(n: &Node) -> bool {
     }
 }
 
+/// A memory access at a constant address `base + off`, where another
+/// register holds a constant close enough, goes through that register with
+/// an adjusted offset, so the base's own constant may become unused. The
+/// address is the same, so the access is too. Prefers r6..r9, which calls
+/// keep, then the lowest register.
+fn rebase(st: &State, base: &mut Reg, off: &mut i16) {
+    if *base == R10 {
+        return;
+    }
+    let Some(c) = st.constant(*base) else { return };
+    let addr = c.wrapping_add(*off as i64 as u64);
+    for r in [6, 7, 8, 9, 0, 1, 2, 3, 4, 5] {
+        if r == *base {
+            continue;
+        }
+        if let Some(b) = st.constant(r) {
+            let d = addr.wrapping_sub(b) as i64;
+            if let Ok(o) = i16::try_from(d) {
+                *base = r;
+                *off = o;
+                return;
+            }
+        }
+    }
+}
+
 /// A load of the constant `v` into `dst`.
 fn load_const(dst: Reg, v: u64) -> (Insn, Option<Insn>) {
     match as_imm(v) {
@@ -243,13 +275,14 @@ pub fn optimize(out: &mut Output) {
     let mut starts: Vec<usize> = out.functions.iter().map(|(_, pc)| node_at[*pc]).collect();
     let mut entry = node_at[out.entry];
 
-    let mut opt = Optimizer { nodes, exit_uses: Default::default() };
+    let mut opt = Optimizer { nodes, exit_uses: Default::default(), seeds: Default::default() };
     let ranges = opt.ranges(&starts);
     for &(s, e) in &ranges {
         opt.promote(s, e);
     }
     for _ in 0..20 {
         let mut changed = false;
+        opt.find_seeds(&starts, entry);
         for (s, e) in opt.ranges(&starts) {
             changed |= opt.propagate(s, e);
             changed |= opt.jumps(s, e);
@@ -307,6 +340,10 @@ struct Optimizer {
     /// For each function, by its first node: the registers its callers can
     /// read when it returns. Missing means r0..r5.
     exit_uses: std::collections::HashMap<usize, u16>,
+    /// For each function, by its first node: argument registers that hold
+    /// the same constant at every call (for the entry point, r1 holds the
+    /// input region's address).
+    seeds: std::collections::HashMap<usize, Vec<(Reg, u64)>>,
 }
 
 /// What a register is known to hold.
@@ -318,6 +355,7 @@ enum Val {
     Copy(Reg),
 }
 
+#[derive(Clone, PartialEq)]
 struct State {
     regs: [Val; 11],
     /// Stack slots, by offset from r10, whose contents are known.
@@ -371,6 +409,18 @@ impl State {
             None => Val::Copy(self.original(src)),
         };
         self.slots.push((off, v));
+    }
+
+    /// What both `self` and `other` know: where two paths join.
+    fn meet(&self, other: &State) -> State {
+        let mut regs = [Val::Unknown; 11];
+        for r in 0..11 {
+            if self.regs[r] == other.regs[r] {
+                regs[r] = self.regs[r];
+            }
+        }
+        let slots = self.slots.iter().filter(|s| other.slots.contains(s)).copied().collect();
+        State { regs, slots }
     }
 
     fn slot(&self, off: i16) -> Option<Val> {
@@ -476,29 +526,161 @@ impl Optimizer {
         set
     }
 
-    fn propagate(&mut self, s: usize, e: usize) -> bool {
-        let leaders = self.leaders(s, e);
-        let mut st = State::new();
-        let mut changed = false;
-        for k in s..e {
-            if self.nodes[k].dead {
+    /// Constant arguments: for each function, the registers among r1..r5
+    /// set to the same constant (`mov` or `lddw`, in the same straight-line
+    /// code) before every call to it. The runtime starts the entry point
+    /// with r1 holding the input region's address, 0x4_0000_0000: the VM
+    /// sets `registers[1] = MM_INPUT_START` before the first instruction.
+    fn find_seeds(&mut self, starts: &[usize], entry: usize) {
+        self.seeds.clear();
+        let ranges = self.ranges(starts);
+        let is_start = |t: usize| ranges.iter().any(|&(s, _)| s == t);
+        // An indirect call (`callx`) could go anywhere: no seeds at all.
+        if self.nodes.iter().any(|n| !n.dead && n.insn.opc == sbpf::CALLX) {
+            return;
+        }
+        let mut leaders = HashSet::new();
+        for &(s, e) in &ranges {
+            leaders.extend(self.leaders(s, e));
+        }
+        let mut found: std::collections::HashMap<usize, [Option<u64>; 6]> = Default::default();
+        let mut entry_args = [None; 6];
+        entry_args[1] = Some(sbpf::MM_INPUT_START);
+        found.insert(entry, entry_args);
+        for (k, n) in self.nodes.iter().enumerate() {
+            if n.dead || !is_call(&n.insn) {
                 continue;
             }
-            if leaders.contains(&k) {
-                st = State::new();
+            let Some(t) = n.target else { continue };
+            if !is_start(t) {
+                return;
             }
-            let before = (self.nodes[k].insn, self.nodes[k].hi);
-            self.propagate_one(k, &mut st);
-            let n = &self.nodes[k];
-            if n.dead || (n.insn, n.hi) != before {
-                changed = true;
+            let mut args = [None; 6];
+            for (r, arg) in args.iter_mut().enumerate().skip(1) {
+                // The last write to r before the call, in the same block.
+                let mut j = k;
+                while j > 0 && !leaders.contains(&j) {
+                    j -= 1;
+                    let m = &self.nodes[j];
+                    if m.dead {
+                        continue;
+                    }
+                    if defs(m) & bit(r as Reg) != 0 {
+                        *arg = match m.insn.opc {
+                            sbpf::MOV64_K => Some(imm64(m.insn.imm)),
+                            sbpf::LDDW => Some((m.insn.imm as u32 as u64) | ((m.hi.unwrap().imm as u32 as u64) << 32)),
+                            _ => None,
+                        };
+                        break;
+                    }
+                }
+            }
+            let slot = found.entry(t).or_insert(args);
+            for r in 1..6 {
+                if slot[r] != args[r] {
+                    slot[r] = None;
+                }
+            }
+        }
+        for (t, args) in found {
+            let v: Vec<(Reg, u64)> = (1..6).filter_map(|r| args[r].map(|c| (r as Reg, c))).collect();
+            if !v.is_empty() {
+                self.seeds.insert(t, v);
+            }
+        }
+    }
+
+    /// Copy and constant propagation over the function's control flow: what
+    /// is known at the start of each block is what every path into it
+    /// agrees on, found by iterating until nothing changes; then each
+    /// instruction is rewritten with what is known just before it.
+    fn propagate(&mut self, s: usize, e: usize) -> bool {
+        let leaders = self.leaders(s, e);
+        let private = self.private_slots(s, e).is_some();
+        let mut blocks: Vec<usize> = leaders.iter().copied().filter(|&k| k >= s && k < e).collect();
+        blocks.sort_unstable();
+        let mut start = State::new();
+        for &(r, c) in self.seeds.get(&s).map(|v| v.as_slice()).unwrap_or(&[]) {
+            start.regs[r as usize] = Val::Const(c);
+        }
+        let mut ins: std::collections::HashMap<usize, State> = Default::default();
+        ins.insert(s, start);
+        let merge = |ins: &mut std::collections::HashMap<usize, State>, t: usize, st: &State| -> bool {
+            match ins.get_mut(&t) {
+                None => {
+                    ins.insert(t, st.clone());
+                    true
+                }
+                Some(old) => {
+                    let m = old.meet(st);
+                    if m != *old {
+                        *old = m;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        for _ in 0..1000 {
+            let mut changed = false;
+            for (bi, &b) in blocks.iter().enumerate() {
+                let Some(mut st) = ins.get(&b).cloned() else { continue };
+                let end = blocks.get(bi + 1).copied().unwrap_or(e);
+                let mut falls = true;
+                for k in b..end {
+                    let n = self.nodes[k];
+                    if n.dead {
+                        continue;
+                    }
+                    let mut copy = n;
+                    Self::step(&mut copy, &mut st, private);
+                    if let Some(t) = n.target {
+                        if class(n.insn.opc) == JMP && !is_call(&n.insn) && t >= s && t < e {
+                            changed |= merge(&mut ins, t, &st);
+                        }
+                    }
+                    if is_ja(&n.insn) || is_exit(&n.insn) {
+                        falls = false;
+                        break;
+                    }
+                }
+                if falls && end < e {
+                    changed |= merge(&mut ins, end, &st);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut changed = false;
+        for (bi, &b) in blocks.iter().enumerate() {
+            // No path reaches a block without a state; leave it to the
+            // unreachable-code pass.
+            let Some(mut st) = ins.get(&b).cloned() else { continue };
+            let end = blocks.get(bi + 1).copied().unwrap_or(e);
+            for k in b..end {
+                if self.nodes[k].dead {
+                    continue;
+                }
+                let before = (self.nodes[k].insn, self.nodes[k].hi);
+                let mut n = self.nodes[k];
+                Self::step(&mut n, &mut st, private);
+                self.nodes[k] = n;
+                if n.dead || (n.insn, n.hi) != before {
+                    changed = true;
+                }
             }
         }
         changed
     }
 
-    fn propagate_one(&mut self, k: usize, st: &mut State) {
-        let n = &mut self.nodes[k];
+    /// One instruction: rewrites it with what `st` knows, and updates `st`.
+    /// `private`: the function's frame address never leaves it, so only its
+    /// own stack loads and stores touch its slots. Programs can't reach the
+    /// stack by address (it is the compiler's own; see the language
+    /// reference's memory map), and nothing hands the frame to a callee.
+    fn step(n: &mut Node, st: &mut State, private: bool) {
         let mut i = n.insn;
         match class(i.opc) {
             ALU64 => {
@@ -576,16 +758,18 @@ impl Optimizer {
                     }
                 }
                 i.src = st.original(i.src);
+                rebase(st, &mut i.src, &mut i.off);
                 n.insn = i;
                 st.write(i.dst, Val::Unknown);
             }
             STX => {
                 i.src = st.original(i.src);
                 i.dst = st.original(i.dst);
+                rebase(st, &mut i.dst, &mut i.off);
                 n.insn = i;
                 if i.opc == sbpf::STXDW && i.dst == R10 {
                     st.store_slot(i.off, i.src);
-                } else {
+                } else if !private {
                     // It may write anywhere, the stack included.
                     st.slots.clear();
                 }
@@ -595,7 +779,9 @@ impl Optimizer {
                     st.write(r, Val::Unknown);
                 }
                 // A call may write the stack through a pointer it was given.
-                st.slots.clear();
+                if !private {
+                    st.slots.clear();
+                }
             }
             JMP if is_cond(&i) => {
                 let op = i.opc & 0xf0;

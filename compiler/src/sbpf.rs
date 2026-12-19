@@ -78,6 +78,8 @@ pub const JLE_X: u8 = 0xbd;
 pub const JGT_K: u8 = 0x25;
 pub const JGE_K: u8 = 0x35;
 pub const CALL: u8 = 0x85;
+/// A call to an address in a register.
+pub const CALLX: u8 = 0x8d;
 pub const EXIT: u8 = 0x95;
 
 /// One 8-byte instruction.
