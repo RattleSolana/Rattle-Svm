@@ -192,3 +192,111 @@ mod counter {
         assert_eq!(count(&s), u64::MAX);
     }
 }
+
+mod amm {
+    use super::*;
+    use solana_account::Account;
+    use solana_instruction::AccountMeta;
+
+    /// The reference: the same formula in 128-bit Rust.
+    fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64 {
+        let fee = amount_in / 1000 * 3 + (amount_in % 1000) * 3 / 1000;
+        let dx = (amount_in - fee) as u128;
+        (reserve_out as u128 * dx / (reserve_in as u128 + dx)) as u64
+    }
+
+    struct Pool {
+        svm: LiteSVM,
+        id: Address,
+        payer: Keypair,
+        pool: Address,
+    }
+
+    fn pool(owned: bool) -> Pool {
+        let mut svm = LiteSVM::new().with_mainnet_features();
+        let id = Address::new_unique();
+        svm.add_program(id, &example("amm")).unwrap();
+        let payer = Keypair::new();
+        svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+        let pool = Address::new_unique();
+        let owner = if owned { id } else { Address::new_unique() };
+        svm.set_account(pool, Account { lamports: 1_000_000_000, data: vec![0; 24], owner, executable: false, rent_epoch: 0 }).unwrap();
+        Pool { svm, id, payer, pool }
+    }
+
+    fn send(p: &mut Pool, tag: u64, a: u64, b: u64) -> Result<Vec<String>, (String, Vec<String>)> {
+        let mut data = tag.to_le_bytes().to_vec();
+        data.extend_from_slice(&a.to_le_bytes());
+        data.extend_from_slice(&b.to_le_bytes());
+        let ix = Instruction { program_id: p.id, accounts: vec![AccountMeta::new(p.pool, false)], data };
+        p.svm.expire_blockhash();
+        let tx = Transaction::new(&[&p.payer], Message::new(&[ix], Some(&p.payer.pubkey())), p.svm.latest_blockhash());
+        p.svm.send_transaction(tx).map(|m| m.logs).map_err(|e| (format!("{:?}", e.err), e.meta.logs))
+    }
+
+    fn reserves(p: &Pool) -> (u64, u64) {
+        let d = p.svm.get_account(&p.pool).unwrap().data;
+        let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+        (word(8), word(16))
+    }
+
+    #[test]
+    fn swaps_match_the_formula_and_k_never_falls() {
+        let mut p = pool(true);
+        let (mut x, mut y) = (1_000_000_000_000u64, 5_000_000_000_000u64);
+        send(&mut p, 0, x, y).unwrap();
+        assert_eq!(reserves(&p), (x, y));
+        let mut s: u64 = 42;
+        for i in 0..300 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let x_for_y = i % 2 == 0;
+            let (rin, rout) = if x_for_y { (x, y) } else { (y, x) };
+            let amount = 1 + s % (rin / 10);
+            let want = amount_out(amount, rin, rout);
+            let logs = send(&mut p, if x_for_y { 1 } else { 2 }, amount, want)
+                .unwrap_or_else(|(e, l)| panic!("swap {i}: {e} {l:#?}"));
+            assert!(logs.iter().any(|l| l.contains(&format!("{want:#x}"))));
+            let k_before = x as u128 * y as u128;
+            if x_for_y { x += amount; y -= want } else { y += amount; x -= want }
+            assert_eq!(reserves(&p), (x, y), "swap {i}");
+            assert!(x as u128 * y as u128 >= k_before, "k fell at swap {i}");
+        }
+    }
+
+    #[test]
+    fn mul_div_is_exact_at_the_edges() {
+        // Huge reserves push a · b far past 64 bits.
+        let mut p = pool(true);
+        let (x, y) = (u64::MAX / 4, u64::MAX / 3);
+        send(&mut p, 0, x, y).unwrap();
+        let amount = u64::MAX / 8;
+        let want = amount_out(amount, x, y);
+        send(&mut p, 1, amount, want).unwrap();
+        assert_eq!(reserves(&p), (x + amount, y - want));
+    }
+
+    #[test]
+    fn slippage_protects_the_trader() {
+        let mut p = pool(true);
+        send(&mut p, 0, 1_000_000, 1_000_000).unwrap();
+        let want = amount_out(1000, 1_000_000, 1_000_000);
+        let (err, _) = send(&mut p, 1, 1000, want + 1).unwrap_err();
+        assert!(err.contains("Custom(5)"), "{err}");
+        assert_eq!(reserves(&p), (1_000_000, 1_000_000));
+    }
+
+    #[test]
+    fn refuses_what_it_should() {
+        let mut p = pool(true);
+        assert!(send(&mut p, 1, 10, 0).unwrap_err().0.contains("Custom(4)"), "swap before init");
+        assert!(send(&mut p, 0, 0, 5).unwrap_err().0.contains("Custom(6)"), "empty reserve");
+        send(&mut p, 0, 1000, 1000).unwrap();
+        assert!(send(&mut p, 0, 1, 1).unwrap_err().0.contains("Custom(3)"), "init twice");
+        assert!(send(&mut p, 1, 0, 0).unwrap_err().0.contains("Custom(6)"), "zero swap");
+        assert!(send(&mut p, 9, 1, 1).unwrap_err().0.contains("Custom(1)"), "unknown tag");
+        let mut q = pool(false);
+        assert!(send(&mut q, 0, 1, 1).unwrap_err().0.contains("Custom(2)"), "not owned");
+    }
+}

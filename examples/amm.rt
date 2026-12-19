@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+//! A constant-product AMM: x · y = k, with a 0.3% fee.
+//!
+//! The pool is one account, owned by this program, with 24 bytes of data:
+//! an initialized flag, then reserve X and reserve Y (u64 each). Reserves are
+//! virtual: this version moves no tokens, only the pool's numbers.
+//!
+//! Instruction data is three little-endian u64s: tag, a, b.
+//!   tag 0  init(reserve_x = a, reserve_y = b)
+//!   tag 1  swap X for Y: pay a of X, get at least b of Y
+//!   tag 2  swap Y for X: pay a of Y, get at least b of X
+//!
+//! Accounts: [0] the pool, writable.
+
+use sol::{log, log_u64, load_u64, store_u64};
+
+const UNKNOWN_INSTRUCTION: u64 = 1;
+const NOT_OWNED: u64 = 2;
+const ALREADY_INITIALIZED: u64 = 3;
+const NOT_INITIALIZED: u64 = 4;
+const SLIPPAGE: u64 = 5;
+const ZERO_AMOUNT: u64 = 6;
+const NO_LIQUIDITY: u64 = 7;
+const BAD_INPUT: u64 = 8;
+
+/// The fee, in thousandths of the amount paid in.
+const FEE_PER_THOUSAND: u64 = 3;
+
+/// Solana's input region, for one account that isn't a duplicate.
+const ACCOUNT: u64 = 8;
+const IS_WRITABLE: u64 = ACCOUNT + 2;
+const OWNER: u64 = ACCOUNT + 40;
+const DATA_LEN: u64 = ACCOUNT + 80;
+const DATA: u64 = ACCOUNT + 88;
+const GROWTH_ROOM: u64 = 10240;
+
+/// The pool's fields, as offsets into its data.
+const INITIALIZED: u64 = 0;
+const RESERVE_X: u64 = 8;
+const RESERVE_Y: u64 = 16;
+const POOL_SIZE: u64 = 24;
+
+const LOW_32: u64 = 0xffff_ffff;
+
+/// The high 64 bits of the 128-bit product a · b.
+#[total]
+#[never_panics]
+fn mul_hi(a: u64, b: u64) -> u64
+    ensures { result ≡ (a * b) / 2 ^ 64 }
+{
+    let a0 = a & LOW_32;
+    let a1 = a >> 32;
+    let b0 = b & LOW_32;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32) + (p01 & LOW_32) + (p10 & LOW_32);
+    p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+}
+
+/// ⌊a · b / c⌋, computed in 128 bits. Requires the result to fit 64 bits.
+#[total]
+fn mul_div(a: u64, b: u64, c: u64) -> u64
+    requires { c > 0 ∧ a * b / c < 2 ^ 64 }
+    ensures { result ≡ (a * b) / c }
+{
+    let hi = mul_hi(a, b);
+    let mut lo = a.wrapping_mul(b);
+    if c == 0 || hi >= c {
+        log("mul_div: result does not fit 64 bits");
+        sol::abort();
+    }
+    // Long division of hi:lo by c, one bit of lo at a time; rem < c throughout.
+    let mut rem = hi;
+    let mut q: u64 = 0;
+    let mut i: u64 = 0;
+    while i < 64 {
+        let carry = rem >> 63;
+        rem = (rem << 1) | (lo >> 63);
+        lo = lo << 1;
+        q = q << 1;
+        if carry == 1 || rem >= c {
+            rem = rem.wrapping_sub(c);
+            q = q | 1;
+        }
+        i += 1;
+    }
+    q
+}
+
+/// What a swap pays out: the constant-product price, after the fee, rounded
+/// down, so that the product of the reserves never falls.
+#[total]
+fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64
+    requires { reserve_in > 0 ∧ reserve_out > 0 }
+    ensures k_never_falls { (reserve_in + amount_in) * (reserve_out - result) ≥ reserve_in * reserve_out }
+{
+    let fee = amount_in / 1000 * FEE_PER_THOUSAND + (amount_in % 1000) * FEE_PER_THOUSAND / 1000;
+    let in_after_fee = amount_in - fee;
+    mul_div(reserve_out, in_after_fee, reserve_in + in_after_fee)
+}
+
+/// Whether the 32 bytes at `a` and at `b` are equal.
+#[total]
+fn key_eq(a: u64, b: u64) -> bool {
+    load_u64(a) == load_u64(b)
+        && load_u64(a + 8) == load_u64(b + 8)
+        && load_u64(a + 16) == load_u64(b + 16)
+        && load_u64(a + 24) == load_u64(b + 24)
+}
+
+/// The address of the instruction data's length; the data follows it, and
+/// the program id follows the data.
+#[total]
+fn ix_len_at(input: u64) -> u64 {
+    let end = input + DATA + load_u64(input + DATA_LEN) + GROWTH_ROOM;
+    ((end + 7) & !7) + 8
+}
+
+fn swap(pool: u64, in_field: u64, out_field: u64, amount_in: u64, min_out: u64) -> u64 {
+    if amount_in == 0 {
+        return ZERO_AMOUNT;
+    }
+    let reserve_in = load_u64(pool + in_field);
+    let reserve_out = load_u64(pool + out_field);
+    let out = amount_out(amount_in, reserve_in, reserve_out);
+    if out == 0 || out >= reserve_out {
+        return NO_LIQUIDITY;
+    }
+    if out < min_out {
+        log("slippage: would receive");
+        log_u64(out, min_out, 0, 0, 0);
+        return SLIPPAGE;
+    }
+    store_u64(pool + in_field, reserve_in + amount_in);
+    store_u64(pool + out_field, reserve_out - out);
+    log("swap: in, out, reserve in, reserve out");
+    log_u64(amount_in, out, reserve_in + amount_in, reserve_out - out, 0);
+    0
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    if load_u64(input) != 1 || load_u64(input + IS_WRITABLE) & 0xff == 0 {
+        return BAD_INPUT;
+    }
+    let len_at = ix_len_at(input);
+    if load_u64(len_at) != 24 {
+        return BAD_INPUT;
+    }
+    let data = len_at + 8;
+    if !key_eq(input + OWNER, data + 24) {
+        return NOT_OWNED;
+    }
+    if load_u64(input + DATA_LEN) < POOL_SIZE {
+        return BAD_INPUT;
+    }
+    let pool = input + DATA;
+    let tag = load_u64(data);
+    let a = load_u64(data + 8);
+    let b = load_u64(data + 16);
+    let initialized = load_u64(pool + INITIALIZED) != 0;
+
+    if tag == 0 {
+        if initialized {
+            return ALREADY_INITIALIZED;
+        }
+        if a == 0 || b == 0 {
+            return ZERO_AMOUNT;
+        }
+        store_u64(pool + RESERVE_X, a);
+        store_u64(pool + RESERVE_Y, b);
+        store_u64(pool + INITIALIZED, 1);
+        log("pool initialized: reserve x, reserve y");
+        log_u64(a, b, 0, 0, 0);
+        return 0;
+    }
+    if !initialized {
+        return NOT_INITIALIZED;
+    }
+    if tag == 1 {
+        return swap(pool, RESERVE_X, RESERVE_Y, a, b);
+    }
+    if tag == 2 {
+        return swap(pool, RESERVE_Y, RESERVE_X, a, b);
+    }
+    UNKNOWN_INSTRUCTION
+}
