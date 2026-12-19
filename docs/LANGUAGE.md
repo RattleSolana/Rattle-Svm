@@ -801,7 +801,10 @@ elements it has: room for the most it will hold is paid for once.
 
 A struct element is a reference into the list, as an element of `[S; N]`
 is; `pop` gives a reference to the slot it vacated, which the next
-`push` overwrites. The methods that change a list need it through a
+`push` overwrites. `as_slice` is a slice of the length the list had
+when it was made: after a `pop`, `swap_remove` or `clear` it still
+covers the slots those emptied, whose contents a later `push` replaces;
+take it again after changing the list. The methods that change a list need it through a
 `&mut`. Each method first checks the stored length against N, so a list
 whose length is past its capacity, which only bad data (an account
 written by another program, say) can hold, stops the program with

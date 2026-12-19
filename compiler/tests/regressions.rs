@@ -869,3 +869,22 @@ fn a_struct_without_fields_is_not_held() {
         assert!(e.contains("`E` has no fields, so `B` can't hold it"), "{src}\n---\n{e}");
     }
 }
+
+/// Audit of e53de27, INFO: sizes of structs held in place can't overflow:
+/// a `List` of structs holds at most 10,240 bytes, as any `List` does, and
+/// a struct is at most 10 MiB, the most an account can hold.
+#[test]
+fn held_struct_sizes_are_bounded() {
+    let big = "#[repr(C)]\nstruct A { x: [u64; 1280] }\n";
+    for (decl, want) in [
+        ("#[repr(C)]\nstruct B { l: List<A, 2> }", "a `List` holds at most 10,240 bytes"),
+        ("#[repr(C)]\nstruct B { a: [A; 1100] }", "`B` is more than 10 MiB"),
+        ("#[repr(C)]\nstruct B { a: [A; 1000] }\n#[repr(C)]\nstruct C { b: [B; 10000] }\n#[repr(C)]\nstruct D { c: [C; 10000] }\n#[repr(C)]\nstruct E { d: [D; 10000] }", "is more than 10 MiB"),
+    ] {
+        let src = format!("{big}{decl}\nfn entrypoint() -> u64 {{ 0 }}");
+        let r = std::panic::catch_unwind(|| rattlec::compile(&src).map(|_| ()));
+        let Ok(r) = r else { panic!("the compiler panicked on\n{src}") };
+        let e = r.expect_err(&src).render();
+        assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+}

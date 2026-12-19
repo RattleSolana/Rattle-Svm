@@ -14,6 +14,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of e53de27, INFO: sizes of structs held in place saturate
+  instead of overflowing (nested `[S; N]` could wrap the size in a
+  release build, or panic a debug one); a struct over 10 MiB, the most
+  an account holds, and a `List` of structs over 10,240 bytes, the limit
+  of any `List`, are refused; tested in release and debug builds. The
+  docs say `as_slice` keeps the length it was made with.
 - Audit of e53de27, LOW: a struct with no fields held in place (a
   field, `[E; N]`, `List<E, N>`) had elements 1 byte apart in the VM and
   0 in the interpreter. It is now refused (`` `E` has no fields, so `B`

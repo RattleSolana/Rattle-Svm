@@ -376,11 +376,12 @@ impl FieldTy {
             FieldTy::Bytes(n) => n,
             FieldTy::Array(t, n) => FieldTy::Scalar(t).size() * n,
             FieldTy::Keys(n) => 32 * n,
-            FieldTy::Structs(_, n, size, _) => size * n,
+            // Saturating, so a size past every limit stays past it.
+            FieldTy::Structs(_, n, size, _) => size.saturating_mul(n),
             FieldTy::Embed(_, size, _) => size,
             FieldTy::List(_, n, size, align) => {
                 let a = align.max(4);
-                (list_items(align) + n * size).div_ceil(a) * a
+                (list_items(align).saturating_add(n.saturating_mul(size))).div_ceil(a).saturating_mul(a)
             }
         }
     }
@@ -514,8 +515,16 @@ pub fn size_structs(items: &mut [Item], strict: bool) -> Result<(), crate::error
                 }
                 let l = d.layout();
                 let align = if d.packed { 1 } else { d.fields.iter().map(|g| g.ty.align()).max().unwrap_or(1) };
+                let fpos = f.pos;
                 let Item::Struct(s) = &mut items[i] else { unreachable!() };
-                s.fields[k].ty = s.fields[k].ty.sized(l.size, align);
+                let ty = s.fields[k].ty.sized(l.size, align);
+                if matches!(ty, FieldTy::List(..)) && ty.size() > 10240 {
+                    return Err(Error::at(fpos, "a `List` holds at most 10,240 bytes"));
+                }
+                s.fields[k].ty = ty;
+                if !s.fields.iter().any(|g| g.ty.needs_size()) && s.layout().size > MAX_STRUCT {
+                    return Err(Error::at(s.pos, format!("`{}` is more than 10 MiB, the most an account can hold", s.name)));
+                }
                 progress = true;
             }
         }
@@ -528,6 +537,10 @@ pub fn size_structs(items: &mut [Item], strict: bool) -> Result<(), crate::error
         }
     }
 }
+
+/// The largest struct: 10 MiB, the most an account can hold. Sizes stay
+/// far below `u64::MAX` (each step at most 10,240 elements of one).
+pub const MAX_STRUCT: u64 = 10 * 1024 * 1024;
 
 /// Where a struct's fields are, and its size.
 #[derive(Clone, Debug)]
@@ -550,7 +563,7 @@ impl StructDef {
             let align = if self.packed { 1 } else { f.ty.align() };
             at = at.div_ceil(align) * align;
             fields.push((f.name.clone(), at, f.ty));
-            at += f.ty.size();
+            at = at.saturating_add(f.ty.size());
             max_align = max_align.max(align);
         }
         Layout { fields, size: at.div_ceil(max_align) * max_align, align: max_align }
