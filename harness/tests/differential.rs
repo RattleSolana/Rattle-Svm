@@ -7,7 +7,8 @@
 //! checked arithmetic that may overflow or divide by zero, shifts that may
 //! shift too far, comparisons, casts, `wrapping_*`, `min`, `max`, bounded
 //! `while` and `loop`s with `break` and `continue`, calls between functions,
-//! shadowing, byte strings and indexing, and heap loads and stores.
+//! shadowing, byte strings and indexing, heap loads and stores, `u128`
+//! arithmetic, `T::MAX`, and calls with more than five words of arguments.
 //!
 //! `RATTLE_DIFF_CASES` sets how many cases run (500 by default) and
 //! `RATTLE_DIFF_SEED` the first case. A failing case is written to
@@ -45,6 +46,10 @@ impl Rng {
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
+    fn wide(&mut self) -> u128 {
+        (self.next() as u128) << 64 | self.next() as u128
+    }
+
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
@@ -67,12 +72,13 @@ enum Ty {
     U16,
     U32,
     U64,
+    U128,
     Bool,
     Str,
     Bytes,
 }
 
-const INTS: [Ty; 4] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64];
+const INTS: [Ty; 5] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128];
 
 impl Ty {
     fn name(self) -> &'static str {
@@ -81,6 +87,7 @@ impl Ty {
             Ty::U16 => "u16",
             Ty::U32 => "u32",
             Ty::U64 => "u64",
+            Ty::U128 => "u128",
             Ty::Bool => "bool",
             Ty::Str => "&str",
             Ty::Bytes => "&[u8]",
@@ -92,14 +99,22 @@ impl Ty {
             Ty::U8 => 8,
             Ty::U16 => 16,
             Ty::U32 => 32,
+            Ty::U128 => 128,
             _ => 64,
         }
     }
 
-    fn max(self) -> u64 {
+    fn max(self) -> u128 {
         match self.bits() {
-            64 => u64::MAX,
+            128 => u128::MAX,
             b => (1 << b) - 1,
+        }
+    }
+
+    fn words(self) -> usize {
+        match self {
+            Ty::Str | Ty::Bytes | Ty::U128 => 2,
+            _ => 1,
         }
     }
 }
@@ -140,7 +155,7 @@ struct Gen {
     /// Writing the entry point, whose early returns give small codes.
     entry: bool,
     /// Constants, visible in every function, with their values.
-    consts: Vec<(Var, u64)>,
+    consts: Vec<(Var, u128)>,
     /// How deep expressions nest.
     max_depth: u32,
     /// How often, in percent, a literal takes an extreme value. Low values
@@ -192,27 +207,35 @@ impl Gen {
 
     // ----------------------------------------------------------- literals
 
-    fn int_value(&mut self, ty: Ty) -> u64 {
+    fn int_value(&mut self, ty: Ty) -> u128 {
         let max = ty.max();
         if !self.rng.chance(self.danger) {
             let range = if self.rng.chance(80) { 8 } else { 256 };
-            return self.rng.below(range) & max;
+            // A u128 is often big but safe: amounts times prices.
+            if ty == Ty::U128 && self.rng.chance(30) {
+                return self.rng.next() as u128 >> self.rng.below(64);
+            }
+            return self.rng.below(range) as u128 & max;
         }
-        match self.rng.below(10) {
+        match self.rng.below(11) {
             0 => 0,
             1 => 1,
             2 => max,
-            3 => max - self.rng.below(3),
-            4 => max / 2 + self.rng.below(2),
-            5 => self.rng.next() & max,
-            6 => (1u64 << self.rng.below(ty.bits() as u64)) & max,
-            _ => self.rng.below(17),
+            3 => max - self.rng.below(3) as u128,
+            4 => max / 2 + self.rng.below(2) as u128,
+            5 => self.rng.wide() & max,
+            6 => (1u128 << self.rng.below(ty.bits() as u64)) & max,
+            7 => (self.rng.wide() >> self.rng.below(128)) & max,
+            _ => self.rng.below(17) as u128,
         }
     }
 
     /// An integer literal of `ty`. Without a suffix when `ctx` says the
     /// context gives it its type.
-    fn int_lit(&mut self, ty: Ty, ctx: bool, value: u64) -> String {
+    fn int_lit(&mut self, ty: Ty, ctx: bool, value: u128) -> String {
+        if value == ty.max() && self.rng.chance(30) {
+            return format!("{}::MAX", ty.name());
+        }
         let digits = if self.rng.chance(25) { format!("{value:#x}") } else { value.to_string() };
         if ctx && self.rng.chance(50) {
             digits
@@ -274,7 +297,7 @@ impl Gen {
                 let sty = *self.rng.pick(&INTS);
                 let amount = if self.rng.chance(75) {
                     let over = if self.rng.chance(self.danger) { 3 } else { 0 };
-                    let a = self.rng.below(ty.bits() as u64 + over).min(sty.max());
+                    let a = (self.rng.below(ty.bits() as u64 + over) as u128).min(sty.max());
                     self.int_lit(sty, sty == Ty::U32, a)
                 } else {
                     self.int_expr(sty, d, false)
@@ -282,7 +305,7 @@ impl Gen {
                 format!("({l} {op} {amount})")
             }
             6 => {
-                let from = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool]);
+                let from = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]);
                 let inner = self.expr(from, d, false);
                 format!("({inner} as {})", ty.name())
             }
@@ -333,7 +356,7 @@ impl Gen {
                     Ty::U8 => {
                         let idx = if self.rng.chance(80) {
                             let i = self.rng.below(s.len + 2);
-                            self.int_lit(Ty::U64, true, i)
+                            self.int_lit(Ty::U64, true, i as u128)
                         } else {
                             self.int_expr(Ty::U64, d, true)
                         };
@@ -430,7 +453,7 @@ impl Gen {
         let depth = self.max_depth;
         match self.rng.below(20) {
             0..=4 => {
-                let ty = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::Bool]);
+                let ty = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::U128, Ty::Bool]);
                 let shadow = self.vars_of(ty).first().map(|v| v.name.clone()).filter(|_| self.rng.chance(15));
                 let name = shadow.unwrap_or_else(|| self.fresh("v"));
                 let m = if self.rng.chance(60) { "mut " } else { "" };
@@ -608,11 +631,11 @@ fn constant(g: &mut Gen) {
         1 => {
             let from = *g.rng.pick(&INTS);
             let (_, v) = lit(g, from);
-            let v = v | (g.rng.next() & from.max());
+            let v = v | (g.rng.wide() & from.max());
             (format!("({v:#x} as {})", ty.name()), v & ty.max())
         }
         _ => {
-            let earlier: Vec<(Var, u64)> = g.consts.clone();
+            let earlier: Vec<(Var, u128)> = g.consts.clone();
             let (l, lv) = match earlier.is_empty() {
                 true => lit(g, ty),
                 false => {
@@ -672,24 +695,26 @@ fn generate(seed: u64) -> String {
         if g.rng.chance(50) {
             g.out.push_str("use sol::*;\n\n");
         } else {
-            g.out.push_str("use sol::{log, log_u64, load_u8, load_u16, load_u32, load_u64};\n");
-            g.out.push_str("use sol::{store_u8, store_u16, store_u32, store_u64};\n\n");
+            g.out.push_str("use sol::{log, log_u64, load_u8, load_u16, load_u32, load_u64, load_u128};\n");
+            g.out.push_str("use sol::{store_u8, store_u16, store_u32, store_u64, store_u128};\n\n");
         }
     }
     let helpers = g.rng.below(4);
     for i in 0..helpers {
-        // Up to five words of parameters; strings take two.
+        // Up to nine words of parameters; strings and u128s take two.
+        // Past five, the last words travel through the caller's frame.
+        let max_words = if g.rng.chance(50) { 5 } else { 9 };
         let mut params = Vec::new();
         let mut words = 0;
-        for _ in 0..g.rng.below(6) {
-            let p = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool, Ty::Str, Ty::Bytes]);
-            let w = if matches!(p, Ty::Str | Ty::Bytes) { 2 } else { 1 };
-            if words + w <= 5 {
+        for _ in 0..g.rng.below(9) {
+            let p = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool, Ty::Str, Ty::Bytes]);
+            let w = p.words();
+            if words + w <= max_words {
                 params.push(p);
                 words += w;
             }
         }
-        let ret = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::Bool]);
+        let ret = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]);
         let name = format!("f{i}");
         let fuel = 1 + g.rng.below(6) as usize;
         g.function(&name, &params, ret, fuel);

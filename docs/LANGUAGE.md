@@ -86,9 +86,12 @@ fn entrypoint() -> u64 {
 A file holds functions, constants and `use` declarations. `pub` is accepted
 and ignored, since a program is one file.
 
-**Functions** take up to five words of arguments (see [Types](#types) for
-how many words each type takes) and return at most one word. Functions may be
-declared in any order and may call themselves.
+**Functions** take up to 32 words of arguments (see [Types](#types) for
+how many words each type takes) and return a value of one word or a `u128`.
+The first five words travel in registers r1 to r5; when there are more, the
+first four do and r5 holds the address of the rest, which the caller keeps
+in its own stack frame. Functions may be declared in any order and may call
+themselves.
 
 ```rust
 fn square(x: u64) -> u64 {
@@ -105,16 +108,28 @@ fn entrypoint() -> u64 {
 ```
 
 **Constants** are integer expressions evaluated at compile time, from
-literals, other constants, casts and `+ - * / % & | ^ << >>`. They must fit
-their type.
+literals, other constants, `u64::MAX`-style limits, casts and
+`+ - * / % & | ^ << >>`. They must fit their type. A constant may use
+constants defined later in the file, but none may depend on itself.
 
 ```rust
-const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 const FEE: u64 = LAMPORTS_PER_SOL / 100 * 3;
+const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 const MASK: u8 = 0xf0 | 0x0f;
+const ALL: u128 = u128::MAX;
 
 fn entrypoint() -> u64 {
-    if FEE == 30_000_000 && MASK == 255 { 0 } else { 1 }
+    if FEE == 30_000_000 && MASK == 255 && ALL >> 127 == 1 { 0 } else { 1 }
+}
+```
+
+```rust,compile_fail
+// error: depends on itself: A -> B -> A
+const A: u64 = B + 1;
+const B: u64 = A * 2;
+
+fn entrypoint() -> u64 {
+    0
 }
 ```
 
@@ -137,14 +152,38 @@ of the program with the same name as a builtin takes precedence.
 | Type | Words | Values |
 |---|---|---|
 | `u8`, `u16`, `u32`, `u64` | 1 | unsigned integers of that width |
+| `u128` | 2 | unsigned 128-bit integers: the low word, then the high one |
 | `usize` | 1 | another name for `u64` |
 | `bool` | 1 | `true`, `false` |
 | `&str` | 2 | a UTF-8 string: an address and a length |
 | `&[u8]` | 2 | a byte slice: an address and a length |
 | `()` | 0 | no value |
 
-There are no signed integers, `u128`, structs, arrays, tuples or references
-other than `&str` and `&[u8]` yet.
+There are no signed integers, structs, arrays, tuples or references other
+than `&str` and `&[u8]` yet. `T::MAX` and `T::MIN` give an integer type's
+limits.
+
+A `u128` supports every integer operator, comparison, cast and method, with
+the same checks. sBPF has 64-bit registers only, so rattle-svm adds, subtracts,
+compares and shifts the two words inline, and multiplies and divides with
+small helper functions it adds to a program that needs them: multiplication
+from 32-bit partial products, and division by Knuth's algorithm D on 32-bit
+digits (as `divlu` in Hacker's Delight), so a division takes tens of
+instructions, not one step per bit. The usual use is a product of two `u64`
+that must not overflow:
+
+```rust
+/// ⌊a · b / c⌋ for a result that fits a u64.
+fn mul_div(a: u64, b: u64, c: u64) -> u64 {
+    ((a as u128) * (b as u128) / (c as u128)) as u64
+}
+
+fn entrypoint() -> u64 {
+    let big = 1u128 << 100;
+    let out = mul_div(u64::MAX, 3_000_000, 4_000_000);
+    if out == 13_835_058_055_282_163_711 && big > u64::MAX as u128 { 0 } else { 1 }
+}
+```
 
 `&str` and `&[u8]` values come from string literals. A literal is a `&[u8]`
 where one is expected, and a `&str` otherwise.
@@ -349,8 +388,8 @@ of the runtime's syscalls.
 | `log_u64(a, b, c, d, e: u64)` | logs the five values in hex | `sol_log_64_` |
 | `log_pubkey(addr: u64)` | logs the 32-byte key at `addr` in base 58 | `sol_log_pubkey` |
 | `abort()` | stops the program; the transaction fails | `abort` |
-| `load_u8/u16/u32/u64(addr: u64) -> uN` | reads memory, little-endian | `ldxb/h/w/dw` |
-| `store_u8/u16/u32/u64(addr: u64, value: uN)` | writes memory, little-endian | `stxb/h/w/dw` |
+| `load_u8/u16/u32/u64/u128(addr: u64) -> uN` | reads memory, little-endian | `ldxb/h/w/dw` (two for `u128`) |
+| `store_u8/u16/u32/u64/u128(addr: u64, value: uN)` | writes memory, little-endian | `stxb/h/w/dw` (two for `u128`) |
 | `slot() -> u64` | the current slot, from the clock sysvar | `sol_get_clock_sysvar` |
 | `memcpy(to, from, len: u64)` | copies `len` bytes | `sol_memcpy_` |
 | `memcmp(a, b, len, out: u64)` | compares `len` bytes; writes 0 as an `i32` at `out` when equal | `sol_memcmp_` |
@@ -446,16 +485,17 @@ it.
 
 ## Limits
 
-- At most five words of arguments per function and per call.
-- A function returns at most one word, so not a `&str` or `&[u8]`.
+- At most 32 words of arguments per function and per call.
+- A function returns at most one word or a `u128`, so not a `&str` or `&[u8]`.
 - Each function's locals and temporaries fit in its 4 KiB stack frame.
 - A function's code spans at most 32,767 instructions, the reach of a jump.
 - A program is at most 65,536 instructions, sBPF's limit.
 
 ```rust,compile_fail
-// error: at most five words
-fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-    a + b + c + d + e + f
+// error: at most 32 words
+fn many(a: u128, b: u128, c: u128, d: u128, e: u128, f: u128, g: u128, h: u128,
+        i: u128, j: u128, k: u128, l: u128, m: u128, n: u128, o: u128, p: u128, q: u64) -> u64 {
+    q
 }
 
 fn entrypoint() -> u64 {
@@ -494,6 +534,6 @@ fn entrypoint() -> u64 {
 }
 ```
 
-Also not supported yet: signed integers, `u128`, structs, enums, arrays,
+Also not supported yet: signed integers, structs, enums, arrays,
 tuples, closures, traits, generics, modules across files, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

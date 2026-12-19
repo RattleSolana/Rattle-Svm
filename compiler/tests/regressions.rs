@@ -35,3 +35,36 @@ fn casts_in_constants_keep_the_low_bits() {
     );
     assert_eq!(o.result, Ok(0));
 }
+
+/// A constant couldn't use one defined later in the file
+/// (`const AT: u64 = HEAP + 2048;` above `const HEAP`).
+#[test]
+fn constants_may_use_later_constants() {
+    let o = compile_and_interpret(
+        "const AT: u64 = HEAP + 2048;\nconst HEAP: u64 = BASE << 32;\nconst BASE: u64 = 3;\n\
+         fn entrypoint() -> u64 { if AT == 0x3_0000_0800 { 0 } else { 1 } }",
+    );
+    assert_eq!(o.result, Ok(0));
+    let e = rattle_svm::compile("const A: u64 = B + 1;\nconst B: u64 = A;\nfn entrypoint() -> u64 { A }").unwrap_err();
+    assert!(e.to_string().contains("depends on itself: A -> B -> A"), "{e}");
+    let e = rattle_svm::compile("const A: u64 = 1;\nconst A: u64 = 2;\nfn entrypoint() -> u64 { A }").unwrap_err();
+    assert!(e.to_string().contains("defined twice"), "{e}");
+}
+
+/// u128 values: literals beyond 64 bits, constants, casts both ways, and
+/// a function taking and returning one.
+#[test]
+fn u128_values() {
+    let o = compile_and_interpret(
+        "const BIG: u128 = 1 << 100;\n\
+         fn mul_div(a: u64, b: u64, c: u64) -> u64 { ((a as u128) * (b as u128) / (c as u128)) as u64 }\n\
+         fn twice(x: u128) -> u128 { x + x }\n\
+         fn entrypoint() -> u64 {\n\
+             let x = twice(BIG) >> 101;\n\
+             let y = mul_div(u64::MAX, u64::MAX, u64::MAX);\n\
+             let z: u128 = 340282366920938463463374607431768211455;\n\
+             if x == 1 && y == 18446744073709551615 && (z as u8) == 255 && !z == 0 { 0 } else { 1 }\n\
+         }",
+    );
+    assert_eq!(o.result, Ok(0));
+}

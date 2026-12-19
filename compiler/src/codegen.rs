@@ -17,7 +17,9 @@ use std::collections::HashMap;
 
 use crate::ast::*;
 use crate::error::{Error, Pos};
-use crate::sbpf::{self, Insn, Reg, R0, R1, R10, R2, R3, R4};
+use crate::sbpf::{self, Insn, Reg, R0, R1, R10, R2, R3, R4, R5, R6, R7};
+const R8: Reg = 8;
+const R9: Reg = 9;
 
 /// A compiled program, before it is put in an ELF file.
 pub struct Output {
@@ -46,9 +48,9 @@ enum Builtin {
 }
 
 /// Every builtin's name, for `use sol::*`.
-const BUILTIN_NAMES: [&str; 18] = [
-    "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "store_u8",
-    "store_u16", "store_u32", "store_u64", "slot", "invoke_signed", "create_program_address",
+const BUILTIN_NAMES: [&str; 20] = [
+    "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
+    "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp",
 ];
 
@@ -62,10 +64,12 @@ fn builtin(name: &str) -> Option<Builtin> {
         "load_u16" => Builtin::Load(16),
         "load_u32" => Builtin::Load(32),
         "load_u64" => Builtin::Load(64),
+        "load_u128" => Builtin::Load(128),
         "store_u8" => Builtin::Store(8),
         "store_u16" => Builtin::Store(16),
         "store_u32" => Builtin::Store(32),
         "store_u64" => Builtin::Store(64),
+        "store_u128" => Builtin::Store(128),
         "slot" => Builtin::Slot,
         // (instruction, account infos, count, signer seeds, count) -> status
         "invoke_signed" => sys("sol_invoke_signed_c", 5, true),
@@ -88,9 +92,14 @@ fn width_type(bits: u32) -> Type {
         8 => Type::U8,
         16 => Type::U16,
         32 => Type::U32,
+        128 => Type::U128,
         _ => Type::U64,
     }
 }
+
+/// The most words of arguments a function takes. The first five go in
+/// registers; past five, the fifth register points at the rest.
+const MAX_ARG_WORDS: usize = 32;
 
 /// The module that holds rattle-svm's builtins, as `sol::log`.
 const BUILTIN_MODULE: &str = "sol";
@@ -130,8 +139,11 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
         max_slot: 0,
         loops: Vec::new(),
         ret: Type::Unit,
+        helpers: Vec::new(),
     };
 
+    // Constants may use each other in any order, as long as none needs itself.
+    g.consts = eval_consts(program)?;
     // Names first, so that functions can call each other in any order.
     let mut entry_name = None;
     for item in &program.items {
@@ -154,13 +166,7 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
                     entry_name = Some(f.name.clone());
                 }
             }
-            Item::Const(c) => {
-                let v = const_eval(&c.value, &g.consts)?;
-                if v > c.ty.max() as u128 || !c.ty.is_int() {
-                    return Err(Error::at(c.pos, format!("constant `{}` doesn't fit `{}`", c.name, c.ty.name())));
-                }
-                g.consts.insert(c.name.clone(), (v as u64, c.ty));
-            }
+            Item::Const(_) => {}
             Item::Use(paths, pos) => {
                 for path in paths {
                     if path.first().map(String::as_str) != Some(BUILTIN_MODULE) {
@@ -197,6 +203,15 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
             functions.push((f.name.clone(), start));
         }
     }
+    // The u128 helpers the program used, each once, after its functions.
+    let mut done = 0;
+    while done < g.helpers.len() {
+        let (helper, label) = g.helpers[done];
+        functions.push((helper.symbol().to_string(), g.text.len()));
+        g.place(label);
+        g.emit_helper(helper);
+        done += 1;
+    }
     let entry = functions.iter().find(|(n, _)| *n == entry_name).map(|(_, i)| *i).unwrap_or(0);
     g.resolve()?;
     Ok(Output { text: g.text, rodata: g.rodata, functions, entry })
@@ -223,7 +238,7 @@ struct Gen {
     fns: HashMap<String, Signature>,
     fn_index: HashMap<String, usize>,
     fn_labels: Vec<usize>,
-    consts: HashMap<String, (u64, Type)>,
+    consts: HashMap<String, (u128, Type)>,
     /// Builtins brought into scope with `use sol::..`.
     imports: HashMap<String, String>,
     scopes: Vec<HashMap<String, Local>>,
@@ -232,6 +247,33 @@ struct Gen {
     /// For each enclosing loop: the labels of its end and of its next iteration.
     loops: Vec<(usize, usize)>,
     ret: Type,
+    /// The u128 helpers called so far, with their labels.
+    helpers: Vec<(Helper, usize)>,
+}
+
+/// Small functions that u128 multiplication and division call, emitted
+/// once each, only when a program uses them. See `emit_helper`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Helper {
+    /// 64 x 64 -> 128 bit product.
+    MulWide,
+    /// Checked 128 x 128 -> 128 bit product, with an overflow flag.
+    Mul,
+    /// 128 / 64 -> 64 bit quotient and remainder, when the quotient fits.
+    DivWide,
+    /// 128 / 128 -> 128 bit quotient and remainder.
+    DivRem,
+}
+
+impl Helper {
+    fn symbol(self) -> &'static str {
+        match self {
+            Helper::MulWide => "__rattle_mul_u64_wide",
+            Helper::Mul => "__rattle_mul_u128",
+            Helper::DivWide => "__rattle_div_u128_u64",
+            Helper::DivRem => "__rattle_divrem_u128",
+        }
+    }
 }
 
 impl Gen {
@@ -376,19 +418,25 @@ impl Gen {
         self.loops.clear();
         self.ret = f.ret;
         let words: usize = f.params.iter().map(|p| p.ty.words()).sum();
-        if words > 5 {
-            return Err(Error::at(f.pos, "a function can take at most five words of arguments"));
+        if words > MAX_ARG_WORDS {
+            return Err(Error::at(f.pos, format!("a function can take at most {MAX_ARG_WORDS} words of arguments")));
         }
-        if f.ret.words() > 1 {
+        if f.ret.words() > 1 && f.ret != Type::U128 {
             return Err(Error::at(f.pos, format!("returning `{}` is not supported yet", f.ret.name())));
         }
-        // Spill the arguments from r1..r5 into their slots.
-        let mut reg = R1;
+        // Spill the arguments from r1..r5 into their slots. Past five words,
+        // r5 points at the rest, in the caller's frame (see `args`).
+        let mut word = 0;
         for p in &f.params {
             let slot = self.alloc(p.ty.words(), p.pos)?;
             for w in 0..p.ty.words() {
-                self.store(slot + w, reg);
-                reg += 1;
+                if words <= 5 || word < 4 {
+                    self.store(slot + w, R1 + word as Reg);
+                } else {
+                    self.emit(sbpf::LDXDW, R0, R5, -8 * (word as i16 - 4), 0);
+                    self.store(slot + w, R0);
+                }
+                word += 1;
             }
             self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false });
         }
@@ -458,7 +506,7 @@ impl Gen {
                 .lookup(&p[0])
                 .map(|l| l.ty)
                 .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
-            ExprKind::Path(_) => None,
+            ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
             ExprKind::Unary(_, x) => self.type_of(x),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
@@ -505,10 +553,10 @@ impl Gen {
         match &e.kind {
             ExprKind::Int(v, suffix) => {
                 let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(Type::U64);
-                if *v > ty.max() as u128 {
+                if *v > ty.max() {
                     return Err(Error::at(pos, format!("`{v}` doesn't fit `{}`", ty.name())));
                 }
-                self.load_imm(R0, *v as u64);
+                self.load_int(*v, ty);
                 Ok(ty)
             }
             ExprKind::Bool(b) => {
@@ -528,9 +576,13 @@ impl Gen {
                         return Ok(l.ty);
                     }
                     if let Some(&(v, ty)) = self.consts.get(&path[0]) {
-                        self.load_imm(R0, v);
+                        self.load_int(v, ty);
                         return Ok(ty);
                     }
+                }
+                if let Some((v, ty)) = Type::assoc_const(path) {
+                    self.load_int(v, ty);
+                    return Ok(ty);
                 }
                 Err(Error::at(pos, format!("unknown name `{}`", path.join("::"))))
             }
@@ -565,7 +617,11 @@ impl Gen {
                     return Err(Error::at(pos, format!("can't cast `{}` to `{}`", from.name(), to.name())));
                 }
                 if to.bits() < from.bits() && from != Type::Bool {
+                    // From a u128, the low word: r0.
                     self.truncate(R0, *to);
+                }
+                if *to == Type::U128 && from != Type::U128 {
+                    self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
                 }
                 Ok(*to)
             }
@@ -656,6 +712,10 @@ impl Gen {
         let ty = self.expr(x, expected)?;
         match (op, ty) {
             (UnOp::Not, Type::Bool) => self.emit(sbpf::XOR64_K, R0, 0, 0, 1),
+            (UnOp::Not, Type::U128) => {
+                self.emit(sbpf::XOR64_K, R0, 0, 0, -1);
+                self.emit(sbpf::XOR64_K, R1, 0, 0, -1);
+            }
             (UnOp::Not, t) if t.is_int() => {
                 self.emit(sbpf::XOR64_K, R0, 0, 0, -1);
                 self.truncate(R0, t);
@@ -696,10 +756,18 @@ impl Gen {
         }
         .unwrap_or(Type::U64);
         let lt = self.expr(l, Some(operand))?;
+        if lt == Type::U128 {
+            return self.binary128(op, r, pos);
+        }
         let slot = self.alloc(1, pos)?;
         self.store(slot, R0);
         let rhs_ty = if matches!(op, BinOp::Shl | BinOp::Shr) { None } else { Some(lt) };
         let rt = self.expr(r, rhs_ty.or(Some(Type::U32)))?;
+        if rt == Type::U128 && matches!(op, BinOp::Shl | BinOp::Shr) {
+            // A u128 shift amount: its high word must be zero.
+            let what = if op == BinOp::Shl { "attempt to shift left with overflow" } else { "attempt to shift right with overflow" };
+            self.check(sbpf::JEQ_K, R1, 0, 0, pos, what);
+        }
         self.emit(sbpf::MOV64_X, R2, R0, 0, 0);
         self.load(R1, slot);
         self.next_slot = slot;
@@ -741,7 +809,7 @@ impl Gen {
             BinOp::Add => {
                 self.emit(sbpf::ADD64_X, R1, R2, 0, 0);
                 if narrow {
-                    self.load_imm(R3, ty.max());
+                    self.load_imm(R3, ty.max() as u64);
                     self.check(sbpf::JLE_X, R1, R3, 0, pos, "attempt to add with overflow");
                 } else {
                     // A wrapped sum is smaller than either operand.
@@ -756,7 +824,7 @@ impl Gen {
                 if narrow {
                     // Two operands below 2^32 can't overflow 64 bits.
                     self.emit(sbpf::MUL64_X, R1, R2, 0, 0);
-                    self.load_imm(R3, ty.max());
+                    self.load_imm(R3, ty.max() as u64);
                     self.check(sbpf::JLE_X, R1, R3, 0, pos, "attempt to multiply with overflow");
                 } else {
                     // r3 = r1 * r2 overflowed iff r1 != 0 and r3 / r1 != r2.
@@ -851,15 +919,29 @@ impl Gen {
             tys.push(t);
         }
         let words: usize = tys.iter().map(|t| t.words()).sum();
-        if words > 5 {
-            return Err(Error::at(pos, "a call can pass at most five words of arguments"));
+        if words > MAX_ARG_WORDS {
+            return Err(Error::at(pos, format!("a call can pass at most {MAX_ARG_WORDS} words of arguments")));
         }
-        let mut reg = R1;
+        // Up to five words go in r1..r5. Past that, words 4.. go in a block
+        // of this frame, the first at the highest address, and r5 points
+        // at it: the callee reads word 4 + k at r5 - 8k.
+        let extra = if words > 5 { Some(self.alloc(words - 4, pos)?) } else { None };
+        let mut word = 0;
         for (slot, t) in slots.iter().zip(&tys) {
             for w in 0..t.words() {
-                self.load(reg, slot + w);
-                reg += 1;
+                match extra {
+                    Some(block) if word >= 4 => {
+                        self.load(R0, slot + w);
+                        self.store(block + word - 4, R0);
+                    }
+                    _ => self.load(R1 + word as Reg, slot + w),
+                }
+                word += 1;
             }
+        }
+        if let Some(block) = extra {
+            self.emit(sbpf::MOV64_X, R5, R10, 0, 0);
+            self.emit(sbpf::ADD64_K, R5, 0, 0, Self::slot_off(block) as i32);
         }
         if let Some(first) = slots.first() {
             self.next_slot = *first;
@@ -910,6 +992,10 @@ impl Gen {
                     32 => sbpf::LDXW,
                     _ => sbpf::LDXDW,
                 };
+                if bits == 128 {
+                    // Little-endian: the low word first.
+                    self.emit(sbpf::LDXDW, R1, R0, 8, 0);
+                }
                 self.emit(opc, R0, R0, 0, 0);
                 return Ok(width_type(bits));
             }
@@ -950,6 +1036,9 @@ impl Gen {
                     _ => sbpf::STXDW,
                 };
                 self.emit(opc, R1, R2, 0, 0);
+                if bits == 128 {
+                    self.emit(sbpf::STXDW, R1, R3, 8, 0);
+                }
                 return Ok(Type::Unit);
             }
         };
@@ -985,6 +1074,9 @@ impl Gen {
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" if args.len() == 1 => {
                 let ty = self.type_of(recv).or_else(|| self.type_of(&args[0])).or(expected).unwrap_or(Type::U64);
                 let t = self.expr(recv, Some(ty))?;
+                if t == Type::U128 {
+                    return self.method128(name, &args[0], pos);
+                }
                 let slot = self.alloc(1, pos)?;
                 self.store(slot, R0);
                 let u = self.expr(&args[0], Some(t))?;
@@ -1015,6 +1107,560 @@ impl Gen {
     }
 }
 
+// ------------------------------------------------------------------- u128
+//
+// A u128 is two words: the low one in r0 and the high one in r1 (in a
+// slot pair, the low word first; in memory, little-endian). Addition,
+// subtraction, comparisons, bitwise operators and shifts are inlined.
+// Multiplication and division call small helpers, emitted once each and
+// only when a program uses them:
+//
+// * `MulWide` multiplies two u64 into a u128 from four 32 x 32 -> 64 bit
+//   partial products (sBPF v3 has no high-multiply instruction).
+// * `Mul` is checked 128 x 128 multiplication: unless both high words are
+//   set (an overflow), the product is `al*bl + (al*bh + ah*bl) << 64` with
+//   one cross term, whose own overflow and final carry are checked.
+// * `DivWide` divides a u128 by a u64 when the quotient fits a u64: Knuth's
+//   algorithm D on 32-bit digits, as `divlu` in Hacker's Delight (9-3). It
+//   normalises the divisor so its top bit is set, then estimates each of
+//   the two quotient digits from the top digits and corrects it at most
+//   twice.
+// * `DivRem` divides u128 by u128: one native division when both fit a
+//   u64; a native division of the high word and one `DivWide` when the
+//   divisor fits a u64; otherwise the quotient fits a u64 and comes from
+//   one `DivWide` of the shifted operands, corrected by one (Hacker's
+//   Delight, 9-5).
+//
+// So a 128-bit division costs tens of instructions, not a 128-step loop.
+
+impl Gen {
+    /// Loads an integer constant of `ty` into r0 (and r1 for a u128).
+    fn load_int(&mut self, v: u128, ty: Type) {
+        self.load_imm(R0, v as u64);
+        if ty == Type::U128 {
+            self.load_imm(R1, (v >> 64) as u64);
+        }
+    }
+
+    fn call_helper(&mut self, helper: Helper) {
+        let label = match self.helpers.iter().find(|(h, _)| *h == helper) {
+            Some(&(_, label)) => label,
+            None => {
+                let label = self.new_label();
+                self.helpers.push((helper, label));
+                label
+            }
+        };
+        self.fixups.push((self.text.len(), Fixup::Call(label)));
+        self.emit(sbpf::CALL, 0, 1, 0, 0);
+    }
+
+    /// `left op right` where the left operand, a u128, is in r0 and r1.
+    fn binary128(&mut self, op: BinOp, r: &Expr, pos: Pos) -> Result<Type, Error> {
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let slot = self.alloc(2, pos)?;
+        self.store_value(slot, Type::U128);
+        let rt = self.expr(r, Some(if shift { Type::U32 } else { Type::U128 }))?;
+        // a = (r1, r2), b = (r3, r4)
+        self.emit(sbpf::MOV64_X, R3, R0, 0, 0);
+        if rt == Type::U128 {
+            self.emit(sbpf::MOV64_X, R4, R1, 0, 0);
+        } else {
+            self.emit(sbpf::MOV64_K, R4, 0, 0, 0);
+        }
+        self.load(R1, slot);
+        self.load(R2, slot + 1);
+        self.next_slot = slot;
+        if shift {
+            if !rt.is_int() {
+                return Err(Error::at(pos, "shifts need integers"));
+            }
+        } else if rt != Type::U128 {
+            let what = if op.is_comparison() { "compare" } else { "combine" };
+            return Err(Error::at(pos, format!("can't {what} `u128` with `{}`", rt.name())));
+        }
+        if op.is_comparison() {
+            self.cmp128(op);
+            return Ok(Type::Bool);
+        }
+        match op {
+            BinOp::Add => {
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.emit(sbpf::ADD64_X, R0, R3, 0, 0);
+                self.emit(sbpf::MOV64_K, R5, 0, 0, 0); // carry
+                self.emit(sbpf::JGE_X, R0, R1, 1, 0);
+                self.emit(sbpf::MOV64_K, R5, 0, 0, 1);
+                self.emit(sbpf::ADD64_X, R2, R4, 0, 0);
+                self.check(sbpf::JGE_X, R2, R4, 0, pos, "attempt to add with overflow");
+                self.emit(sbpf::ADD64_X, R2, R5, 0, 0);
+                self.check(sbpf::JGE_X, R2, R5, 0, pos, "attempt to add with overflow");
+                self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+            }
+            BinOp::Sub => {
+                // a >= b, or panic.
+                let (ok, fail) = (self.new_label(), self.new_label());
+                self.jump(sbpf::JGT_X, R2, R4, 0, ok);
+                self.jump(sbpf::JNE_X, R2, R4, 0, fail);
+                self.jump(sbpf::JGE_X, R1, R3, 0, ok);
+                self.place(fail);
+                self.panic_here(pos, "attempt to subtract with overflow");
+                self.place(ok);
+                self.sub128_into_r0_r1();
+            }
+            BinOp::Mul => {
+                self.call_helper(Helper::Mul);
+                self.check(sbpf::JEQ_K, R2, 0, 0, pos, "attempt to multiply with overflow");
+            }
+            BinOp::Div | BinOp::Rem => {
+                let what = if op == BinOp::Div {
+                    "attempt to divide by zero"
+                } else {
+                    "attempt to calculate the remainder with a divisor of zero"
+                };
+                self.emit(sbpf::MOV64_X, R5, R3, 0, 0);
+                self.emit(sbpf::OR64_X, R5, R4, 0, 0);
+                self.check(sbpf::JNE_K, R5, 0, 0, pos, what);
+                self.call_helper(Helper::DivRem);
+                if op == BinOp::Rem {
+                    self.emit(sbpf::MOV64_X, R0, R2, 0, 0);
+                    self.emit(sbpf::MOV64_X, R1, R3, 0, 0);
+                }
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let opc = match op {
+                    BinOp::BitAnd => sbpf::AND64_X,
+                    BinOp::BitOr => sbpf::OR64_X,
+                    _ => sbpf::XOR64_X,
+                };
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.emit(opc, R0, R3, 0, 0);
+                self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+                self.emit(opc, R1, R4, 0, 0);
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let what = if op == BinOp::Shl {
+                    "attempt to shift left with overflow"
+                } else {
+                    "attempt to shift right with overflow"
+                };
+                self.check(sbpf::JEQ_K, R4, 0, 0, pos, what);
+                self.load_imm(R5, 128);
+                self.check(sbpf::JLT_X, R3, R5, 0, pos, what);
+                self.shift128(op == BinOp::Shl);
+            }
+            _ => unreachable!("logic is handled by the caller"),
+        }
+        Ok(Type::U128)
+    }
+
+    /// (r0, r1) = (r1, r2) - (r3, r4), wrapping.
+    fn sub128_into_r0_r1(&mut self) {
+        self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+        self.emit(sbpf::SUB64_X, R0, R3, 0, 0);
+        self.emit(sbpf::SUB64_X, R2, R4, 0, 0);
+        self.emit(sbpf::JGE_X, R1, R3, 1, 0); // borrow
+        self.emit(sbpf::ADD64_K, R2, 0, 0, -1);
+        self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+    }
+
+    /// (r0, r1) = (r1, r2) + (r3, r4), wrapping.
+    fn add128_into_r0_r1(&mut self) {
+        self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+        self.emit(sbpf::ADD64_X, R0, R3, 0, 0);
+        self.emit(sbpf::ADD64_X, R2, R4, 0, 0);
+        self.emit(sbpf::JGE_X, R0, R1, 1, 0); // carry
+        self.emit(sbpf::ADD64_K, R2, 0, 0, 1);
+        self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+    }
+
+    /// (r0, r1) = (r1, r2) shifted by r3, which is below 128.
+    fn shift128(&mut self, left: bool) {
+        let (done, big) = (self.new_label(), self.new_label());
+        self.jump(sbpf::JEQ_K, R3, 0, 0, done);
+        self.jump(sbpf::JGE_K, R3, 0, 64, big);
+        // 0 < s < 64: bits cross from one word to the other.
+        self.emit(sbpf::MOV64_K, R5, 0, 0, 64);
+        self.emit(sbpf::SUB64_X, R5, R3, 0, 0);
+        if left {
+            self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+            self.emit(sbpf::RSH64_X, R0, R5, 0, 0);
+            self.emit(sbpf::LSH64_X, R2, R3, 0, 0);
+            self.emit(sbpf::OR64_X, R2, R0, 0, 0);
+            self.emit(sbpf::LSH64_X, R1, R3, 0, 0);
+        } else {
+            self.emit(sbpf::MOV64_X, R0, R2, 0, 0);
+            self.emit(sbpf::LSH64_X, R0, R5, 0, 0);
+            self.emit(sbpf::RSH64_X, R1, R3, 0, 0);
+            self.emit(sbpf::OR64_X, R1, R0, 0, 0);
+            self.emit(sbpf::RSH64_X, R2, R3, 0, 0);
+        }
+        self.jump(sbpf::JA, 0, 0, 0, done);
+        // s >= 64: one word moves into the other.
+        self.place(big);
+        self.emit(sbpf::ADD64_K, R3, 0, 0, -64);
+        if left {
+            self.emit(sbpf::MOV64_X, R2, R1, 0, 0);
+            self.emit(sbpf::LSH64_X, R2, R3, 0, 0);
+            self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
+        } else {
+            self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+            self.emit(sbpf::RSH64_X, R1, R3, 0, 0);
+            self.emit(sbpf::MOV64_K, R2, 0, 0, 0);
+        }
+        self.place(done);
+        self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+        self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+    }
+
+    /// r0 = (r1, r2) op (r3, r4) for a comparison; keeps r1..r4.
+    fn cmp128(&mut self, op: BinOp) {
+        let (no, end) = (self.new_label(), self.new_label());
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                let (hit, miss) = if op == BinOp::Eq { (1, 0) } else { (0, 1) };
+                self.emit(sbpf::MOV64_K, R0, 0, 0, miss);
+                self.jump(sbpf::JNE_X, R1, R3, 0, end);
+                self.jump(sbpf::JNE_X, R2, R4, 0, end);
+                self.emit(sbpf::MOV64_K, R0, 0, 0, hit);
+            }
+            _ => {
+                // The high words decide unless they are equal.
+                let (hi, lo) = match op {
+                    BinOp::Lt => (sbpf::JLT_X, sbpf::JLT_X),
+                    BinOp::Le => (sbpf::JLT_X, sbpf::JLE_X),
+                    BinOp::Gt => (sbpf::JGT_X, sbpf::JGT_X),
+                    _ => (sbpf::JGT_X, sbpf::JGE_X),
+                };
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
+                self.jump(hi, R2, R4, 0, end);
+                self.jump(sbpf::JNE_X, R2, R4, 0, no);
+                self.jump(lo, R1, R3, 0, end);
+                self.place(no);
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 0);
+            }
+        }
+        self.place(end);
+    }
+
+    /// `wrapping_*`, `min` and `max` on a u128 receiver, now in r0 and r1.
+    fn method128(&mut self, name: &str, arg: &Expr, pos: Pos) -> Result<Type, Error> {
+        let slot = self.alloc(2, pos)?;
+        self.store_value(slot, Type::U128);
+        let u = self.expr(arg, Some(Type::U128))?;
+        if u != Type::U128 {
+            return Err(Error::at(pos, format!("`{name}` needs two integers of the same type")));
+        }
+        self.emit(sbpf::MOV64_X, R3, R0, 0, 0);
+        self.emit(sbpf::MOV64_X, R4, R1, 0, 0);
+        self.load(R1, slot);
+        self.load(R2, slot + 1);
+        self.next_slot = slot;
+        match name {
+            "wrapping_add" => self.add128_into_r0_r1(),
+            "wrapping_sub" => self.sub128_into_r0_r1(),
+            "wrapping_mul" => self.call_helper(Helper::Mul),
+            _ => {
+                self.cmp128(if name == "min" { BinOp::Le } else { BinOp::Ge });
+                // Keep a when the comparison holds, else take b.
+                self.emit(sbpf::JNE_K, R0, 0, 2, 0);
+                self.emit(sbpf::MOV64_X, R1, R3, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R4, 0, 0);
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+            }
+        }
+        Ok(Type::U128)
+    }
+
+    /// `reg = reg & 0xffff_ffff`.
+    fn low32(&mut self, reg: Reg) {
+        self.emit(sbpf::LSH64_K, reg, 0, 0, 32);
+        self.emit(sbpf::RSH64_K, reg, 0, 0, 32);
+    }
+
+    /// `count` = the number of leading zero bits of `work`, which is not
+    /// zero; `work` ends shifted left by that much. Uses `tmp`.
+    fn leading_zeros(&mut self, count: Reg, work: Reg, tmp: Reg) {
+        self.emit(sbpf::MOV64_K, count, 0, 0, 0);
+        for bits in [32, 16, 8, 4, 2, 1] {
+            self.emit(sbpf::MOV64_X, tmp, work, 0, 0);
+            self.emit(sbpf::RSH64_K, tmp, 0, 0, 64 - bits);
+            self.emit(sbpf::JNE_K, tmp, 0, 2, 0);
+            self.emit(sbpf::ADD64_K, count, 0, 0, bits);
+            self.emit(sbpf::LSH64_K, work, 0, 0, bits);
+        }
+    }
+
+    /// Corrects `DivWide`'s estimate of a quotient digit `q` (r0), with
+    /// `rhat` (r2), divisor digits `vn1` (r5) and `vn0` (r6), and the next
+    /// dividend digit `un`: while `q >= 2^32 || q * vn0 > rhat * 2^32 + un`,
+    /// `q -= 1` and `rhat += vn1`, stopping once `rhat >= 2^32`. Uses r4, r8.
+    fn correct_digit(&mut self, un: Reg) {
+        let (again, adjust, done) = (self.new_label(), self.new_label(), self.new_label());
+        self.place(again);
+        self.emit(sbpf::MOV64_X, R8, R0, 0, 0);
+        self.emit(sbpf::RSH64_K, R8, 0, 0, 32);
+        self.jump(sbpf::JNE_K, R8, 0, 0, adjust);
+        self.emit(sbpf::MOV64_X, R8, R0, 0, 0);
+        self.emit(sbpf::MUL64_X, R8, R6, 0, 0);
+        self.emit(sbpf::MOV64_X, R4, R2, 0, 0);
+        self.emit(sbpf::LSH64_K, R4, 0, 0, 32);
+        self.emit(sbpf::ADD64_X, R4, un, 0, 0);
+        self.jump(sbpf::JGT_X, R8, R4, 0, adjust);
+        self.jump(sbpf::JA, 0, 0, 0, done);
+        self.place(adjust);
+        self.emit(sbpf::ADD64_K, R0, 0, 0, -1);
+        self.emit(sbpf::ADD64_X, R2, R5, 0, 0);
+        self.emit(sbpf::MOV64_X, R8, R2, 0, 0);
+        self.emit(sbpf::RSH64_K, R8, 0, 0, 32);
+        self.jump(sbpf::JEQ_K, R8, 0, 0, again);
+        self.place(done);
+    }
+
+    fn emit_helper(&mut self, helper: Helper) {
+        let slot = |n: i16| -8 * n;
+        match helper {
+            Helper::MulWide => {
+                // In: r1 = x, r2 = y. Out: r0 = low, r1 = high word of x * y.
+                self.emit(sbpf::MOV64_X, R3, R1, 0, 0);
+                self.emit(sbpf::RSH64_K, R3, 0, 0, 32); // xh
+                self.low32(R1); // xl
+                self.emit(sbpf::MOV64_X, R4, R2, 0, 0);
+                self.emit(sbpf::RSH64_K, R4, 0, 0, 32); // yh
+                self.low32(R2); // yl
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.emit(sbpf::MUL64_X, R0, R2, 0, 0); // p0 = xl * yl
+                self.emit(sbpf::MUL64_X, R1, R4, 0, 0); // p1 = xl * yh
+                self.emit(sbpf::MUL64_X, R2, R3, 0, 0); // p2 = yl * xh
+                self.emit(sbpf::MUL64_X, R3, R4, 0, 0); // p3 = xh * yh
+                // mid = (p0 >> 32) + low32(p1) + low32(p2), below 3 * 2^32.
+                self.emit(sbpf::MOV64_X, R4, R0, 0, 0);
+                self.emit(sbpf::RSH64_K, R4, 0, 0, 32);
+                self.emit(sbpf::MOV64_X, R5, R1, 0, 0);
+                self.low32(R5);
+                self.emit(sbpf::ADD64_X, R4, R5, 0, 0);
+                self.emit(sbpf::MOV64_X, R5, R2, 0, 0);
+                self.low32(R5);
+                self.emit(sbpf::ADD64_X, R4, R5, 0, 0);
+                // high = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+                self.emit(sbpf::RSH64_K, R1, 0, 0, 32);
+                self.emit(sbpf::ADD64_X, R3, R1, 0, 0);
+                self.emit(sbpf::RSH64_K, R2, 0, 0, 32);
+                self.emit(sbpf::ADD64_X, R3, R2, 0, 0);
+                self.emit(sbpf::MOV64_X, R5, R4, 0, 0);
+                self.emit(sbpf::RSH64_K, R5, 0, 0, 32);
+                self.emit(sbpf::ADD64_X, R3, R5, 0, 0);
+                // low = low32(p0) | mid << 32
+                self.low32(R0);
+                self.emit(sbpf::LSH64_K, R4, 0, 0, 32);
+                self.emit(sbpf::OR64_X, R0, R4, 0, 0);
+                self.emit(sbpf::MOV64_X, R1, R3, 0, 0);
+            }
+            Helper::Mul => {
+                // In: a = (r1, r2), b = (r3, r4). Out: (r0, r1) = a * b,
+                // wrapping, and r2 = 1 if that overflowed, else 0.
+                self.emit(sbpf::MOV64_K, R9, 0, 0, 0);
+                self.emit(sbpf::JEQ_K, R2, 0, 2, 0);
+                self.emit(sbpf::JEQ_K, R4, 0, 1, 0);
+                self.emit(sbpf::MOV64_K, R9, 0, 0, 1); // both high words set
+                // c1 = al * bh, overflowed iff al != 0 and c1 / al != bh.
+                self.emit(sbpf::MOV64_X, R6, R1, 0, 0);
+                self.emit(sbpf::MUL64_X, R6, R4, 0, 0);
+                self.emit(sbpf::JEQ_K, R1, 0, 4, 0);
+                self.emit(sbpf::MOV64_X, R5, R6, 0, 0);
+                self.emit(sbpf::DIV64_X, R5, R1, 0, 0);
+                self.emit(sbpf::JEQ_X, R5, R4, 1, 0);
+                self.emit(sbpf::MOV64_K, R9, 0, 0, 1);
+                // c2 = ah * bl, likewise.
+                self.emit(sbpf::MOV64_X, R7, R2, 0, 0);
+                self.emit(sbpf::MUL64_X, R7, R3, 0, 0);
+                self.emit(sbpf::JEQ_K, R3, 0, 4, 0);
+                self.emit(sbpf::MOV64_X, R5, R7, 0, 0);
+                self.emit(sbpf::DIV64_X, R5, R3, 0, 0);
+                self.emit(sbpf::JEQ_X, R5, R2, 1, 0);
+                self.emit(sbpf::MOV64_K, R9, 0, 0, 1);
+                // Unless both high words are set, one of c1, c2 is zero, so
+                // this sum is exact; otherwise the flag is already set.
+                self.emit(sbpf::ADD64_X, R6, R7, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R3, 0, 0);
+                self.call_helper(Helper::MulWide); // al * bl; r6..r9 survive
+                self.emit(sbpf::ADD64_X, R1, R6, 0, 0);
+                self.emit(sbpf::JGE_X, R1, R6, 1, 0);
+                self.emit(sbpf::MOV64_K, R9, 0, 0, 1);
+                self.emit(sbpf::MOV64_X, R2, R9, 0, 0);
+            }
+            Helper::DivWide => {
+                // In: r1 = u1, r2 = u0, r3 = v, with v != 0 and u1 < v.
+                // Out: r0 = (u1 * 2^64 + u0) / v, r1 = the remainder.
+                self.emit(sbpf::MOV64_X, R5, R3, 0, 0);
+                self.leading_zeros(R4, R5, R6); // s in r4; r5 = v << s
+                self.emit(sbpf::MOV64_X, R3, R5, 0, 0); // vn
+                self.emit(sbpf::RSH64_K, R5, 0, 0, 32); // vn1
+                self.emit(sbpf::MOV64_X, R6, R3, 0, 0);
+                self.low32(R6); // vn0
+                // un32 = u1 << s | u0 >> (64 - s)
+                self.emit(sbpf::LSH64_X, R1, R4, 0, 0);
+                self.emit(sbpf::JEQ_K, R4, 0, 5, 0);
+                self.emit(sbpf::MOV64_K, R7, 0, 0, 64);
+                self.emit(sbpf::SUB64_X, R7, R4, 0, 0);
+                self.emit(sbpf::MOV64_X, R8, R2, 0, 0);
+                self.emit(sbpf::RSH64_X, R8, R7, 0, 0);
+                self.emit(sbpf::OR64_X, R1, R8, 0, 0);
+                self.emit(sbpf::LSH64_X, R2, R4, 0, 0); // un10
+                self.emit(sbpf::MOV64_X, R7, R2, 0, 0);
+                self.emit(sbpf::RSH64_K, R7, 0, 0, 32); // un1
+                self.emit(sbpf::MOV64_X, R8, R2, 0, 0);
+                self.low32(R8); // un0
+                self.emit(sbpf::STXDW, R10, R4, slot(1), 0);
+                self.emit(sbpf::STXDW, R10, R8, slot(2), 0);
+                // First digit: q1 = un32 / vn1, rhat = un32 % vn1.
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.emit(sbpf::DIV64_X, R0, R5, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R1, 0, 0);
+                self.emit(sbpf::MOD64_X, R2, R5, 0, 0);
+                self.correct_digit(R7);
+                // un21 = un32 * 2^32 + un1 - q1 * vn (wrapping)
+                self.emit(sbpf::LSH64_K, R1, 0, 0, 32);
+                self.emit(sbpf::ADD64_X, R1, R7, 0, 0);
+                self.emit(sbpf::MOV64_X, R8, R0, 0, 0);
+                self.emit(sbpf::MUL64_X, R8, R3, 0, 0);
+                self.emit(sbpf::SUB64_X, R1, R8, 0, 0);
+                self.emit(sbpf::STXDW, R10, R0, slot(3), 0); // q1
+                // Second digit, from un21.
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.emit(sbpf::DIV64_X, R0, R5, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R1, 0, 0);
+                self.emit(sbpf::MOD64_X, R2, R5, 0, 0);
+                self.emit(sbpf::LDXDW, R7, R10, slot(2), 0); // un0
+                self.correct_digit(R7);
+                // remainder = (un21 * 2^32 + un0 - q0 * vn) >> s
+                self.emit(sbpf::LSH64_K, R1, 0, 0, 32);
+                self.emit(sbpf::ADD64_X, R1, R7, 0, 0);
+                self.emit(sbpf::MOV64_X, R8, R0, 0, 0);
+                self.emit(sbpf::MUL64_X, R8, R3, 0, 0);
+                self.emit(sbpf::SUB64_X, R1, R8, 0, 0);
+                self.emit(sbpf::LDXDW, R4, R10, slot(1), 0);
+                self.emit(sbpf::RSH64_X, R1, R4, 0, 0);
+                // quotient = q1 * 2^32 + q0
+                self.emit(sbpf::LDXDW, R8, R10, slot(3), 0);
+                self.emit(sbpf::LSH64_K, R8, 0, 0, 32);
+                self.emit(sbpf::ADD64_X, R0, R8, 0, 0);
+            }
+            Helper::DivRem => {
+                // In: a = (r1, r2), b = (r3, r4) != 0. Out: quotient in
+                // (r0, r1), remainder in (r2, r3).
+                let (wide, big, go, small, more, done) = (
+                    self.new_label(),
+                    self.new_label(),
+                    self.new_label(),
+                    self.new_label(),
+                    self.new_label(),
+                    self.new_label(),
+                );
+                self.jump(sbpf::JNE_K, R4, 0, 0, big);
+                self.jump(sbpf::JNE_K, R2, 0, 0, wide);
+                // Both fit a u64.
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.emit(sbpf::DIV64_X, R0, R3, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R1, 0, 0);
+                self.emit(sbpf::MOD64_X, R2, R3, 0, 0);
+                self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
+                self.emit(sbpf::MOV64_K, R3, 0, 0, 0);
+                self.emit(sbpf::EXIT, 0, 0, 0, 0);
+                // The divisor fits a u64: the high word, then DivWide.
+                self.place(wide);
+                self.emit(sbpf::MOV64_X, R9, R2, 0, 0);
+                self.emit(sbpf::DIV64_X, R9, R3, 0, 0); // quotient's high word
+                self.emit(sbpf::MOV64_X, R5, R2, 0, 0);
+                self.emit(sbpf::MOD64_X, R5, R3, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R1, 0, 0);
+                self.emit(sbpf::MOV64_X, R1, R5, 0, 0);
+                self.call_helper(Helper::DivWide);
+                self.emit(sbpf::MOV64_X, R2, R1, 0, 0);
+                self.emit(sbpf::MOV64_K, R3, 0, 0, 0);
+                self.emit(sbpf::MOV64_X, R1, R9, 0, 0);
+                self.emit(sbpf::EXIT, 0, 0, 0, 0);
+                // The divisor needs two words, so the quotient fits one.
+                self.place(big);
+                self.jump(sbpf::JLT_X, R2, R4, 0, small);
+                self.jump(sbpf::JNE_X, R2, R4, 0, go);
+                self.jump(sbpf::JLT_X, R1, R3, 0, small);
+                self.place(go);
+                for (n, reg) in [(1, R1), (2, R2), (3, R3), (4, R4)] {
+                    self.emit(sbpf::STXDW, R10, reg, slot(n), 0);
+                }
+                self.emit(sbpf::MOV64_X, R5, R4, 0, 0);
+                self.leading_zeros(R6, R5, R0); // n in r6
+                // v1 = the top 64 bits of b << n
+                self.emit(sbpf::MOV64_X, R3, R4, 0, 0);
+                self.emit(sbpf::LSH64_X, R3, R6, 0, 0);
+                self.emit(sbpf::LDXDW, R5, R10, slot(3), 0);
+                self.emit(sbpf::JEQ_K, R6, 0, 4, 0);
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 64);
+                self.emit(sbpf::SUB64_X, R0, R6, 0, 0);
+                self.emit(sbpf::RSH64_X, R5, R0, 0, 0);
+                self.emit(sbpf::OR64_X, R3, R5, 0, 0);
+                // a >> 1, so that DivWide's quotient fits.
+                self.emit(sbpf::LDXDW, R1, R10, slot(2), 0);
+                self.emit(sbpf::RSH64_K, R1, 0, 0, 1);
+                self.emit(sbpf::LDXDW, R2, R10, slot(1), 0);
+                self.emit(sbpf::RSH64_K, R2, 0, 0, 1);
+                self.emit(sbpf::LDXDW, R0, R10, slot(2), 0);
+                self.emit(sbpf::LSH64_K, R0, 0, 0, 63);
+                self.emit(sbpf::OR64_X, R2, R0, 0, 0);
+                self.call_helper(Helper::DivWide); // r6..r9 survive the call
+                // q = q1 >> (63 - n), less one unless zero: now q is the
+                // quotient or one short of it.
+                self.emit(sbpf::MOV64_K, R5, 0, 0, 63);
+                self.emit(sbpf::SUB64_X, R5, R6, 0, 0);
+                self.emit(sbpf::RSH64_X, R0, R5, 0, 0);
+                self.emit(sbpf::JEQ_K, R0, 0, 1, 0);
+                self.emit(sbpf::ADD64_K, R0, 0, 0, -1);
+                self.emit(sbpf::MOV64_X, R7, R0, 0, 0);
+                // t = a - q * b, where q * b = wide(q, bl) + (q * bh) << 64.
+                self.emit(sbpf::MOV64_X, R1, R0, 0, 0);
+                self.emit(sbpf::LDXDW, R2, R10, slot(3), 0);
+                self.call_helper(Helper::MulWide);
+                self.emit(sbpf::LDXDW, R5, R10, slot(4), 0);
+                self.emit(sbpf::MUL64_X, R5, R7, 0, 0);
+                self.emit(sbpf::ADD64_X, R1, R5, 0, 0);
+                self.emit(sbpf::LDXDW, R2, R10, slot(1), 0);
+                self.emit(sbpf::LDXDW, R3, R10, slot(2), 0);
+                self.emit(sbpf::MOV64_X, R4, R2, 0, 0);
+                self.emit(sbpf::SUB64_X, R4, R0, 0, 0);
+                self.emit(sbpf::SUB64_X, R3, R1, 0, 0);
+                self.emit(sbpf::JGE_X, R2, R0, 1, 0);
+                self.emit(sbpf::ADD64_K, R3, 0, 0, -1);
+                // If t >= b, one more: q += 1, t -= b.
+                self.emit(sbpf::LDXDW, R5, R10, slot(3), 0);
+                self.emit(sbpf::LDXDW, R8, R10, slot(4), 0);
+                self.jump(sbpf::JGT_X, R3, R8, 0, more);
+                self.jump(sbpf::JNE_X, R3, R8, 0, done);
+                self.jump(sbpf::JLT_X, R4, R5, 0, done);
+                self.place(more);
+                self.emit(sbpf::ADD64_K, R7, 0, 0, 1);
+                self.emit(sbpf::MOV64_X, R2, R4, 0, 0);
+                self.emit(sbpf::SUB64_X, R4, R5, 0, 0);
+                self.emit(sbpf::SUB64_X, R3, R8, 0, 0);
+                self.emit(sbpf::JGE_X, R2, R5, 1, 0);
+                self.emit(sbpf::ADD64_K, R3, 0, 0, -1);
+                self.place(done);
+                self.emit(sbpf::MOV64_X, R0, R7, 0, 0);
+                self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R4, 0, 0);
+                self.emit(sbpf::EXIT, 0, 0, 0, 0);
+                // a < b: the quotient is zero and the remainder a.
+                self.place(small);
+                self.emit(sbpf::MOV64_X, R3, R2, 0, 0);
+                self.emit(sbpf::MOV64_X, R2, R1, 0, 0);
+                self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 0);
+            }
+        }
+        self.emit(sbpf::EXIT, 0, 0, 0, 0);
+    }
+}
+
 /// Whether a block always ends by returning, so it needs no value.
 fn ends_in_return(b: &Block) -> bool {
     let last = b.tail.as_deref().or_else(|| match b.stmts.last() {
@@ -1024,14 +1670,77 @@ fn ends_in_return(b: &Block) -> bool {
     matches!(last.map(|e| &e.kind), Some(ExprKind::Return(_)))
 }
 
+/// Every constant's value, each evaluated after the constants it names.
+fn eval_consts(program: &Program) -> Result<HashMap<String, (u128, Type)>, Error> {
+    let mut defs: HashMap<&str, &ConstDef> = HashMap::new();
+    for item in &program.items {
+        if let Item::Const(c) = item {
+            if defs.insert(&c.name, c).is_some() {
+                return Err(Error::at(c.pos, format!("constant `{}` is defined twice", c.name)));
+            }
+        }
+    }
+    fn visit<'a>(
+        c: &'a ConstDef,
+        defs: &HashMap<&str, &'a ConstDef>,
+        done: &mut HashMap<String, (u128, Type)>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<(), Error> {
+        if done.contains_key(&c.name) {
+            return Ok(());
+        }
+        if let Some(at) = stack.iter().position(|n| *n == c.name) {
+            let mut chain: Vec<&str> = stack[at..].to_vec();
+            chain.push(&c.name);
+            return Err(Error::at(c.pos, format!("constant `{}` depends on itself: {}", c.name, chain.join(" -> "))));
+        }
+        stack.push(&c.name);
+        let mut names = Vec::new();
+        const_names(&c.value, &mut names);
+        for n in names {
+            if let Some(d) = defs.get(n.as_str()) {
+                visit(d, defs, done, stack)?;
+            }
+        }
+        stack.pop();
+        let v = const_eval(&c.value, done)?;
+        if v > c.ty.max() || !c.ty.is_int() {
+            return Err(Error::at(c.pos, format!("constant `{}` doesn't fit `{}`", c.name, c.ty.name())));
+        }
+        done.insert(c.name.clone(), (v, c.ty));
+        Ok(())
+    }
+    let mut done = HashMap::new();
+    for item in &program.items {
+        if let Item::Const(c) = item {
+            visit(c, &defs, &mut done, &mut Vec::new())?;
+        }
+    }
+    Ok(done)
+}
+
+/// The names a constant's expression uses.
+fn const_names(e: &Expr, out: &mut Vec<String>) {
+    match &e.kind {
+        ExprKind::Path(p) if p.len() == 1 => out.push(p[0].clone()),
+        ExprKind::Cast(x, _) | ExprKind::Unary(_, x) => const_names(x, out),
+        ExprKind::Binary(_, l, r) => {
+            const_names(l, out);
+            const_names(r, out);
+        }
+        _ => {}
+    }
+}
+
 /// Evaluates a constant's integer expression at compile time.
-fn const_eval(e: &Expr, consts: &HashMap<String, (u64, Type)>) -> Result<u128, Error> {
+fn const_eval(e: &Expr, consts: &HashMap<String, (u128, Type)>) -> Result<u128, Error> {
     let err = |m: &str| Error::at(e.pos, m.to_string());
     Ok(match &e.kind {
         ExprKind::Int(v, _) => *v,
-        ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0]).map(|c| c.0 as u128).ok_or_else(|| err("unknown constant"))?,
+        ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0]).map(|c| c.0).ok_or_else(|| err("unknown constant"))?,
+        ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.0).ok_or_else(|| err("unknown constant"))?,
         // A cast keeps the low bits, as at run time: `0x1ff as u8` is 255.
-        ExprKind::Cast(x, to) if to.is_int() => const_eval(x, consts)? & to.max() as u128,
+        ExprKind::Cast(x, to) if to.is_int() => const_eval(x, consts)? & to.max(),
         ExprKind::Binary(op, l, r) => {
             let (a, b) = (const_eval(l, consts)?, const_eval(r, consts)?);
             let v = match op {
@@ -1047,7 +1756,7 @@ fn const_eval(e: &Expr, consts: &HashMap<String, (u64, Type)>) -> Result<u128, E
                 BinOp::Shr => u32::try_from(b).ok().and_then(|s| a.checked_shr(s)),
                 _ => None,
             };
-            v.filter(|v| *v <= u64::MAX as u128).ok_or_else(|| err("constant expression overflows or isn't supported"))?
+            v.ok_or_else(|| err("constant expression overflows or isn't supported"))?
         }
         _ => return Err(err("a constant must be an integer expression")),
     })

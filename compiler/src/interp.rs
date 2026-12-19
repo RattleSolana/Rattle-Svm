@@ -82,12 +82,7 @@ pub fn run(program: &Program, config: Config) -> Outcome {
                 }
                 m.fns.insert(f.name.clone(), f);
             }
-            Item::Const(c) => match const_eval(&c.value, &m.consts) {
-                Some(v) => {
-                    m.consts.insert(c.name.clone(), (v as u64, c.ty));
-                }
-                None => return m.finish(Err(Stop::Unsupported(format!("constant `{}`", c.name)))),
-            },
+            Item::Const(_) => {}
             Item::Use(paths, _) => {
                 for path in paths {
                     let last = path.last().cloned().unwrap_or_default();
@@ -102,13 +97,29 @@ pub fn run(program: &Program, config: Config) -> Outcome {
             }
         }
     }
+    // Constants in any order: evaluate whichever can be, until none can.
+    let mut pending: Vec<&ConstDef> =
+        program.items.iter().filter_map(|i| if let Item::Const(c) = i { Some(c) } else { None }).collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|c| match const_eval(&c.value, &m.consts) {
+            Some(v) => {
+                m.consts.insert(c.name.clone(), (v, c.ty));
+                false
+            }
+            None => true,
+        });
+        if pending.len() == before {
+            return m.finish(Err(Stop::Unsupported(format!("constant `{}`", pending[0].name))));
+        }
+    }
     let entry = entry.unwrap_or_else(|| "entrypoint".to_string());
     let Some(f) = m.fns.get(&entry).copied() else {
         return m.finish(Err(Stop::Unsupported("no entry point".into())));
     };
-    let args = if f.params.is_empty() { vec![] } else { vec![V::Int(INPUT_START, Type::U64)] };
+    let args = if f.params.is_empty() { vec![] } else { vec![V::Int(INPUT_START as u128, Type::U64)] };
     let result = match m.call_fn(f, args) {
-        Ok(V::Int(v, _)) => Ok(v),
+        Ok(V::Int(v, _)) => Ok(v as u64),
         Ok(other) => Err(Stop::Unsupported(format!("the entry point returned {other:?}"))),
         Err(Flow::Stop(s)) => Err(s),
         Err(_) => Err(Stop::Unsupported("control flow escaped the entry point".into())),
@@ -116,16 +127,16 @@ pub fn run(program: &Program, config: Config) -> Outcome {
     m.finish(result)
 }
 
-const BUILTINS: [&str; 18] = [
-    "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "store_u8",
-    "store_u16", "store_u32", "store_u64", "slot", "invoke_signed", "create_program_address",
+const BUILTINS: [&str; 20] = [
+    "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
+    "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp",
 ];
 
 /// A value. Integers carry their type, which decides their width.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum V {
-    Int(u64, Type),
+    Int(u128, Type),
     Bool(bool),
     Bytes(Vec<u8>, Type),
     Unit,
@@ -140,13 +151,18 @@ impl V {
         }
     }
 
-    /// The value as a machine word: integers, and booleans as 0 or 1.
-    fn word(&self) -> u64 {
+    /// The value as an integer: integers, and booleans as 0 or 1.
+    fn int(&self) -> u128 {
         match self {
             V::Int(v, _) => *v,
-            V::Bool(b) => *b as u64,
+            V::Bool(b) => *b as u128,
             _ => 0,
         }
+    }
+
+    /// The low machine word of the value.
+    fn word(&self) -> u64 {
+        self.int() as u64
     }
 }
 
@@ -168,16 +184,13 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, Flow> {
     stop(Stop::Unsupported(what.into()))
 }
 
-fn mask(ty: Type) -> u64 {
-    match ty.bits() {
-        64 => u64::MAX,
-        b => (1u64 << b) - 1,
-    }
+fn mask(ty: Type) -> u128 {
+    ty.max()
 }
 
 struct Machine<'a> {
     fns: HashMap<String, &'a FnDef>,
-    consts: HashMap<String, (u64, Type)>,
+    consts: HashMap<String, (u128, Type)>,
     imports: HashMap<String, ()>,
     /// Each scope: a name's value and whether it's `mut`.
     scopes: Vec<HashMap<String, (V, bool)>>,
@@ -293,7 +306,7 @@ impl<'a> Machine<'a> {
                 .map(|(_, t)| *t)
                 .or_else(|| self.lookup(&p[0]).map(|(v, _)| v.ty()))
                 .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
-            ExprKind::Path(_) => None,
+            ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
             ExprKind::Unary(_, x) => self.type_in(x, locals),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
@@ -314,6 +327,7 @@ impl<'a> Machine<'a> {
                     "load_u8" => Type::U8,
                     "load_u16" => Type::U16,
                     "load_u32" => Type::U32,
+                    "load_u128" => Type::U128,
                     "load_u64" | "slot" | "invoke_signed" | "create_program_address" | "try_find_program_address" => Type::U64,
                     _ => Type::Unit,
                 })
@@ -338,10 +352,10 @@ impl<'a> Machine<'a> {
         match &e.kind {
             ExprKind::Int(v, suffix) => {
                 let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(Type::U64);
-                if *v > ty.max() as u128 {
+                if *v > ty.max() {
                     return unsupported("a literal that doesn't fit its type");
                 }
-                Ok(V::Int(*v as u64, ty))
+                Ok(V::Int(*v, ty))
             }
             ExprKind::Bool(b) => Ok(V::Bool(*b)),
             ExprKind::Str(s) => Ok(V::Bytes(s.clone(), if expected == Some(Type::Bytes) { Type::Bytes } else { Type::Str })),
@@ -353,6 +367,9 @@ impl<'a> Machine<'a> {
                     if let Some(&(v, ty)) = self.consts.get(&path[0]) {
                         return Ok(V::Int(v, ty));
                     }
+                }
+                if let Some((v, ty)) = Type::assoc_const(path) {
+                    return Ok(V::Int(v, ty));
                 }
                 unsupported(format!("unknown name `{}`", path.join("::")))
             }
@@ -390,13 +407,13 @@ impl<'a> Machine<'a> {
                 let i = self.expr(idx, Some(Type::U64))?.word();
                 let V::Bytes(bytes, _) = b else { return unsupported("indexing a non-slice") };
                 match bytes.get(i as usize) {
-                    Some(&byte) if i < bytes.len() as u64 => Ok(V::Int(byte as u64, Type::U8)),
+                    Some(&byte) if i < bytes.len() as u64 => Ok(V::Int(byte as u128, Type::U8)),
                     _ => Err(self.panic(pos, "index out of bounds")),
                 }
             }
             ExprKind::Cast(x, to) => {
                 let v = self.expr(x, None)?;
-                Ok(V::Int(v.word() & mask(*to), *to))
+                Ok(V::Int(v.int() & mask(*to), *to))
             }
             ExprKind::If(cond, then, els) => {
                 if self.condition(cond)? {
@@ -471,7 +488,7 @@ impl<'a> Machine<'a> {
         let lv = self.expr(l, Some(operand))?;
         let lt = lv.ty();
         let rv = self.expr(r, if shift { Some(Type::U32) } else { Some(lt) })?;
-        let (a, b) = (lv.word(), rv.word());
+        let (a, b) = (lv.int(), rv.int());
 
         if op.is_comparison() {
             return Ok(V::Bool(match op {
@@ -491,20 +508,19 @@ impl<'a> Machine<'a> {
                 _ => return unsupported("arithmetic on bools"),
             } != 0));
         }
-        let max = lt.max() as u128;
-        let (a128, b128) = (a as u128, b as u128);
+        let max = lt.max();
         let v = match op {
-            BinOp::Add => match a128 + b128 {
-                s if s > max => return Err(self.panic(pos, "attempt to add with overflow")),
-                s => s as u64,
+            BinOp::Add => match a.checked_add(b) {
+                Some(s) if s <= max => s,
+                _ => return Err(self.panic(pos, "attempt to add with overflow")),
             },
             BinOp::Sub => match a.checked_sub(b) {
                 Some(d) => d,
                 None => return Err(self.panic(pos, "attempt to subtract with overflow")),
             },
-            BinOp::Mul => match a128 * b128 {
-                p if p > max => return Err(self.panic(pos, "attempt to multiply with overflow")),
-                p => p as u64,
+            BinOp::Mul => match a.checked_mul(b) {
+                Some(p) if p <= max => p,
+                _ => return Err(self.panic(pos, "attempt to multiply with overflow")),
             },
             BinOp::Div if b == 0 => return Err(self.panic(pos, "attempt to divide by zero")),
             BinOp::Div => a / b,
@@ -515,9 +531,9 @@ impl<'a> Machine<'a> {
             BinOp::BitAnd => a & b,
             BinOp::BitOr => a | b,
             BinOp::BitXor => a ^ b,
-            BinOp::Shl if b >= lt.bits() as u64 => return Err(self.panic(pos, "attempt to shift left with overflow")),
+            BinOp::Shl if b >= lt.bits() as u128 => return Err(self.panic(pos, "attempt to shift left with overflow")),
             BinOp::Shl => (a << b) & mask(lt),
-            BinOp::Shr if b >= lt.bits() as u64 => return Err(self.panic(pos, "attempt to shift right with overflow")),
+            BinOp::Shr if b >= lt.bits() as u128 => return Err(self.panic(pos, "attempt to shift right with overflow")),
             BinOp::Shr => a >> b,
             _ => unreachable!("handled above"),
         };
@@ -527,7 +543,7 @@ impl<'a> Machine<'a> {
     fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>) -> R {
         match name {
             "len" => match self.expr(recv, None)? {
-                V::Bytes(b, _) => Ok(V::Int(b.len() as u64, Type::U64)),
+                V::Bytes(b, _) => Ok(V::Int(b.len() as u128, Type::U64)),
                 _ => unsupported("len of a non-slice"),
             },
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" if args.len() == 1 => {
@@ -535,7 +551,7 @@ impl<'a> Machine<'a> {
                 let a = self.expr(recv, Some(ty))?;
                 let t = a.ty();
                 let b = self.expr(&args[0], Some(t))?;
-                let (a, b) = (a.word(), b.word());
+                let (a, b) = (a.int(), b.int());
                 let v = match name {
                     "wrapping_add" => a.wrapping_add(b),
                     "wrapping_sub" => a.wrapping_sub(b),
@@ -584,19 +600,20 @@ impl<'a> Machine<'a> {
                 Ok(V::Unit)
             }
             "abort" => stop(Stop::Abort),
-            "slot" => Ok(V::Int(self.slot, Type::U64)),
+            "slot" => Ok(V::Int(self.slot as u128, Type::U64)),
             n if n.starts_with("load_u") => {
                 let bits = width(n);
                 let addr = self.expr(&args[0], Some(Type::U64))?.word();
                 let bytes = self.read(addr, (bits / 8) as u64)?;
-                let mut v = 0u64;
+                let mut v = 0u128;
                 for (i, b) in bytes.iter().enumerate() {
-                    v |= (*b as u64) << (8 * i);
+                    v |= (*b as u128) << (8 * i);
                 }
                 let ty = match bits {
                     8 => Type::U8,
                     16 => Type::U16,
                     32 => Type::U32,
+                    128 => Type::U128,
                     _ => Type::U64,
                 };
                 Ok(V::Int(v, ty))
@@ -607,10 +624,11 @@ impl<'a> Machine<'a> {
                     8 => Type::U8,
                     16 => Type::U16,
                     32 => Type::U32,
+                    128 => Type::U128,
                     _ => Type::U64,
                 };
                 let addr = self.expr(&args[0], Some(Type::U64))?.word();
-                let value = self.expr(&args[1], Some(ty))?.word();
+                let value = self.expr(&args[1], Some(ty))?.int();
                 let bytes: Vec<u8> = (0..bits / 8).map(|i| (value >> (8 * i)) as u8).collect();
                 self.write(addr, &bytes)?;
                 Ok(V::Unit)
@@ -669,12 +687,13 @@ impl<'a> Machine<'a> {
 }
 
 /// A constant's value, as the code generator computes it.
-fn const_eval(e: &Expr, consts: &HashMap<String, (u64, Type)>) -> Option<u128> {
+fn const_eval(e: &Expr, consts: &HashMap<String, (u128, Type)>) -> Option<u128> {
     Some(match &e.kind {
         ExprKind::Int(v, _) => *v,
-        ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0])?.0 as u128,
+        ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0])?.0,
+        ExprKind::Path(p) => Type::assoc_const(p)?.0,
         // A cast keeps the low bits, as at run time.
-        ExprKind::Cast(x, to) => const_eval(x, consts)? & mask(*to) as u128,
+        ExprKind::Cast(x, to) => const_eval(x, consts)? & mask(*to),
         ExprKind::Binary(op, l, r) => {
             let (a, b) = (const_eval(l, consts)?, const_eval(r, consts)?);
             match op {

@@ -8,6 +8,8 @@ pub enum Type {
     U16,
     U32,
     U64,
+    /// Two words: the low 64 bits, then the high 64 bits.
+    U128,
     Bool,
     Unit,
     /// `&str`: a pointer and a length.
@@ -21,13 +23,13 @@ impl Type {
     pub fn words(self) -> usize {
         match self {
             Type::Unit => 0,
-            Type::Str | Type::Bytes => 2,
+            Type::Str | Type::Bytes | Type::U128 => 2,
             _ => 1,
         }
     }
 
     pub fn is_int(self) -> bool {
-        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::U64)
+        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128)
     }
 
     /// The width of an integer type in bits.
@@ -36,17 +38,19 @@ impl Type {
             Type::U8 => 8,
             Type::U16 => 16,
             Type::U32 => 32,
+            Type::U128 => 128,
             _ => 64,
         }
     }
 
-    pub fn max(self) -> u64 {
+    pub fn max(self) -> u128 {
         match self {
-            Type::U8 => u8::MAX as u64,
-            Type::U16 => u16::MAX as u64,
-            Type::U32 => u32::MAX as u64,
+            Type::U8 => u8::MAX as u128,
+            Type::U16 => u16::MAX as u128,
+            Type::U32 => u32::MAX as u128,
+            Type::U128 => u128::MAX,
             Type::Bool => 1,
-            _ => u64::MAX,
+            _ => u64::MAX as u128,
         }
     }
 
@@ -56,10 +60,22 @@ impl Type {
             Type::U16 => "u16",
             Type::U32 => "u32",
             Type::U64 => "u64",
+            Type::U128 => "u128",
             Type::Bool => "bool",
             Type::Unit => "()",
             Type::Str => "&str",
             Type::Bytes => "&[u8]",
+        }
+    }
+
+    /// `u8::MAX`, `u64::MIN` and so on: the value and the type.
+    pub fn assoc_const(path: &[String]) -> Option<(u128, Type)> {
+        let [ty, name] = path else { return None };
+        let ty = Type::from_name(ty).filter(|t| t.is_int())?;
+        match name.as_str() {
+            "MAX" => Some((ty.max(), ty)),
+            "MIN" => Some((0, ty)),
+            _ => None,
         }
     }
 
@@ -69,6 +85,7 @@ impl Type {
             "u16" => Type::U16,
             "u32" => Type::U32,
             "u64" | "usize" => Type::U64,
+            "u128" => Type::U128,
             "bool" => Type::Bool,
             _ => return None,
         })
