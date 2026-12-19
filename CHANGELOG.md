@@ -14,6 +14,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of e53de27, LOW: a `#[repr(C, packed)]` struct, as account
+  data or held in place, wasn't marked packed in the IDLs, so a client
+  would have laid it out with padding (16 bytes for a packed 9). Both now
+  say `"packed": true` (Anchor's: `"repr": {"kind": "c", "packed":
+  true}`); tested.
 - Audit of e53de27, MEDIUM: the IDLs named a struct held in place (in a
   `List`, an array or a field) by the last part of its path, so
   `List<m::Inner, 2>` and a root `Inner` both became `Inner`, and

@@ -123,6 +123,14 @@ fn anchor_type(t: &Json) -> Json {
     }
 }
 
+/// `#[repr(C)]`, or `#[repr(C, packed)]` when the IDL says `packed`.
+fn repr(st: &Json) -> Json {
+    if st.get("packed") == &Json::Bool(true) {
+        return obj(vec![("kind", s("c")), ("packed", Json::Bool(true))]);
+    }
+    obj(vec![("kind", s("c"))])
+}
+
 fn padding(k: usize, bytes: u64) -> Json {
     obj(vec![("name", s(format!("_padding{k}"))), ("type", obj(vec![("array", Json::Arr(vec![s("u8"), n(bytes as f64)]))]))])
 }
@@ -212,7 +220,7 @@ pub fn from_idl(own: &str, address: &str, version: &str) -> Result<String, Strin
         types.push(obj(vec![
             ("name", s(&acc_name)),
             ("serialization", s("bytemuck")),
-            ("repr", obj(vec![("kind", s("c"))])),
+            ("repr", repr(acc)),
             ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))])),
         ]));
     }
@@ -227,7 +235,7 @@ pub fn from_idl(own: &str, address: &str, version: &str) -> Result<String, Strin
         types.push(obj(vec![
             ("name", s(&l_name)),
             ("serialization", s("bytemuck")),
-            ("repr", obj(vec![("kind", s("c"))])),
+            ("repr", repr(l)),
             ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))])),
         ]));
     }

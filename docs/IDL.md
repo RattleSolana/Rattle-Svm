@@ -189,7 +189,8 @@ Data layouts of the structs named by `Account<T>`: the account's data is
 the 8 bytes of `discriminator` (the first 8 bytes of
 SHA-256("account:Name")), then the struct, of `size` bytes, each field at
 its byte `offset` from the struct's start, so at `8 + offset` in the data
-(`#[repr(C)]` alignment, or none when packed).
+(`#[repr(C)]` alignment, or none when packed, which `"packed": true`
+says; Anchor's format then has `"repr": {"kind": "c", "packed": true}`).
 
 ### `events[]`
 

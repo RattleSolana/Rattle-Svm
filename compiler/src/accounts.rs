@@ -1944,9 +1944,10 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         };
         let layout = s.layout();
         out.push_str(&format!(
-            "    {{\n      \"name\": {},\n      \"discriminator\": [{disc}],\n      \"size\": {},\n      \"fields\": [",
+            "    {{\n      \"name\": {},\n      \"discriminator\": [{disc}],\n      \"size\": {},\n{}      \"fields\": [",
             json_str(short),
-            layout.size
+            layout.size,
+            if s.packed { "      \"packed\": true,\n" } else { "" }
         ));
         for (j, (fname, off, ft)) in layout.fields.iter().enumerate() {
             out.push_str(if j == 0 { "\n" } else { ",\n" });
@@ -1992,10 +1993,11 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             format!("{{ \"name\": {}, \"type\": {ty}, \"offset\": {off} }}", json_str(fname))
         }).collect();
         out.push_str(&format!(
-            "    {{ \"name\": {}, \"size\": {}, \"align\": {}, \"fields\": [{}] }}",
+            "    {{ \"name\": {}, \"size\": {}, \"align\": {}, {}\"fields\": [{}] }}",
             json_str(&s.name),
             layout.size,
             layout.align,
+            if s.packed { "\"packed\": true, " } else { "" },
             fields.join(", ")
         ));
     }

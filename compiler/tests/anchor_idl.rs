@@ -154,7 +154,7 @@ fn f(a: &Use) -> u64 { a.book.orders.push_zeroed().price = 1; 0 }
         r#"{ "name": "admins", "type": { "array": ["pubkey", 2] }, "offset": 122 }"#,
         r#"{ "name": "xs", "type": { "list": ["u64", 2] }, "offset": 192 }"#,
         r#""size": 216"#,
-        r#"{ "name": "Leg", "size": 9, "align": 1, "fields": [{ "name": "a", "type": "u64", "offset": 0 }, { "name": "b", "type": "bool", "offset": 8 }] }"#,
+        r#"{ "name": "Leg", "size": 9, "align": 1, "packed": true, "fields": [{ "name": "a", "type": "u64", "offset": 0 }, { "name": "b", "type": "bool", "offset": 8 }] }"#,
         r#"{ "name": "Order", "size": 16, "align": 8, "fields": ["#,
     ] {
         assert!(own.contains(want), "no {want} in\n{own}");
@@ -212,5 +212,30 @@ fn f(a: &Use) -> u64 { a.book.xs.push_zeroed().a = 1; a.book.y.b = 2; 0 }
     assert_eq!(fields[3], r#"y {"defined":{"name":"Inner"}}"#, "{fields:?}");
     for name in ["m_Inner", "Inner"] {
         assert!(types.iter().any(|t| t.get("name").str() == Some(name)), "no {name}");
+    }
+}
+
+/// Audit of e53de27, LOW: a packed struct, account data or held in place,
+/// says so in both IDLs, so a client lays it out with no padding.
+#[test]
+fn packed_structs_say_so() {
+    let src = r#"
+#[repr(C, packed)]
+struct Leg { a: u64, b: bool }
+#[repr(C, packed)]
+struct Book { tag: u8, legs: [Leg; 2] }
+#[accounts]
+struct Use { #[writable] book: Account<Book> }
+#[instruction(0)]
+fn f(a: &Use) -> u64 { a.book.legs[0].a = 1; 0 }
+"#;
+    let own = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    assert!(own.contains(r#""size": 19,
+      "packed": true,"#), "{own}");
+    assert!(own.contains(r#"{ "name": "Leg", "size": 9, "align": 1, "packed": true, "fields""#), "{own}");
+    let v = idl(src);
+    for name in ["Book", "Leg"] {
+        let t = v.get("types").arr().iter().find(|t| t.get("name").str() == Some(name)).cloned().unwrap();
+        assert_eq!(t.get("repr").text(), r#"{"kind":"c","packed":true}"#, "{name}");
     }
 }
