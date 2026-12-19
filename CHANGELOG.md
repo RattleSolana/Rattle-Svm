@@ -19,6 +19,23 @@ the first release is tagged.
   program addresses.
 - Builds to WebAssembly with no dependencies (about 194 KB).
 
+### Fixed
+- An `else` branch takes its type from the `then` branch, as in Rust, not
+  from the context: `1 << (if c { 5u8 } else { 0 })` was refused.
+- A cast in a constant keeps the low bits: `(0x1ff as u8) as u64` was 511,
+  not 255, and `0x3363c89f as u16` was refused.
+
+### Testing
+- [`docs/LANGUAGE.md`](docs/LANGUAGE.md), the language reference; every
+  example in it is compiled by the tests, and every counterexample must fail
+  with the error it names.
+- A reference interpreter for the syntax tree, with Rattle's checked
+  arithmetic and panic messages, and a heap and input memory model.
+- Differential testing: a seeded generator of well-typed programs over every
+  integer width, run in the interpreter and, compiled, in Solana's VM; the
+  logs and outcomes must match. 500 cases in CI, any number with
+  `RATTLE_DIFF_CASES`.
+
 ### Programs, in Solana's VM and on devnet
 - hello, unlock, counter, a constant-product AMM, a bonding curve, SPL
   token minting through cross-program calls.

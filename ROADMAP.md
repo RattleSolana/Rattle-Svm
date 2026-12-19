@@ -8,11 +8,14 @@ of work from here. Each step lands with tests, in small commits.
 1. **Process.** This roadmap, a changelog, and CI that runs the compiler
    tests, the programs in Solana's VM, and the WebAssembly build's
    byte-for-byte check on every push.
-2. **Language reference.** [`docs/LANGUAGE.md`](docs/LANGUAGE.md): exactly
-   which part of Rattle rattle-svm compiles, with an example of each feature.
-3. **Differential testing.** A reference interpreter for the syntax tree,
-   and generated programs that must give the same results in the
-   interpreter and in Solana's VM.
+2. **Language reference.** Done: [`docs/LANGUAGE.md`](docs/LANGUAGE.md)
+   says exactly which part of Rattle rattle-svm compiles, with an example of
+   each feature; the tests compile every example.
+3. **Differential testing.** Done: a reference interpreter for the syntax
+   tree (`compiler/src/interp.rs`), and generated programs that must log the
+   same lines and end the same way in the interpreter and in Solana's VM
+   (`harness/tests/differential.rs`). CI runs 500 cases on every push; over
+   300,000 have run locally. It found two compiler bugs, both fixed.
 
 ## Next
 
