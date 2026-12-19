@@ -625,3 +625,45 @@ fn entrypoint() -> u64 {
     let o = rattle_svm::interp::run(&program, rattle_svm::interp::Config::default());
     assert_eq!(o.logs, want);
 }
+
+/// `place op= value` runs as Rust runs it on integers: `value` first,
+/// then the place's index, each once. The index here counts its calls in
+/// memory, so evaluating it twice would write the wrong element.
+#[test]
+fn compound_assignment_evaluates_each_operand_once() {
+    let src = r#"
+use sol::*;
+
+#[repr(C)]
+struct Counts { calls: u64, cells: [u64; 4] }
+
+fn bump(c: &mut Counts) -> u64 {
+    let n = c.calls;
+    c.calls = n + 1;
+    log_u64(1, n, 0, 0, 0);
+    n
+}
+
+fn ten() -> u64 {
+    log_u64(2, 0, 0, 0, 0);
+    10
+}
+
+fn entrypoint(input: u64) -> u64 {
+    let c = Counts::at(0x3_0000_0000);
+    let mut a = [0u64; 4];
+    a[bump(c)] += 10;
+    c.cells[bump(c)] += ten();
+    Counts::at(0x3_0000_0000 + bump(c) * 0).calls += 5;
+    log_u64(a[0], a[1], c.cells[1], c.cells[2], c.calls);
+    0
+}
+"#;
+    let elf = rattle_svm::compile(src).unwrap();
+    let r = run(&elf, &[]);
+    assert!(r.ok, "{}", r.err);
+    let logs: Vec<&str> = r.logs.iter().map(|s| s.as_str()).filter(|l| l.starts_with("Program log: 0x")).collect();
+    // bump (call 0) writes a[0]; ten before bump (call 1), which picks
+    // cells[1]; bump (call 2) then the field read, so 3 + 5.
+    assert_eq!(logs, ["Program log: 0x1, 0x0, 0x0, 0x0, 0x0", "Program log: 0x2, 0x0, 0x0, 0x0, 0x0", "Program log: 0x1, 0x1, 0x0, 0x0, 0x0", "Program log: 0x1, 0x2, 0x0, 0x0, 0x0", "Program log: 0xa, 0x0, 0xa, 0x0, 0x8"]);
+}

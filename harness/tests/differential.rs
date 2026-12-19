@@ -366,7 +366,7 @@ impl Gen {
         }
         let a = self.rng.pick(&arrays).clone();
         let depth = self.max_depth.min(3);
-        let op = if a.ty != Ty::Bool && self.rng.chance(40) { *self.rng.pick(&["+=", "-=", "*=", "|=", "^="]) } else { "=" };
+        let op = if a.ty != Ty::Bool && self.rng.chance(60) { *self.rng.pick(&["+=", "-=", "*=", "|=", "^="]) } else { "=" };
         if self.rng.chance(30) && self.loops < 2 {
             // Over every element, by its index.
             let i = self.fresh("i");
@@ -385,7 +385,7 @@ impl Gen {
             self.line("}");
         } else {
             let idx = self.index(a.len);
-            let value = self.expr(a.ty, depth, true);
+            let value = if op == "=" { self.expr(a.ty, depth, true) } else { self.ticked(a.ty, depth) };
             self.line(&format!("{}[{idx}] {op} {value};", a.name));
         }
     }
@@ -558,7 +558,29 @@ impl Gen {
 
     /// An index into an array of `n`: mostly in range, sometimes just past
     /// it, sometimes computed.
+    /// A value of `ty`, sometimes through `tick`, which logs: the value
+    /// of a compound assignment runs before its place.
+    fn ticked(&mut self, ty: Ty, depth: u32) -> String {
+        if !self.in_module && ty != Ty::Bool && ty.words() == 1 && self.rng.chance(50) {
+            let k = self.rng.below(1000);
+            if ty == Ty::U64 {
+                let value = self.expr(ty, depth, true);
+                return format!("tick({k}, {value})");
+            }
+            // Cast, so typed without the context.
+            let value = self.expr(ty, depth, false);
+            return format!("(tick({k}, ({value}) as u64) as {})", ty.name());
+        }
+        self.expr(ty, depth, true)
+    }
+
     fn index(&mut self, n: u64) -> String {
+        if !self.in_module && self.rng.chance(10) {
+            // An index with an effect, to show it runs once, in order.
+            let inner = self.index(n);
+            let k = self.rng.below(1000);
+            return format!("tick({k}, {inner})");
+        }
         match self.rng.below(20) {
             0 => format!("{}", n + self.rng.below(2)),
             1 | 2 => {
@@ -587,7 +609,7 @@ impl Gen {
         let k = place;
         if t != Ty::Bool && !matches!(t, Ty::Ref(_)) && self.rng.chance(40) {
             let op = *self.rng.pick(&["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]);
-            let value = self.expr(t, depth, true);
+            let value = self.ticked(t, depth);
             Some(format!("{base}.{k} {op} {value};"))
         } else {
             let value = self.expr(t, depth, true);
@@ -1275,7 +1297,7 @@ fn tuple_fn(g: &mut Gen, i: u64) {
     g.line(&format!("fn {name}({}) -> ({}) {{", ps.join(", "), types.join(", ")));
     g.indent += 1;
     let depth = g.max_depth.min(3);
-    let mut tuple = |g: &mut Gen| {
+    let tuple = |g: &mut Gen| {
         let xs: Vec<String> = elems.clone().iter().map(|&e| g.expr(e, depth, true)).collect();
         format!("({})", xs.join(", "))
     };
@@ -1501,6 +1523,8 @@ fn generate(seed: u64) -> String {
         }
         g.in_module = false;
     }
+    let log = g.builtin("log_u64");
+    g.out.push_str(&format!("fn tick(k: u64, v: u64) -> u64 {{\n    {log}(k, v, 0, 0, 0);\n    v\n}}\n\n"));
     for i in 0..g.rng.below(3) {
         tuple_fn(&mut g, i);
     }
@@ -1672,6 +1696,9 @@ fn the_generator_covers_its_constructs() {
         "..=127 {",
         "let mut arr",
         "-> (",
+        "[tick(",
+        "= tick(",
+        "= (tick(",
         "let (",
         "return (",
         "in 0..arr",

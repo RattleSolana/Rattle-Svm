@@ -428,3 +428,62 @@ pub enum ExprKind {
     Continue,
     Return(Option<Box<Expr>>),
 }
+
+/// Whether evaluating `e` has no effect but its value, and gives the same
+/// value when evaluated again: a name, a literal, or a field of one.
+fn settled(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Path(_) | ExprKind::Int(..) | ExprKind::Bool(_) => true,
+        ExprKind::Field(base, _) => settled(base),
+        _ => false,
+    }
+}
+
+/// `place op= value` on an element or a field, as Rust runs it for
+/// integers: `value` first, then the place's base, then its index, each
+/// once. When any of them would be evaluated twice by `place = place op
+/// value`, a block that puts each in a hidden local first, then does the
+/// assignment on those locals. `type_of` gives an expression's type, if
+/// known; `None` when no rewrite is needed.
+pub fn compound_assign(place: &Expr, op: BinOp, value: &Expr, type_of: &dyn Fn(&Expr) -> Option<Type>) -> Option<Expr> {
+    let pos = place.pos;
+    let mut stmts = Vec::new();
+    let hidden = |what: &str, e: &Expr, ty: Option<Type>, stmts: &mut Vec<Stmt>| -> Expr {
+        let name = format!("__{what}{}_{}", pos.line, pos.col);
+        stmts.push(Stmt::Let { name: name.clone(), mutable: false, ty, init: e.clone(), pos });
+        Expr { kind: ExprKind::Path(vec![name]), pos: e.pos }
+    };
+    let elem = type_of(place);
+    let mut value = value.clone();
+    let mut place = place.clone();
+    let (base, idx) = match &mut place.kind {
+        ExprKind::Field(base, _) => (Some(base), None),
+        ExprKind::Index(array, idx) => match &mut array.kind {
+            ExprKind::Field(base, _) => (Some(base), Some(idx)),
+            _ => (None, Some(idx)),
+        },
+        _ => return None,
+    };
+    if !settled(&value) {
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let ty = type_of(&value).or(if shift { Some(Type::U32) } else { elem });
+        value = hidden("cv", &value, ty, &mut stmts);
+    }
+    if let Some(base) = base {
+        if !settled(base) {
+            let ty = type_of(base);
+            **base = hidden("cb", base, ty, &mut stmts);
+        }
+    }
+    if let Some(idx) = idx {
+        if !settled(idx) {
+            **idx = hidden("ci", idx, Some(Type::U64), &mut stmts);
+        }
+    }
+    if stmts.is_empty() {
+        return None;
+    }
+    let assign = Expr { kind: ExprKind::Assign(Box::new(place), Some(op), Box::new(value)), pos };
+    stmts.push(Stmt::Expr(assign));
+    Some(Expr { kind: ExprKind::Block(Block { stmts, tail: None, pos }), pos })
+}

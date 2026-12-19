@@ -817,6 +817,12 @@ impl Gen {
             }
             ExprKind::Unary(op, x) => self.unary(*op, x, expected, pos),
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, expected, pos),
+            ExprKind::Assign(place, Some(op), value) if !matches!(place.kind, ExprKind::Path(_)) => {
+                match crate::ast::compound_assign(place, *op, value, &|e| self.type_of(e)) {
+                    Some(block) => self.expr(&block, Some(Type::Unit)),
+                    None => self.assign(place, Some(*op), value, pos),
+                }
+            }
             ExprKind::Assign(place, op, value) => self.assign(place, *op, value, pos),
             ExprKind::Call(path, args) => self.call(path, args, pos),
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),

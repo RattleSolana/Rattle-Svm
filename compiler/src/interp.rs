@@ -477,6 +477,13 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
+            ExprKind::Assign(place, Some(op), value)
+                if !matches!(place.kind, ExprKind::Path(_))
+                    && crate::ast::compound_assign(place, *op, value, &|e| self.type_of(e)).is_some() =>
+            {
+                let block = crate::ast::compound_assign(place, *op, value, &|e| self.type_of(e)).unwrap();
+                self.expr(&block, Some(Type::Unit))
+            }
             ExprKind::Assign(place, op, value) if matches!(place.kind, ExprKind::Field(..)) => {
                 let ExprKind::Field(base, name) = &place.kind else { unreachable!() };
                 let bt = self.type_of(base).unwrap_or(Type::Unit);

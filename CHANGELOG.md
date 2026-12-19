@@ -99,6 +99,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   resolved type with the discriminator its accounts are checked for: it
   had ignored `#[discriminator(N)]`, hashed a qualified name as written,
   and could describe another module's struct of the same name.
+- `place op= value` evaluated the place twice: once to read it and once
+  to write it, so `a[next()] += 10` (a local array, or an array field of
+  a struct or account) read one element and wrote another, and an index
+  or struct reference with an effect ran twice. Now, as in Rust for
+  integers, `value` runs first, then the place's base and index, each
+  once. The differential generator now writes indexes and values with
+  effects (`a[tick(1, i)] += tick(2, v)`).
 - `S::load` in a program with `#[instruction]`s no longer compiles: it
   loaded the accounts again over the struct the instruction had. Loading
   now records each account's data length in its header, as lib/cpi.rt's
