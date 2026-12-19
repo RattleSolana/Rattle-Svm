@@ -154,6 +154,117 @@ pub fn discriminator(type_name: &str) -> u64 {
     u64::from_le_bytes(hash[..8].try_into().unwrap())
 }
 
+/// `S::DISCRIMINATOR`, for each struct `S` (by its full name): the value
+/// its `Account<S>` fields are checked for (a `#[discriminator(N)]` one's,
+/// else the one its name gives), each different one with the field that
+/// gives it; empty when no field holds an `S`.
+fn account_discriminators(program: &crate::ast::Program) -> std::collections::HashMap<String, Vec<(u64, String)>> {
+    let mut out: std::collections::HashMap<String, Vec<(u64, String)>> = std::collections::HashMap::new();
+    for st in &program.interface.structs {
+        for f in &st.fields {
+            let Some(d) = &f.data else { continue };
+            let short = d.rsplit("::").next().unwrap_or(d);
+            let full = data_type(program, st, f).unwrap_or_else(|| d.clone());
+            let value = f.discriminator.unwrap_or_else(|| discriminator(short));
+            let seen = out.entry(full).or_default();
+            if !seen.iter().any(|s| s.0 == value) {
+                seen.push((value, format!("{}.{}", st.name, f.name)));
+            }
+        }
+    }
+    out
+}
+
+/// Puts each `S::DISCRIMINATOR` in the program's place as the number the
+/// generated checks use for an `Account<S>`, so a program never copies it
+/// by hand (and can't drift from it).
+pub fn fill_discriminators(program: &mut crate::ast::Program) -> Result<(), Error> {
+    use crate::ast::{Expr, ExprKind, Item, Stmt};
+    let discs = account_discriminators(program);
+    let structs: Vec<String> = program.items.iter().filter_map(|i| match i {
+        Item::Struct(s) => Some(s.name.clone()),
+        _ => None,
+    }).collect();
+    fn walk(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> Result<(), Error>) -> Result<(), Error> {
+        f(e)?;
+        match &mut e.kind {
+            ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Field(a, _) => walk(a, f)?,
+            ExprKind::Binary(_, a, b) | ExprKind::Assign(a, _, b) | ExprKind::Index(a, b) | ExprKind::Repeat(a, b) => {
+                walk(a, f)?;
+                walk(b, f)?;
+            }
+            ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => {
+                for a in args {
+                    walk(a, f)?;
+                }
+            }
+            ExprKind::MethodCall(r, _, args) => {
+                walk(r, f)?;
+                for a in args {
+                    walk(a, f)?;
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, a) in fields {
+                    walk(a, f)?;
+                }
+            }
+            ExprKind::If(c, then, els) => {
+                walk(c, f)?;
+                block(then, f)?;
+                if let Some(x) = els {
+                    walk(x, f)?;
+                }
+            }
+            ExprKind::While(c, b) => {
+                walk(c, f)?;
+                block(b, f)?;
+            }
+            ExprKind::Loop(b) | ExprKind::Block(b) => block(b, f)?,
+            ExprKind::Return(Some(x)) => walk(x, f)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn block(b: &mut crate::ast::Block, f: &mut dyn FnMut(&mut Expr) -> Result<(), Error>) -> Result<(), Error> {
+        for s in &mut b.stmts {
+            match s {
+                Stmt::Let { init, .. } => walk(init, f)?,
+                Stmt::Expr(e) => walk(e, f)?,
+            }
+        }
+        if let Some(t) = &mut b.tail {
+            walk(t, f)?;
+        }
+        Ok(())
+    }
+    let mut fill = |e: &mut Expr| -> Result<(), Error> {
+        let ExprKind::Path(p) = &e.kind else { return Ok(()) };
+        if p.len() != 2 || p[1] != "DISCRIMINATOR" || !structs.contains(&p[0]) {
+            return Ok(());
+        }
+        let value = match discs.get(&p[0]).map(Vec::as_slice) {
+            None | Some([]) => discriminator(&p[0]),
+            Some([(v, _)]) => *v,
+            Some(several) => {
+                let list: Vec<String> = several.iter().map(|(v, at)| format!("`{at}` {v:#x}")).collect();
+                return Err(Error::at(e.pos, format!("`{}::DISCRIMINATOR` isn't one number: its accounts are checked for {}", p[0], list.join(", ")))
+                    .help("give them one `#[discriminator(N)]`"));
+            }
+        };
+        e.kind = ExprKind::Int(value as u128, Some(Type::U64));
+        Ok(())
+    };
+    for item in &mut program.items {
+        match item {
+            Item::Fn(f) => block(&mut f.body, &mut fill)?,
+            Item::Const(c) => walk(&mut c.value, &mut fill)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// One seed of a program-derived address: a string, or another account's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seed {

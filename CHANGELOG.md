@@ -127,6 +127,15 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   element and whole (100k cases agree). The generator's coverage test
   now looks at 3000 programs.
 
+### Account discriminators
+
+- `S::DISCRIMINATOR`: the 8-byte discriminator an `Account<S>`'s data is
+  checked for, as a `u64` (a `#[discriminator(N)]` its accounts give, or
+  the one its name gives), usable in expressions and `const`s, so a
+  program needn't copy it by hand. An error where `S`'s accounts give
+  different ones. Tested against the generated checks (an account that
+  starts with it loads, others are refused) and both IDLs.
+
 ### Docs
 - `docs/DESIGN-0.5.md`: the plan for 0.5.0's generics (monomorphized)
   and structs and tuples by value, and the roadmap entry for it.

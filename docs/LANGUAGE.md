@@ -1475,6 +1475,10 @@ owned by the same program, can't be passed as a `T`. Since the name
 alone gives it, two structs of one name in different modules (`a::State`,
 `b::State`) would share one: an `Account<T>` of such a name doesn't compile
 without its own `#[discriminator(N)]`, and no two types may share a value.
+`T::DISCRIMINATOR` is the number, a `u64`, as the checks use it (and the
+IDLs list it): the `#[discriminator(N)]` its accounts give, or the one
+its name gives; use it rather than copying the number, which could drift.
+If `Account<T>` fields give different ones, it is an error to use it.
 It needs at least
 `8 + T::SIZE` bytes of data. An account is made a `T` by an instruction
 that declares it `#[init]`: the account must hold only zeros, and loading

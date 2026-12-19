@@ -95,6 +95,7 @@ fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> R
     let mut program = resolve(modules)?;
     program.interface = files.interface.clone();
     crate::accounts::check(&program)?;
+    crate::accounts::fill_discriminators(&mut program)?;
     // The dispatcher lists the instruction arguments for seeds only when
     // some struct's seeds use them.
     let arg_seeds = program.interface.structs.iter().any(|s| !crate::accounts::arg_seeds(&s.fields).is_empty());
@@ -477,7 +478,7 @@ impl Resolver<'_> {
             return Ok(());
         }
         // `S::at` and `S::SIZE` for a struct `S`, wherever it is.
-        if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load" | "slice_at" | "zeroed")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
+        if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "DISCRIMINATOR" | "load" | "slice_at" | "zeroed")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
             if let Ok(Some(Target::Item { full, kind: Kind::Struct, .. })) = self.lookup(&path[..path.len() - 1], pos) {
                 let last = path.last().cloned().unwrap_or_default();
                 // `S::load(input)` for an `#[accounts]` struct: its loader;
