@@ -108,6 +108,7 @@ pub fn profile_files(
     trace: &[profile::Step],
     reported: Option<u64>,
     top: usize,
+    asm: bool,
 ) -> Result<(String, u64), String> {
     let mut names = Vec::new();
     let mut sources = Vec::new();
@@ -122,7 +123,12 @@ pub fn profile_files(
     let out = compile_files(root_name, root, &mut reader, options).map_err(|e| e.render())?;
     let (_, files) = modules::load(root_name, root, &mut |n| sources.iter().zip(&names).find(|x| x.1 == n).map(|x| x.0.clone()));
     let p = profile::profile(&out, trace, reported)?;
-    Ok((profile::report(&out, &p, &files.names, &files.sources, top), p.total))
+    let mut text = profile::report(&out, &p, &files.names, &files.sources, top);
+    if asm {
+        text.push_str("\nInstructions\n\n");
+        text.push_str(&profile::report_asm(&out, &p));
+    }
+    Ok((text, p.total))
 }
 
 /// `log`, a program's log, with what its panics, error codes and faults

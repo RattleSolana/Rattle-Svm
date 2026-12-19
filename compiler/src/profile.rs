@@ -250,6 +250,25 @@ pub fn report(out: &Output, p: &Profile, names: &[String], sources: &[String], t
     s
 }
 
+/// The program's instructions, each with how many times it ran and its
+/// units, and its source place: `--asm`.
+pub fn report_asm(out: &Output, p: &Profile) -> String {
+    let mut s = format!("{:>6} {:>7}  {:>5}  instruction\n", "runs", "units", "pc");
+    for (pc, insn) in out.text.iter().enumerate() {
+        if let Some((name, _)) = out.functions.iter().find(|(_, start)| *start == pc) {
+            s.push_str(&format!("\n{name}:\n"));
+        }
+        if pc > 0 && out.text[pc - 1].opc == sbpf::LDDW {
+            continue;
+        }
+        let at = out.lines.get(pc).map(|l| format!("{}:{}", l.line, l.col)).unwrap_or_default();
+        let (runs, cu) = (p.runs[pc], p.per_insn[pc]);
+        let (runs, cu) = if runs == 0 { (String::new(), String::new()) } else { (runs.to_string(), cu.to_string()) };
+        s.push_str(&format!("{runs:>6} {cu:>7}  {pc:5}  {:<40} ; {at}\n", crate::asm::mnemonic(insn)));
+    }
+    s
+}
+
 /// The source place of instruction `pc`, for tools.
 pub fn place_of(out: &Output, pc: usize) -> Option<Pos> {
     out.lines.get(pc).copied()

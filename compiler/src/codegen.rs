@@ -1201,7 +1201,8 @@ impl Gen {
         .unwrap_or(Type::U64);
         let lt = self.expr(l, Some(operand))?;
         if lt.is_wide() {
-            return self.binary128(op, lt, r, pos);
+            let both_u64 = self.below_2_64(l) && self.below_2_64(r);
+            return self.binary128(op, lt, r, both_u64, pos);
         }
         let slot = self.alloc(1, pos)?;
         self.store(slot, R0);
@@ -2246,7 +2247,18 @@ impl Gen {
 
     /// `left op right` where the left operand, a u128 or an i128 (`ty`), is
     /// in r0 and r1.
-    fn binary128(&mut self, op: BinOp, ty: Type, r: &Expr, pos: Pos) -> Result<Type, Error> {
+    /// Whether `e` is a value below 2^64 as the code shows it: an unsigned
+    /// integer of at most 64 bits cast to a wider one, or a literal.
+    fn below_2_64(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Cast(x, _) => self.type_of(x).is_some_and(|t| t.is_int() && !t.is_signed() && !t.is_wide()),
+            ExprKind::Int(v, _) => *v <= u64::MAX as u128,
+            _ => false,
+        }
+    }
+
+    /// `both_u64`: both operands are below 2^64 (see `below_2_64`).
+    fn binary128(&mut self, op: BinOp, ty: Type, r: &Expr, both_u64: bool, pos: Pos) -> Result<Type, Error> {
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let slot = self.alloc(2, pos)?;
         self.store_value(slot, ty);
@@ -2304,6 +2316,12 @@ impl Gen {
                 self.panic_here(pos, "attempt to subtract with overflow");
                 self.place(ok);
                 self.sub128_into_r0_r1();
+            }
+            // Two factors below 2^64: their product fits, in one wide
+            // multiplication.
+            BinOp::Mul if both_u64 && ty == Type::U128 => {
+                self.emit(sbpf::MOV64_X, R2, R3, 0, 0);
+                self.call_helper(Helper::MulWide);
             }
             BinOp::Mul => {
                 self.call_helper(Helper::Mul);

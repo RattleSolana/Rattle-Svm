@@ -3,7 +3,7 @@
 use crate::codegen::Output;
 use crate::sbpf::{self, Insn};
 
-fn mnemonic(i: &Insn) -> String {
+pub fn mnemonic(i: &Insn) -> String {
     let (d, s, off, imm) = (i.dst, i.src, i.off, i.imm);
     let alu = |name: &str| if i.opc & 0x08 != 0 { format!("{name} r{d}, r{s}") } else { format!("{name} r{d}, {imm}") };
     let jmp = |name: &str| if i.opc & 0x08 != 0 { format!("{name} r{d}, r{s}, {off:+}") } else { format!("{name} r{d}, {imm}, {off:+}") };

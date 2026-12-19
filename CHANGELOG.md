@@ -4,7 +4,20 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Optimizer
+- A product of two u128 values that are each a cast from an unsigned
+  integer of at most 64 bits (`(a as u128) * (b as u128)`) is one wide
+  multiplication, without the overflow check it can't need.
+- The optimizer tracks the size of quotients, remainders and products,
+  and drops a u64 addition's or multiplication's overflow check when the
+  operands' sizes show it can't fail (`x / 1000 * 3`).
+- The AMM swap: 537 compute units down to 504 in the profiled run. The
+  differential generator now also makes widened u64 products and
+  quotients; 2 x 100k cases, 0 differ.
+
 ### Tools
+- `rattle-svm profile ... --asm`: every instruction with how many times
+  it ran, its units and its source place.
 - `--idl-format anchor [--address <program id>]`: the IDL in Anchor's
   format (spec 0.1.0), for Codama and Anchor's client generators:
   one-byte instruction discriminators, account and event discriminators,

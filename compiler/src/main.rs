@@ -10,7 +10,7 @@ fn usage() -> ExitCode {
     eprintln!("                        [--idl-format rattle|anchor] [--address <program id>]");
     eprintln!("       rattle-svm annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     eprintln!("       rattle-svm fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
-    eprintln!("       rattle-svm profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--no-opt]");
+    eprintln!("       rattle-svm profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--asm] [--no-opt]");
     eprintln!("                                              compute units by source line, from a register trace");
     eprintln!("       rattle-svm lsp                         a language server, on standard input and output");
     ExitCode::from(2)
@@ -214,12 +214,17 @@ fn fmt(args: &[String]) -> ExitCode {
 fn profile(args: &[String]) -> ExitCode {
     let (Some(input), Some(trace_path)) = (args.first(), args.get(1)) else { return usage() };
     let mut options = rattle_svm::Options::default();
-    let (mut reported, mut top) = (None, 15);
+    let (mut reported, mut top, mut asm) = (None, 15, false);
     let mut i = 2;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1).and_then(|v| v.parse::<u64>().ok())) {
             ("--cu", Some(v)) => reported = Some(v),
             ("--top", Some(v)) => top = v as usize,
+            ("--asm", _) => {
+                asm = true;
+                i += 1;
+                continue;
+            }
             ("--no-opt", _) => {
                 options.optimize = false;
                 i += 1;
@@ -244,7 +249,7 @@ fn profile(args: &[String]) -> ExitCode {
         }
     };
     let mut read = |name: &str| std::fs::read_to_string(name).ok();
-    match rattle_svm::profile_files(input, &src, &mut read, options, &trace, reported, top) {
+    match rattle_svm::profile_files(input, &src, &mut read, options, &trace, reported, top, asm) {
         Ok((text, _)) => {
             print!("{text}");
             ExitCode::SUCCESS

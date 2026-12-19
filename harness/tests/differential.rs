@@ -659,6 +659,22 @@ impl Gen {
         let d = depth - 1;
         match self.rng.below(18) {
             16 => self.match_expr(ty, d, ctx),
+            // Two narrower unsigned values widened, then combined: the
+            // compiler multiplies two such u128 factors in one step.
+            0 if ty == Ty::U128 && self.rng.chance(40) => {
+                let op = *self.rng.pick(&["*", "*", "*", "/", "+", "-"]);
+                let side = |g: &mut Self| {
+                    let from = g.some_int(&[Ty::U8, Ty::U32, Ty::U64, Ty::U64]);
+                    let x = g.int_expr(from, d, false);
+                    format!("({x} as u128)")
+                };
+                let (l, r) = (side(self), side(self));
+                match op {
+                    "/" => format!("({l} / ({r}).max(1))"),
+                    "-" => format!("({l} - ({r}).min({l}))"),
+                    _ => format!("({l} {op} {r})"),
+                }
+            }
             0..=4 => {
                 let op = *self.rng.pick(&["+", "-", "*", "/", "%", "&", "|", "^", "+", "-", "*"]);
                 let l = self.int_expr(ty, d, false);

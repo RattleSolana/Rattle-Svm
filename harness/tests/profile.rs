@@ -70,7 +70,10 @@ impl Run {
         let base = std::path::Path::new(&self.root).parent().unwrap().to_path_buf();
         let mut read = |n: &str| std::fs::read_to_string(base.join(n)).or_else(|_| std::fs::read_to_string(n)).ok();
         let (text, total) =
-            rattle_svm::profile_files(&self.root, &self.src, &mut read, rattle_svm::Options::default(), &trace, Some(cu), 10).unwrap();
+            rattle_svm::profile_files(&self.root, &self.src, &mut read, rattle_svm::Options::default(), &trace, Some(cu), 10, std::env::var("RATTLE_PROFILE_ASM").is_ok()).unwrap();
+        if std::env::var("RATTLE_PROFILE_ASM").is_ok() {
+            std::fs::write(std::env::temp_dir().join(format!("rattle-{cu}.profile")), &text).unwrap();
+        }
         assert_eq!(total, cu);
         text
     }

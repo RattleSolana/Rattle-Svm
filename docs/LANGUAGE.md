@@ -1382,7 +1382,7 @@ x                                     x
 
 ### Profiling
 
-`rattle-svm profile program.rt trace.regs [--cu N] [--top N]` shows where
+`rattle-svm profile program.rt trace.regs [--cu N] [--top N] [--asm]` shows where
 a run spent its compute units, by source line: the costliest lines, each
 function's own units, and the program's files with the units of every
 line beside it. The trace is the register trace Solana's VM records when
@@ -1390,6 +1390,7 @@ asked: litesvm writes one `.regs` file per program invocation to the
 directory `SBF_TRACE_DIR` names (create the VM with
 `LiteSVM::new_debuggable(true)`, with litesvm's `register-tracing`
 feature). Build the program with the same options as the one traced.
+`--asm` adds every instruction, with how many times it ran and its units.
 
 Each instruction costs a unit; a syscall's cost is worked out from its
 arguments, as the VM's default budget prices it, so for most programs

@@ -502,6 +502,18 @@ fn alu_range(op: u8, a: Range, b: Range, imm: Option<u64>) -> Range {
             None => (0, a.1.min(b.1)),
         },
         OP_OR | OP_XOR => (0, a.1.max(b.1)),
+        OP_MUL if a.1 as u32 + b.1 as u32 <= 64 => (a.0.saturating_mul(b.0), a.1 + b.1),
+        // A quotient is at most the dividend, and dividing by k >= 2^j takes
+        // j bits off; a remainder is below the divisor. (Dividing by zero
+        // stops the program.)
+        OP_DIV => match imm {
+            Some(k) if k > 0 => (a.0 / k, a.1.saturating_sub(bitlen(k) - 1)),
+            _ => (0, a.1),
+        },
+        OP_MOD => match imm {
+            Some(k) if k > 0 => (0, a.1.min(bitlen(k - 1))),
+            _ => (0, a.1.min(b.1)),
+        },
         OP_RSH => match imm {
             Some(k) if k < 64 => (a.0 >> k, a.1.saturating_sub(k as u8)),
             _ => (0, a.1),
@@ -873,6 +885,10 @@ impl Optimizer {
                     continue;
                 }
                 let before = (self.nodes[k].insn, self.nodes[k].hi, self.nodes[k].target);
+                if let Some(j) = self.needless_check(k, end, &st) {
+                    self.nodes[j].insn = Insn::new(sbpf::JA, 0, 0, 0, 0);
+                    changed = true;
+                }
                 let mut n = self.nodes[k];
                 Self::step(&mut n, &mut st, private);
                 // Jump threading: a jump to a conditional jump whose outcome
@@ -892,6 +908,66 @@ impl Optimizer {
             }
         }
         changed
+    }
+
+    /// An overflow check after node `k` that the operands' ranges in `st`
+    /// show can't fail: the jump past its panic, which can then always be
+    /// taken. Two shapes, as the code generator emits them:
+    /// `add a, b; jge a, b` (a sum that wraps is below either operand) and
+    /// `mul t, b; jeq a, 0; mov u, t; div u, a; jeq u, b` (with `t` a copy
+    /// of `a`).
+    fn needless_check(&self, k: usize, e: usize, st: &State) -> Option<usize> {
+        let live: Vec<usize> = (k + 1..e).filter(|&j| !self.nodes[j].dead).take(4).collect();
+        let i = self.nodes[k].insn;
+        // Nothing jumps into a block (`end` is the next leader), so these run in
+        // order after `k`.
+        if class(i.opc) != ALU64 || self.nodes[k].target.is_some() {
+            return None;
+        }
+        let b = if is_reg_form(i.opc) { st.range(i.src) } else { (imm64(i.imm), bitlen(imm64(i.imm))) };
+        let a = st.range(i.dst);
+        let same_b = |x: &Insn| {
+            if is_reg_form(i.opc) {
+                is_reg_form(x.opc) && x.src == i.src
+            } else {
+                !is_reg_form(x.opc) && x.imm == i.imm
+            }
+        };
+        let first = self.nodes[*live.first()?].insn;
+        match i.opc & 0xf0 {
+            OP_ADD => {
+                let fits = a.1 < 64 && b.1 < 64;
+                (fits && first.opc & 0xf0 == 0x30 && class(first.opc) == JMP && first.dst == i.dst && same_b(&first))
+                    .then_some(live[0])
+            }
+            OP_MUL => {
+                if live.len() < 4 || a.1 as u32 + b.1 as u32 > 64 {
+                    return None;
+                }
+                let [j0, j1, j2, j3] = [live[0], live[1], live[2], live[3]];
+                let (c0, m, d, c1) = (first, self.nodes[j1].insn, self.nodes[j2].insn, self.nodes[j3].insn);
+                let x = c0.dst; // the factor whose copy `t` is
+                let ok = c0.opc == sbpf::JEQ_K
+                    && c0.imm == 0
+                    && st.original(x) == st.original(i.dst)
+                    && x != i.dst
+                    && m.opc == sbpf::MOV64_X
+                    && m.src == i.dst
+                    && m.dst != x
+                    && !(is_reg_form(i.opc) && i.src == m.dst)
+                    && d.opc == sbpf::DIV64_X
+                    && d.dst == m.dst
+                    && d.src == x
+                    && c1.opc & 0xf0 == 0x10
+                    && class(c1.opc) == JMP
+                    && c1.dst == m.dst
+                    && same_b(&c1)
+                    && self.nodes[j0].target.is_some()
+                    && self.nodes[j0].target == self.nodes[j3].target;
+                ok.then_some(j0)
+            }
+            _ => None,
+        }
     }
 
     /// Where execution goes from node `t` of s..e, if `t` is a conditional
