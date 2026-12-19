@@ -33,7 +33,7 @@ pub const STRUCT_AT: u64 = HEAP_END - 2048;
 pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
-pub const ERRORS: [(u64, &str); 15] = [
+pub const ERRORS: [(u64, &str); 16] = [
     (100, "UnknownInstruction"),
     (101, "InstructionDataLength"),
     (2000, "NotEnoughAccounts"),
@@ -49,10 +49,22 @@ pub const ERRORS: [(u64, &str); 15] = [
     (2010, "WrongAuthority"),
     (2011, "WrongAccountType"),
     (2012, "NotInitialized"),
+    (2013, "Frozen"),
 ];
 
 /// The SPL Token programs, either of which may own a token account or mint.
 const TOKEN_PROGRAMS: [&str; 2] = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"];
+
+/// What `#[token(..)]` asks of a token account besides being one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenCheck {
+    /// The account that must be its mint.
+    pub mint: Option<String>,
+    /// The account that must own it.
+    pub authority: Option<String>,
+    /// `allow_frozen`: a frozen account passes too.
+    pub allow_frozen: bool,
+}
 
 /// One seed of a program-derived address: a string, or another account's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +99,7 @@ pub struct AccField {
     pub seeds: Option<Vec<Seed>>,
     /// `#[token(mint = m, authority = a)]`: an SPL token account, with that
     /// mint and owner when given (the names of other accounts).
-    pub token: Option<(Option<String>, Option<String>)>,
+    pub token: Option<TokenCheck>,
     /// `#[mint]`: an SPL token mint.
     pub mint: bool,
     pub pos: Pos,
@@ -342,10 +354,20 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         if f.mint {
             second.push_str(&format!("    if sol::load_u8(a{k} + 88 + 45) != 1 {{\n        sol::log(\"{who}: not initialized\");\n        return 2012;\n    }}\n"));
         }
-        if let Some((mint, authority)) = &f.token {
+        if let Some(TokenCheck { mint, authority, allow_frozen }) = &f.token {
+            // The state: 0 uninitialized, 1 initialized, 2 frozen.
+            second.push_str(&format!("    let state{k} = sol::load_u8(a{k} + 88 + 108);\n    if state{k} == 0 {{\n        sol::log(\"{who}: not initialized\");\n        return 2012;\n    }}\n"));
+            if !allow_frozen {
+                second.push_str(&format!("    if state{k} == 2 {{\n        sol::log(\"{who}: frozen\");\n        return 2013;\n    }}\n"));
+            }
             if let Some(m) = mint {
                 let j = index(m, "`#[token(mint = ..)]`")?;
                 second.push_str(&format!("    if {} {{\n        sol::log(\"{who}: not of mint `{m}`\");\n        return 2009;\n    }}\n", same_key(&format!("a{k} + 88"), &format!("a{j} + 8"))));
+                // Under the same token program as its mint.
+                second.push_str(&format!(
+                    "    if {} {{\n        sol::log(\"{who}: not under the token program of `{m}`\");\n        return 2004;\n    }}\n",
+                    same_key(&format!("a{k} + 40"), &format!("a{j} + 40"))
+                ));
             }
             if let Some(a) = authority {
                 let j = index(a, "`#[token(authority = ..)]`")?;
@@ -565,8 +587,11 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
                     .collect::<Vec<_>>();
                 parts.push(format!("\"seeds\": [{}]", list.join(", ")));
             }
-            if let Some((mint, authority)) = &f.token {
+            if let Some(TokenCheck { mint, authority, allow_frozen }) = &f.token {
                 let mut t = Vec::new();
+                if *allow_frozen {
+                    t.push("\"allowFrozen\": true".to_string());
+                }
                 if let Some(m) = mint {
                     t.push(format!("\"mint\": {}", json_str(m)));
                 }

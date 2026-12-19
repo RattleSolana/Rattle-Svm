@@ -12,6 +12,15 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   165 bytes, its account type byte 1), and initialized: else 2011
   `WrongAccountType` or 2012 `NotInitialized`.
 
+- `#[token]` accepted any token-program account of at least 165 bytes: a
+  Token-2022 mint with extensions (padded to 165 bytes) passed, its
+  fields read as a forged mint, owner and amount; so did uninitialized and
+  frozen accounts, and an account under a different token program than
+  its mint. A token account must now be 165 bytes, or a Token-2022 one
+  with extensions (its account type byte 2), initialized (2012), not
+  frozen (2013 `Frozen`, unless `#[token(allow_frozen)]`), and under its
+  mint's token program (2004).
+
 ### Compiler
 - Declared PDAs and token accounts in `#[accounts]` structs:
   `#[seeds("vault", user)]` checks an account is the program's address

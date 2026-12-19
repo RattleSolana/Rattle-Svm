@@ -652,15 +652,16 @@ impl Parser {
                     }
                     "mint" if args.is_empty() => f.mint = true,
                     "token" => {
-                        let (mut mint, mut authority) = (None, None);
+                        let mut check = accounts::TokenCheck::default();
                         for part in split_args(&args) {
                             match part.split_once('=').map(|(k, v)| (k.trim(), v.trim().to_string())) {
-                                Some(("mint", v)) => mint = Some(v),
-                                Some(("authority", v)) => authority = Some(v),
-                                _ => return Err(Error::at(apos, "`#[token(..)]` takes `mint = account` and `authority = account`")),
+                                Some(("mint", v)) => check.mint = Some(v),
+                                Some(("authority", v)) => check.authority = Some(v),
+                                None if part == "allow_frozen" => check.allow_frozen = true,
+                                _ => return Err(Error::at(apos, "`#[token(..)]` takes `mint = account`, `authority = account` and `allow_frozen`")),
                             }
                         }
-                        f.token = Some((mint, authority));
+                        f.token = Some(check);
                     }
                     other => {
                         return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))

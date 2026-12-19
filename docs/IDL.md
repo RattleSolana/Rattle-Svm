@@ -83,7 +83,7 @@ in `playground/rattle_svm.js`, which returns it parsed.
 | `data` | Absent: untyped. Otherwise the name of an entry in `accounts`: the account's data must be at least that size. |
 | `discriminator` | Absent or `null`: not checked. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
 | `seeds` | Absent: not checked. Otherwise the account is the program's address for these seeds, in order: `{ "const": "text" }` (the string's bytes) or `{ "account": "name" }` (that account's key). A client can derive it. |
-| `token` | Absent: not checked. Otherwise an SPL token account, `mint` and `authority` (each optional) naming the accounts that must be its mint and owner. |
+| `token` | Absent: not checked. Otherwise an initialized SPL token account, `mint` and `authority` (each optional) naming the accounts that must be its mint and owner, and `allowFrozen: true` when a frozen one passes too. |
 | `mint` | Present and `true`: an SPL token mint. |
 
 No account may appear twice among an instruction's declared accounts.
@@ -126,5 +126,6 @@ program with `#[accounts]` shares:
 | 2010 | `WrongAuthority` | A `#[token]` account is owned by someone else. |
 | 2011 | `WrongAccountType` | A `#[mint]` isn't a mint, or a `#[token]` account isn't a token account. |
 | 2012 | `NotInitialized` | A `#[mint]` or `#[token]` account isn't initialized. |
+| 2013 | `Frozen` | A `#[token]` account is frozen, without `allow_frozen`. |
 
 Each failed check also logs which account failed and why.

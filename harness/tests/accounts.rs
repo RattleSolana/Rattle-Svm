@@ -459,3 +459,29 @@ fn a_mint_must_be_a_mint() {
     blank[45] = 0;
     assert_eq!(run_with(src, &[(key, owned(blank, TOKEN), false)]), 2012);
 }
+
+#[test]
+fn a_token_account_must_be_a_live_token_account() {
+    let src = |extra: &str| {
+        format!("use sol::*;\n#[accounts]\nstruct S {{ #[signer] user: Account, #[mint] mint: Account, #[token(mint = mint{extra})] t: Account }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n")
+    };
+    let (mint, t) = (Address::new_unique(), Address::new_unique());
+    let user = Address::new_unique();
+    let ok_mint = (mint, owned(mint_data(false), TOKEN), false);
+    let with = |data: Vec<u8>, program: &str| [ok_mint.clone(), (t, owned(data, program), false)];
+    assert_eq!(run_with(&src(""), &with(token_data(&mint, &user, 1, false), TOKEN)), 0);
+    let t22_mint = (mint, owned(mint_data(true), TOKEN_2022), false);
+    assert_eq!(run_with(&src(""), &[t22_mint.clone(), (t, owned(token_data(&mint, &user, 1, true), TOKEN_2022), false)]), 0);
+    // A Token-2022 mint with extensions, its first bytes made to look like
+    // a token account of the mint.
+    let mut fake = mint_data(true);
+    fake[0..32].copy_from_slice(mint.as_ref());
+    assert_eq!(run_with(&src(""), &with(fake, TOKEN_2022)), 2011);
+    // Uninitialized, then frozen (allowed only when asked for).
+    assert_eq!(run_with(&src(""), &with(token_data(&mint, &user, 0, false), TOKEN)), 2012);
+    assert_eq!(run_with(&src(""), &with(token_data(&mint, &user, 2, false), TOKEN)), 2013);
+    assert_eq!(run_with(&src(", allow_frozen"), &with(token_data(&mint, &user, 2, false), TOKEN)), 0);
+    // A token account under the other token program than its mint's.
+    assert_eq!(run_with(&src(""), &with(token_data(&mint, &user, 1, false), TOKEN_2022)), 2004);
+    assert_eq!(run_with(&src(""), &[t22_mint, (t, owned(token_data(&mint, &user, 1, false), TOKEN), false)]), 2004);
+}

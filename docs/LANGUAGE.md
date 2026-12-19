@@ -874,7 +874,7 @@ whose data is a `T`), with attributes for what to check:
 | `#[address("base58")]` | it is that address |
 | `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes or another account's name (its key), up to 16 seeds |
-| `#[token(mint = m, authority = u)]` | it is an SPL token account (owned by the Token or Token-2022 program, at least 165 bytes) of mint `m`, owned by `u`; both are optional and name other accounts |
+| `#[token(mint = m, authority = u)]` | it is an initialized, unfrozen SPL token account of mint `m` (under the same token program as `m`), owned by `u`; both are optional and name other accounts. Owned by the Token or Token-2022 program, and 165 bytes, or a Token-2022 account with extensions (its account type byte saying token account). Add `allow_frozen` to accept a frozen account too |
 | `#[mint]` | it is an initialized SPL token mint: owned by a token program, and 82 bytes, or a Token-2022 mint with extensions (more than 165 bytes, its account type byte saying mint); never a token account, whose fields would read as a forged supply and decimals |
 
 Seeds, mints and authorities are checked after every account's own
