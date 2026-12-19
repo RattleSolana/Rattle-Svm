@@ -440,3 +440,62 @@ fn entrypoint(input: u64) -> u64 {
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
+
+/// `for` over ranges: the interpreter's values, and errors.
+#[test]
+fn for_loops() {
+    let src = r#"use sol::{log_u64, store_u8};
+
+#[repr(C)]
+struct Grid { cells: [u8; 16] }
+
+fn entrypoint() -> u64 {
+    // Sum, with a typed end and a bare start.
+    let n: u32 = 10;
+    let mut sum: u32 = 0;
+    for i in 0..n {
+        sum += i;
+    }
+    // An inclusive range to the type's largest value: no overflow.
+    let mut count: u64 = 0;
+    let mut last: u8 = 0;
+    for b in 250u8..=255 {
+        count += 1;
+        last = b;
+    }
+    // continue and break, a `_` loop, an empty range, nested loops.
+    let mut odd: u64 = 0;
+    for i in 0..100 {
+        if i % 2 == 0 { continue; }
+        if i > 9 { break; }
+        odd += i;
+    }
+    let mut times: u64 = 0;
+    for _ in 5..5 { times += 100; }
+    for _ in 7..=7 { times += 1; }
+    let g = Grid::at(0x3_0000_0000);
+    for r in 0..4 {
+        for c in 0..4 {
+            store_u8(0x3_0000_0000 + r * 4 + c, (r * 10 + c) as u8);
+        }
+    }
+    log_u64(sum as u64, count, last as u64, odd, times);
+    log_u64(g.cells[0] as u64, g.cells[5] as u64, g.cells[15] as u64, 0, 0);
+    0
+}
+"#;
+    let o = compile_and_interpret(src);
+    assert_eq!(o.result, Ok(0));
+    assert_eq!(o.logs, ["0x2d, 0x6, 0xff, 0x19, 0x1", "0x0, 0xb, 0x21, 0x0, 0x0"].map(String::from));
+    let cases = [
+        ("fn entrypoint() -> u64 { for i in 10 { } 0 }", "`for` loops go over a range"),
+        ("fn entrypoint() -> u64 { for i 0..3 { } 0 }", "expected `in`"),
+        ("fn entrypoint() -> u64 { for i in 0u8..300 { } 0 }", "300"),
+        ("fn entrypoint() -> u64 { let n: u32 = 3; for i in 0u8..n { } 0 }", "u32"),
+        ("fn entrypoint() -> u64 { for i in 0..3 { i = 2; } 0 }", "`i`"),
+    ];
+    for (src, want) in cases {
+        let e = rattle_svm::compile(src).unwrap_err().render();
+        assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+}

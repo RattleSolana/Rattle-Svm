@@ -5,6 +5,9 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- `for i in a..b` and `for i in a..=b`, over integers of any type; an
+  inclusive range can end at the type's largest value. A bare-number bound
+  takes the other bound's type. The differential tests generate them.
 - `enum` and `match`. An enum's variants are `u64` constants, its name a
   type. `match` takes numbers, `true`/`false`, constants and variants,
   ranges, `|`, `_`, bindings and `if` guards, and must cover every value

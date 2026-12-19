@@ -420,3 +420,57 @@ fn entrypoint(input: u64) -> u64 {
         assert_eq!(logs, ["0x0, 0x4, 0x5, 0x3, 0x4", "0x64, 0xc8, 0x12c, 0x190, 0x58", "0x1, 0x1770, 0x177a, 0x177b, 0x0", "0x7, 0x0, 0x0, 0x0, 0x0"], "optimize: {optimize}");
     }
 }
+
+/// `for` over ranges in the VM: a bare bound taking the other's type, an
+/// inclusive range ending at `u8::MAX`, `continue`, `break`, `_`, empty and
+/// one-value ranges, nesting.
+#[test]
+fn for_loops() {
+    let src = r#"use sol::{log_u64, store_u8};
+
+#[repr(C)]
+struct Grid { cells: [u8; 16] }
+
+fn entrypoint() -> u64 {
+    // Sum, with a typed end and a bare start.
+    let n: u32 = 10;
+    let mut sum: u32 = 0;
+    for i in 0..n {
+        sum += i;
+    }
+    // An inclusive range to the type's largest value: no overflow.
+    let mut count: u64 = 0;
+    let mut last: u8 = 0;
+    for b in 250u8..=255 {
+        count += 1;
+        last = b;
+    }
+    // continue and break, a `_` loop, an empty range, nested loops.
+    let mut odd: u64 = 0;
+    for i in 0..100 {
+        if i % 2 == 0 { continue; }
+        if i > 9 { break; }
+        odd += i;
+    }
+    let mut times: u64 = 0;
+    for _ in 5..5 { times += 100; }
+    for _ in 7..=7 { times += 1; }
+    let g = Grid::at(0x3_0000_0000);
+    for r in 0..4 {
+        for c in 0..4 {
+            store_u8(0x3_0000_0000 + r * 4 + c, (r * 10 + c) as u8);
+        }
+    }
+    log_u64(sum as u64, count, last as u64, odd, times);
+    log_u64(g.cells[0] as u64, g.cells[5] as u64, g.cells[15] as u64, 0, 0);
+    0
+}
+"#;
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattle_svm::elf::write(&out), &[]);
+        assert!(r.ok, "{}", r.err);
+        let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
+        assert_eq!(logs, ["0x2d, 0x6, 0xff, 0x19, 0x1", "0x0, 0xb, 0x21, 0x0, 0x0"], "optimize: {optimize}");
+    }
+}

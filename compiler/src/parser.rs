@@ -1009,7 +1009,7 @@ impl Parser {
                     };
                     Ok(Expr { kind: ExprKind::Return(value), pos })
                 }
-                "for" => Err(Error::at(pos, "`for` loops are not supported yet; use `while`")),
+                "for" => self.for_expr(),
                 "match" => self.match_expr(),
                 _ => {
                     let mut path = vec![self.ident()?];
@@ -1176,6 +1176,62 @@ impl Parser {
         let chain = chain.expect("at least one arm");
         let stmts = vec![Stmt::Let { name: m.clone(), mutable: false, ty: None, init: scrutinee, pos }];
         Ok(Expr { kind: ExprKind::Block(Block { stmts, tail: Some(Box::new(chain)), pos }), pos })
+    }
+
+    /// `for i in a..b { body }` becomes
+    /// `{ let mut n = a; let e = b; while n < e { let i = n; n += 1; body } }`;
+    /// `a..=b` stops without stepping past `b`, so it can end at the type's
+    /// largest value. A bound that is a bare number takes the other's type.
+    fn for_expr(&mut self) -> Result<Expr, Error> {
+        let pos = self.pos();
+        self.bump();
+        self.eat_ident("mut");
+        let name = self.ident()?;
+        if !self.eat_ident("in") {
+            return Err(self.unexpected("`in`"));
+        }
+        let lo = self.expr()?;
+        let inclusive = self.eat_punct("..=");
+        if !inclusive && !self.eat_punct("..") {
+            return Err(Error::at(self.pos(), "`for` loops go over a range, `a..b` or `a..=b`").help("loop over an array's indices with `for i in 0..N`"));
+        }
+        let hi = self.cond()?;
+        let body = self.block()?;
+        let k = self.matches;
+        self.matches += 1;
+        let (n, e, go) = (format!("__for{k}"), format!("__for{k}_end"), format!("__for{k}_go"));
+        let path = |s: &str| Expr { kind: ExprKind::Path(vec![s.to_string()]), pos };
+        let bin = |op, l, r| Expr { kind: ExprKind::Binary(op, Box::new(l), Box::new(r)), pos };
+        let let_ = |name: &str, mutable, init| Stmt::Let { name: name.to_string(), mutable, ty: None, init, pos };
+        let assign = |name: &str, op, value| Stmt::Expr(Expr { kind: ExprKind::Assign(Box::new(path(name)), op, Box::new(value)), pos });
+        let one = || Expr { kind: ExprKind::Int(1, None), pos };
+        let bare = |x: &Expr| matches!(x.kind, ExprKind::Int(_, None));
+        // The counter and the end, evaluated `a` then `b`; a bare number
+        // is assigned after, so that it takes its type from the other.
+        let mut stmts = if bare(&lo) && !bare(&hi) {
+            vec![let_(&e, false, hi), let_(&n, true, path(&e)), assign(&n, None, lo)]
+        } else {
+            vec![let_(&n, true, lo), let_(&e, true, path(&n)), assign(&e, None, hi)]
+        };
+        let mut inner = Vec::new();
+        if name != "_" {
+            inner.push(let_(&name, false, path(&n)));
+        }
+        let cond;
+        if inclusive {
+            stmts.push(let_(&go, true, bin(BinOp::Le, path(&n), path(&e))));
+            cond = path(&go);
+            inner.push(assign(&go, None, bin(BinOp::Lt, path(&n), path(&e))));
+            let step = Block { stmts: vec![assign(&n, Some(BinOp::Add), one())], tail: None, pos };
+            inner.push(Stmt::Expr(Expr { kind: ExprKind::If(Box::new(path(&go)), step, None), pos }));
+        } else {
+            cond = bin(BinOp::Lt, path(&n), path(&e));
+            inner.push(assign(&n, Some(BinOp::Add), one()));
+        }
+        inner.push(Stmt::Expr(Expr { kind: ExprKind::Block(body), pos }));
+        let w = Expr { kind: ExprKind::While(Box::new(cond), Block { stmts: inner, tail: None, pos }), pos };
+        stmts.push(Stmt::Expr(w));
+        Ok(Expr { kind: ExprKind::Block(Block { stmts, tail: None, pos }), pos })
     }
 
     /// One pattern of a `match` arm: its test against the scrutinee (None if

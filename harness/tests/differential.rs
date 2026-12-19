@@ -808,7 +808,33 @@ impl Gen {
         // The counter is visible to the body but never assigned by it.
         self.declare(Var { name: counter.clone(), ty: Ty::U64, assignable: false, len: 0 });
         self.loops += 1;
-        if self.rng.chance(70) {
+        if self.rng.chance(35) {
+            // `for` over a range of a few values of some type, perhaps
+            // ending at its largest value.
+            let ty = *self.rng.pick(&INTS);
+            let span = self.rng.below(5) as u128;
+            let lo = if self.rng.chance(30) { ty.max().saturating_sub(span) } else { self.rng.below(4) as u128 };
+            let hi = (lo + span).min(ty.max());
+            let inclusive = hi == ty.max() || self.rng.chance(40);
+            let range = if inclusive { "..=" } else { ".." };
+            let n = ty.name();
+            let (lo, hi) = match self.rng.below(3) {
+                0 if ty == Ty::U64 => (format!("{lo}"), format!("{hi}")),
+                0 | 1 => (format!("{lo}{n}"), format!("{hi}")),
+                _ => (format!("{lo}"), format!("({hi}{n})")),
+            };
+            let var = if self.rng.chance(20) { "_".to_string() } else { self.fresh("k") };
+            self.line(&format!("for {var} in {lo}{range}{hi} {{"));
+            self.indent += 1;
+            self.line(&format!("{counter} += 1;"));
+            self.indent -= 1;
+            self.scopes.push(Vec::new());
+            if var != "_" {
+                self.declare(Var { name: var, ty, assignable: false, len: 0 });
+            }
+            self.block(3);
+            self.scopes.pop();
+        } else if self.rng.chance(70) {
             self.line(&format!("while {counter} < {bound} {{"));
             self.indent += 1;
             self.line(&format!("{counter} += 1;"));
@@ -1208,6 +1234,9 @@ fn the_generator_covers_its_constructs() {
         " if ",
         "_ => ",
         ": K0 = K0::",
+        "for k",
+        "for _ in",
+        "..=255 {",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }

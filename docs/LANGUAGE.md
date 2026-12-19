@@ -609,8 +609,8 @@ fn entrypoint() -> u64 {
 variable can be assigned only if it is `mut`. Names follow block scope, and
 an inner `let` may shadow an outer one.
 
-An expression statement ends with `;`, except `if`, `while`, `loop` and
-block expressions used as statements, which don't need one, as in Rust.
+An expression statement ends with `;`, except `if`, `while`, `loop`,
+`for`, `match` and block expressions used as statements, which don't need one, as in Rust.
 
 ```rust
 fn entrypoint() -> u64 {
@@ -630,6 +630,34 @@ fn entrypoint() -> u64 {
 fn entrypoint() -> u64 {
     let x = 1u64;
     x = 2;
+    0
+}
+```
+
+**`for i in a..b { .. }`** runs its body for each value from `a` up to but
+not including `b`; **`a..=b`** includes `b`, and can end at the type's
+largest value without overflowing. `i` can't be assigned (write `_` for a
+loop that doesn't use it). If one bound is a bare number it takes the
+other's type, and a range of two bare numbers is `u64`. `break` and
+`continue` work as in `while`. Ranges are the only thing `for` goes over.
+
+```rust
+use sol::log_u64;
+
+fn entrypoint() -> u64 {
+    let n: u32 = 10;
+    let mut sum: u32 = 0;
+    for i in 0..n {
+        if i == 7 {
+            continue;
+        }
+        sum += i;
+    }
+    let mut top: u64 = 0;
+    for b in 250u8..=255 {
+        top += b as u64;
+    }
+    log_u64(sum as u64, top, 0, 0, 0);
     0
 }
 ```
@@ -882,7 +910,7 @@ Each of these is refused with an error that says so:
 
 | Feature | Error |
 |---|---|
-| `for` loops | `` `for` loops are not supported yet; use `while` `` |
+| `for` over anything but a range | `` `for` loops go over a range, `a..b` or `a..=b` `` |
 | enum variants with data | `` enum variants with data aren't supported yet `` |
 | macros such as `println!` | ``macro `println!` is not supported`` |
 | references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |
@@ -891,9 +919,9 @@ Each of these is refused with an error that says so:
 | other methods | ``method `m` is not supported yet`` |
 
 ```rust,compile_fail
-// error: `for` loops are not supported yet
+// error: `for` loops go over a range
 fn entrypoint() -> u64 {
-    for i in 0..3 {
+    for i in 7 {
     }
     0
 }
