@@ -25,6 +25,9 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   end of the data and fail the transaction with the runtime's
   `AccountDataTooSmall` rather than 2005 `DataTooSmall`. It now needs at
   least 8 bytes.
+- `#[seeds(..)]` allowed 16 seeds; with the bump that is 17, past the
+  runtime's 16, so every call failed after spending its compute on the
+  address search. It now takes at most 15, and more is a compile error.
 
 ### Compiler
 - Declared PDAs and token accounts in `#[accounts]` structs:

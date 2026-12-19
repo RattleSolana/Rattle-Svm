@@ -645,8 +645,9 @@ impl Parser {
                             };
                             seeds.push(seed);
                         }
-                        if seeds.is_empty() || seeds.len() > 16 {
-                            return Err(Error::at(apos, "`#[seeds(..)]` takes 1 to 16 seeds"));
+                        // The bump is one more: the runtime takes 16 in all.
+                        if seeds.is_empty() || seeds.len() > 15 {
+                            return Err(Error::at(apos, "`#[seeds(..)]` takes 1 to 15 seeds, leaving room for the bump"));
                         }
                         f.seeds = Some(seeds);
                     }

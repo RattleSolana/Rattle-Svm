@@ -498,3 +498,13 @@ fn a_discriminator_is_never_read_past_the_data() {
     let e = send(&mut s, metas, vec![0]).unwrap_err().0;
     assert!(e.contains("Custom(2005)"), "{e}");
 }
+
+#[test]
+fn seeds_leave_room_for_the_bump() {
+    let seeds = |n: usize| (0..n).map(|i| format!("\"s{i}\"")).collect::<Vec<_>>().join(", ");
+    let src = |n: usize| format!("use sol::*;\n#[accounts]\nstruct S {{ #[signer] user: Account, #[seeds({})] p: Account }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n", seeds(n));
+    // 15 seeds and the bump: the runtime's limit of 16.
+    assert!(rattle_svm::compile(&src(15)).is_ok());
+    let e = rattle_svm::compile(&src(16)).err().expect("16 seeds leave no room for the bump");
+    assert!(e.to_string().contains("1 to 15 seeds"), "{e}");
+}
