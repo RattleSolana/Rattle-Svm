@@ -175,6 +175,25 @@ authority is the program's address; minting with another authority or a
 fake token program is refused, as is a transfer without the owner's
 signature.
 
+## Benchmarks
+
+hello, counter and an AMM, each written in Rattle, Anchor, standard Rust
+(solana-program) and minimal Rust (pinocchio, `no_std`), all built for sBPF
+v3 and run in Solana's VM; all four agree on every one of 113 calls before
+anything is measured. [Full results, method and caveats](benchmarks/).
+
+| | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
+|---|---:|---:|---:|---:|
+| hello: size | **776 B** | 3,456 B | 10,552 B | 50,088 B |
+| counter: size | **4,728 B** | 4,832 B | 11,000 B | 83,568 B |
+| counter: compute units | 480 | **256** | 607 | 1,510 |
+| AMM swap: compute units | 7,056 | **743** | 1,111 | 2,100 |
+
+Rattle makes the smallest small programs, so they're the cheapest to deploy.
+It loses on compute: 1.9× minimal Rust on the counter, because rattle-svm
+doesn't optimize yet, and 9.5× on the AMM swap, because it has no 128-bit
+type yet, so the swap divides one bit at a time.
+
 ## One file, two tools
 
 A Rattle program carries its own specification. rattle-svm reads the same
