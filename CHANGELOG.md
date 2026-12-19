@@ -5,6 +5,11 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- The compiler never crashes on broken input. Seeded mutation testing
+  (27,000 broken programs) runs in the tests; nesting deeper than 256 levels
+  is an error instead of a stack overflow; the WebAssembly build has a 16 MB
+  stack, and its loader recovers if the compiler ever traps.
+- A misspelt keyword gets a suggestion (`retrn`: did you mean `return`?).
 - The optimizer works across branches and calls. It knows which registers a
   return or a call reads; that the entry point's input is at its fixed
   address; and constant arguments that every call agrees on. It tracks
