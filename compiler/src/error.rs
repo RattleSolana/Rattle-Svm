@@ -24,11 +24,17 @@ pub struct Error {
     pub help: Option<String>,
     /// The text of the line the error is on, once the compile fills it in.
     pub line_text: Option<String>,
+    /// Further errors found in the same run, in order, where going on past
+    /// the first was safe; `render` shows them all.
+    pub more: Vec<Error>,
 }
+
+/// The most errors one run reports.
+pub const MAX_ERRORS: usize = 10;
 
 impl Error {
     pub fn at(pos: Pos, message: impl Into<String>) -> Error {
-        Error { pos, message: message.into(), file: None, help: None, line_text: None }
+        Error { pos, message: message.into(), file: None, help: None, line_text: None, more: Vec::new() }
     }
 
     /// The same error, with a suggestion.
@@ -53,7 +59,34 @@ impl Error {
     /// 12 |     let a = ammount + 1;
     ///    |             ^^^^^^^ did you mean `amount`?
     /// ```
+    /// The first of several errors, with the rest after it; `None` if there
+    /// are none.
+    pub fn several(mut errors: Vec<Error>) -> Option<Error> {
+        if errors.is_empty() {
+            return None;
+        }
+        let mut first = errors.remove(0);
+        first.more = errors;
+        Some(first)
+    }
+
+    /// The error, and any after it, each as `render_one` shows it, with a
+    /// count at the end when there are several.
     pub fn render(&self) -> String {
+        let mut out = self.render_one();
+        for e in &self.more {
+            out.push_str("\n\n");
+            out.push_str(&e.render_one());
+        }
+        if !self.more.is_empty() {
+            out.push_str(&format!("\n\n{} errors", self.more.len() + 1));
+        }
+        out
+    }
+
+    /// This error alone: its place and message, the line with a caret under
+    /// the place, and the suggestion.
+    pub fn render_one(&self) -> String {
         let mut out = self.to_string();
         let Some(text) = &self.line_text else {
             if let Some(h) = &self.help {

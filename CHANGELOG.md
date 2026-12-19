@@ -5,6 +5,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- Errors: one run reports up to ten, one per function or item, with a
+  count; a missing `;` is shown at the end of the line it belongs on; and
+  Rust that Rattle doesn't have yet (`impl`, traits, generics, closures,
+  tuples, array and struct values, `if let`, `?`, labels, `type`,
+  `static`, `unsafe`, `Result`) gets an error that says so and what to
+  write instead.
 - Array fields of any integer type, `bool` or enum: `[u64; 8]` and the
   like, read and written by element (`r.prices[i] += v`), bounds-checked,
   with `len()`; `[u8; N]` fields can now be written by element too. The IDL

@@ -238,18 +238,31 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
             if g.fns.contains_key("main") { e.help("Solana programs start at `entrypoint`: rename `main`, or mark it `#[entrypoint]`") } else { e }
         })?;
 
+    // Each function on its own: an error in one doesn't stop the others
+    // being checked, so a run reports up to `MAX_ERRORS`.
     let mut functions = Vec::new();
+    let mut errors = Vec::new();
     for item in &program.items {
         if let Item::Fn(f) = item {
             if f.name == entry_name {
-                check_entry(f)?;
+                if let Err(e) = check_entry(f) {
+                    errors.push(e);
+                }
             }
             let start = g.text.len();
             let label = g.fn_labels[g.fn_index[&f.name]];
             g.place(label);
-            g.function(f)?;
+            if let Err(e) = g.function(f) {
+                errors.push(e);
+                if errors.len() >= crate::error::MAX_ERRORS {
+                    break;
+                }
+            }
             functions.push((f.name.clone(), start));
         }
+    }
+    if let Some(e) = Error::several(errors) {
+        return Err(e);
     }
     // The u128 helpers the program used, each once, after its functions.
     let mut done = 0;

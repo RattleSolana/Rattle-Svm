@@ -584,3 +584,59 @@ fn the_idl_writes_arrays() {
     assert!(json.contains(r#"{ "name": "tag", "type": { "bytes": 3 }, "offset": 32 }"#), "{json}");
     assert!(json.contains(r#""size": 40"#), "{json}");
 }
+
+/// Errors in separate items are all reported, in order, with a count;
+/// within one function only the first, as going on there could mislead.
+#[test]
+fn several_errors_per_run() {
+    let parse_errors = "fn c() -> u64 {\n    let y = (1 +;\n    y\n}\n\nfn entrypoint() -> u64 {\n    let z = 1\n    z\n}\n\nfn d() -> u64 {\n    )\n}\n";
+    let e = rattle_svm::compile(parse_errors).unwrap_err();
+    assert_eq!(e.more.len(), 2, "{}", e.render());
+    assert_eq!((e.pos.line, e.more[0].pos.line, e.more[0].pos.col, e.more[1].pos.line), (2, 7, 14, 12));
+    assert!(e.render().ends_with("3 errors"));
+
+    let type_errors = "fn a(x: u64) -> u64 {\n    x + ammount\n}\n\nfn b(x: u64) -> u32 {\n    x\n}\n\nfn entrypoint() -> u64 {\n    let q: bool = 5;\n    nope(1)\n}\n";
+    let e = rattle_svm::compile(type_errors).unwrap_err();
+    let lines: Vec<u32> = std::iter::once(&e).chain(&e.more).map(|e| e.pos.line).collect();
+    assert_eq!(lines, [2, 5, 10]);
+    let text = e.render();
+    assert!(text.contains("unknown name `ammount`") && text.contains("returns `u32`") && text.contains("`q` is `bool`"), "{text}");
+
+    // At most ten.
+    let many: String = (0..30).map(|i| format!("fn f{i}() -> u64 {{ true }}\n")).collect::<String>() + "fn entrypoint() -> u64 { 0 }\n";
+    let e = rattle_svm::compile(&many).unwrap_err();
+    assert_eq!(e.more.len() + 1, 10);
+    // A missing `;` points after the line's last token.
+    let e = rattle_svm::compile("fn entrypoint() -> u64 {\n    let y = \"ab\"\n    0\n}\n").unwrap_err();
+    assert_eq!((e.pos.line, e.pos.col), (2, 17));
+    assert!(e.render().contains("add a `;` here"));
+}
+
+/// Rust that Rattle doesn't have yet gets an error that says so, and what
+/// to write instead.
+#[test]
+fn unsupported_rust_says_so() {
+    let cases = [
+        ("struct S { a: u64 }\nimpl S { fn f(&self) -> u64 { 0 } }", "`impl` blocks aren't supported yet"),
+        ("trait T { }", "traits aren't supported yet"),
+        ("fn g() -> u64 { let f = |x: u64| x + 1; 0 }", "closures aren't supported yet"),
+        ("fn g() -> u64 { let x = 5; if let 5 = x { 1 } else { 0 } }", "`if let` isn't supported yet"),
+        ("fn g() -> u64 { while let 1 = 1 { } 0 }", "`while let` isn't supported yet"),
+        ("fn g() -> Result<u64, u64> { 0 }", "return a `u64`: 0 for success"),
+        ("fn g() -> u64 { let x = (1, 2); 0 }", "tuples aren't supported yet"),
+        ("fn g() -> u64 { let a = [0u64; 4]; 0 }", "array values aren't supported yet"),
+        ("fn g() -> u64 { 'outer: loop { break; } 0 }", "loop labels aren't supported yet"),
+        ("fn g<T>(x: T) -> u64 { 0 }", "generic functions aren't supported yet"),
+        ("struct S { a: u64 }\nfn g() -> u64 { let s = S { a: 1 }; 0 }", "struct values aren't supported yet"),
+        ("type A = u64;", "type aliases aren't supported yet"),
+        ("static X: u64 = 1;", "`static` items aren't supported"),
+        ("fn g() -> u64 { let x = 1u64; let y = x?; 0 }", "the `?` operator isn't supported yet"),
+        ("fn g() -> u64 { unsafe { } 0 }", "`unsafe` isn't needed"),
+        ("fn g() -> u64 { let x: i64 = 1; 0 }", "signed integers aren't supported yet"),
+    ];
+    for (src, want) in cases {
+        let src = format!("{src}\nfn entrypoint() -> u64 {{ 0 }}\n");
+        let e = rattle_svm::compile(&src).unwrap_err().render();
+        assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+}

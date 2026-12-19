@@ -66,6 +66,9 @@ fn run() -> ExitCode {
         Err(mut e) => {
             // Name the file, as `examples/x.rt:3:5: ...`.
             e.file.get_or_insert_with(|| input.to_string());
+            for m in &mut e.more {
+                m.file.get_or_insert_with(|| input.to_string());
+            }
             eprintln!("{}", e.render());
             return ExitCode::FAILURE;
         }
@@ -96,3 +99,4 @@ fn run() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+

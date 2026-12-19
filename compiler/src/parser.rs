@@ -32,6 +32,9 @@ const KEYWORDS: [&str; 12] = ["return", "let", "mut", "if", "else", "while", "lo
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
     let mut p = Parser::new(tokens);
     let mut items = p.items(false)?;
+    if let Some(e) = Error::several(std::mem::take(&mut p.errors)) {
+        return Err(e);
+    }
     // The `#[instruction]` functions get an entry point that dispatches.
     if let Some(first) = p.interface.instructions.first() {
         let pos = first.pos;
@@ -74,12 +77,14 @@ struct Parser {
     enums: Vec<(String, Vec<String>)>,
     /// Counts `match` expressions, to name their scrutinees.
     matches: usize,
+    /// Errors in items already skipped, to report with any later ones.
+    errors: Vec<Error>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
         let enums = scan_enums(&tokens);
-        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0 }
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new() }
     }
 
     fn is_enum(&self, name: &str) -> bool {
@@ -94,7 +99,11 @@ impl Parser {
             t.pos = pos;
         }
         let mut p = Parser::new(tokens);
-        p.items(false)
+        let items = p.items(false)?;
+        match Error::several(p.errors) {
+            Some(e) => Err(e),
+            None => Ok(items),
+        }
     }
 
     /// One level deeper; an error past the limit.
@@ -175,6 +184,7 @@ impl Parser {
         }
     }
 
+    #[inline(never)]
     fn unexpected(&self, wanted: &str) -> Error {
         let found = match self.peek() {
             Tok::Ident(w) => format!("`{w}`"),
@@ -184,8 +194,18 @@ impl Parser {
             Tok::Other(c) => format!("`{c}`"),
             Tok::Eof => "the end of the file".to_string(),
         };
-        let e = Error::at(self.pos(), format!("expected {wanted}, found {found}"));
         let prev = |k: usize| self.i.checked_sub(k).map(|i| &self.tokens[i].tok);
+        // A missing `;` at the end of a line: point just after the line's
+        // last token, where it goes, not at the start of the next line.
+        if wanted.contains("`;`") {
+            if let Some(last) = self.i.checked_sub(1).map(|i| &self.tokens[i]) {
+                if last.pos.line < self.pos().line {
+                    let at = Pos { col: last.pos.col + token_text(&last.tok).chars().count() as u32, ..last.pos };
+                    return Error::at(at, format!("expected {wanted}, found {found} on the next line")).help("add a `;` here");
+                }
+            }
+        }
+        let e = Error::at(self.pos(), format!("expected {wanted}, found {found}"));
         match (self.peek(), prev(1)) {
             (Tok::Punct(p @ ("+" | "-" | ";" | ")")), Some(Tok::Punct(q @ ("+" | "-")))) if (*p == *q) || prev(2) == Some(&Tok::Punct(q)) => {
                 e.help(format!("Rattle has no `{q}{q}`; write `x {q}= 1`"))
@@ -198,6 +218,34 @@ impl Parser {
             }
             _ if wanted == "`;`" => e.help("end the previous statement with `;`"),
             _ => e,
+        }
+    }
+
+    /// After an error in the item that started at token `start`: skips to
+    /// the next line that starts an item at that item's column (or to the
+    /// end of the enclosing module, a line left of it), so that the items
+    /// after it are checked too. Errors there are independent of this one.
+    fn skip_to_next_item(&mut self, start: usize, start_pos: Pos) {
+        self.i = self.i.max(start + 1).min(self.tokens.len() - 1);
+        let mut line = 0;
+        while !self.at_eof() {
+            let t = &self.tokens[self.i];
+            let first_on_line = t.pos.line != line && (self.i == 0 || self.tokens[self.i - 1].pos.line < t.pos.line);
+            line = t.pos.line;
+            if first_on_line && t.pos.line > start_pos.line {
+                if t.pos.col < start_pos.col {
+                    return;
+                }
+                let starts_item = match &t.tok {
+                    Tok::Ident(w) => matches!(w.as_str(), "fn" | "struct" | "const" | "enum" | "mod" | "use" | "pub" | "ghost"),
+                    Tok::Punct("#") => true,
+                    _ => false,
+                };
+                if starts_item && t.pos.col == start_pos.col {
+                    return;
+                }
+            }
+            self.i += 1;
         }
     }
 
@@ -281,8 +329,18 @@ impl Parser {
         let mut items = Vec::new();
         self.helpers.push(false);
         while !self.at_eof() && !(inner && self.is_punct("}")) {
-            if let Some(item) = self.item()? {
-                items.push(item);
+            let (start, start_pos, depth) = (self.i, self.pos(), self.depth);
+            match self.item() {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => {}
+                Err(e) => {
+                    self.errors.push(e);
+                    if self.errors.len() >= crate::error::MAX_ERRORS {
+                        break;
+                    }
+                    self.depth = depth;
+                    self.skip_to_next_item(start, start_pos);
+                }
             }
             items.append(&mut self.pending);
         }
@@ -389,6 +447,22 @@ impl Parser {
             }
             let packed = attrs.iter().any(|a| a == "repr_packed");
             return Ok(Some(Item::Struct(StructDef { name, fields, packed, public, pos })));
+        }
+        if let Tok::Ident(w) = self.peek() {
+            let not_yet = match w.as_str() {
+                "impl" => Some(("`impl` blocks aren't supported yet", "write a function whose first parameter is `&S` or `&mut S`")),
+                "trait" => Some(("traits aren't supported yet", "write the functions for each type")),
+                "type" => Some(("type aliases aren't supported yet", "write the type itself")),
+                "static" => Some(("`static` items aren't supported", "use a `const`, or keep state in an account")),
+                "union" => Some(("unions aren't supported", "use a struct, and read its bytes with `load_*`")),
+                "extern" => Some(("`extern` isn't supported", "call another program with `sol::invoke`")),
+                "macro_rules" => Some(("macros aren't supported", "write a function")),
+                "unsafe" => Some(("`unsafe` isn't needed in Rattle", "`S::at`, `load_*` and `store_*` reach memory directly")),
+                _ => None,
+            };
+            if let Some((what, help)) = not_yet {
+                return Err(Error::at(pos, what).help(help));
+            }
         }
         if self.eat_ident("enum") {
             let error = attrs.iter().any(|a| a == "error");
@@ -576,6 +650,9 @@ impl Parser {
 
     fn function(&mut self, attrs: Vec<String>, pos: Pos) -> Result<FnDef, Error> {
         let name = self.ident()?;
+        if self.is_punct("<") {
+            return Err(Error::at(self.pos(), "generic functions aren't supported yet").help("write one function for each type"));
+        }
         self.expect_punct("(")?;
         let mut params = Vec::new();
         while !self.eat_punct(")") {
@@ -699,6 +776,7 @@ impl Parser {
                 "usize" | "isize" => e.help("use `u64`, the machine word"),
                 "i8" | "i16" | "i32" | "i64" | "i128" => e.help(format!("signed integers aren't supported yet; use `u{}`", &name[1..])),
                 "String" => e.help("use `&str`"),
+                "Result" | "Option" => e.help("return a `u64`: 0 for success, or an error code"),
                 "Vec" | "Pubkey" => e.help("use `&[u8]`, or an address as a `u64`"),
                 _ => e.maybe_help(crate::error::did_you_mean(&name, ["u8", "u16", "u32", "u64", "u128", "bool"])),
             }
@@ -930,6 +1008,9 @@ impl Parser {
                 let idx = self.expr()?;
                 self.expect_punct("]")?;
                 e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(idx)), pos };
+            } else if matches!(self.peek(), Tok::Other('?') | Tok::Punct("?")) {
+                return Err(Error::at(pos, "the `?` operator isn't supported yet")
+                    .help("check the value and `return` an error code: `if r != 0 { return r; }`"));
             } else {
                 return Ok(e);
             }
@@ -974,6 +1055,9 @@ impl Parser {
                     return Ok(Expr { kind: ExprKind::Block(Block { stmts: vec![], tail: None, pos }), pos });
                 }
                 let e = self.expr()?;
+                if self.is_punct(",") {
+                    return Err(Error::at(pos, "tuples aren't supported yet").help("use separate variables, or a struct"));
+                }
                 self.expect_punct(")")?;
                 Ok(e)
             }
@@ -983,6 +1067,8 @@ impl Parser {
                     self.bump();
                     Ok(Expr { kind: ExprKind::Bool(w == "true"), pos })
                 }
+                "if" | "while" if matches!(self.peek_at(1), Tok::Ident(l) if l == "let") => Err(self.no_expression(pos)),
+                "unsafe" => Err(self.no_expression(pos)),
                 "if" => self.if_expr(),
                 "while" => {
                     self.bump();
@@ -1030,10 +1116,15 @@ impl Parser {
                         let args = self.args()?;
                         return Ok(Expr { kind: ExprKind::Call(path, args), pos });
                     }
+                    // `S { a: 1 }`: a struct value.
+                    let upper = path.last().is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase()));
+                    if upper && self.is_punct("{") && matches!(self.peek_at(1), Tok::Ident(_)) && matches!(self.peek_at(2), Tok::Punct(":" | ",")) {
+                        return Err(struct_value(pos, &path));
+                    }
                     Ok(Expr { kind: ExprKind::Path(path), pos })
                 }
             },
-            _ => Err(self.unexpected("an expression")),
+            _ => Err(self.no_expression(pos)),
         }
     }
 
@@ -1041,6 +1132,7 @@ impl Parser {
     /// A pattern is a number, `true` or `false`, a constant or enum variant
     /// (a path), a range `a..=b` or `a..b`, several joined by `|`, `_`, or a
     /// lowercase name that binds the value; an arm can have an `if` guard.
+    #[inline(never)]
     fn match_expr(&mut self) -> Result<Expr, Error> {
         let pos = self.pos();
         self.bump();
@@ -1184,6 +1276,7 @@ impl Parser {
     /// `{ let mut n = a; let e = b; while n < e { let i = n; n += 1; body } }`;
     /// `a..=b` stops without stepping past `b`, so it can end at the type's
     /// largest value. A bound that is a bare number takes the other's type.
+    #[inline(never)]
     fn for_expr(&mut self) -> Result<Expr, Error> {
         let pos = self.pos();
         self.bump();
@@ -1240,6 +1333,7 @@ impl Parser {
     /// it matches anything), whether it matches anything, the name it binds,
     /// and the enum variant it names, if it does.
     #[allow(clippy::type_complexity)]
+    #[inline(never)]
     fn pattern(&mut self, var: &dyn Fn(Pos) -> Expr) -> Result<(Option<Expr>, bool, Option<String>, Option<(String, String)>), Error> {
         let pos = self.pos();
         let eq = |op, rhs: Expr| Some(Expr { kind: ExprKind::Binary(op, Box::new(var(pos)), Box::new(rhs)), pos });
@@ -1289,11 +1383,28 @@ impl Parser {
         }
     }
 
+    /// The error for a token that can't start an expression, saying what
+    /// isn't supported yet where it is Rust that Rattle doesn't have. Kept
+    /// out of `primary`, whose frame every level of nesting pays for.
+    #[cold]
+    #[inline(never)]
+    fn no_expression(&self, pos: Pos) -> Error {
+        match self.peek() {
+            Tok::Punct("|" | "||") => Error::at(pos, "closures aren't supported yet").help("write a function"),
+            Tok::Punct("[") => Error::at(pos, "array values aren't supported yet").help("an array lives in a struct field, `[u64; N]`, read and written by element"),
+            Tok::Other('\'') | Tok::Punct("'") => Error::at(pos, "loop labels aren't supported yet").help("`break` and `continue` apply to the innermost loop"),
+            Tok::Ident(w) if w == "unsafe" => Error::at(pos, "`unsafe` isn't needed in Rattle").help("`S::at`, `load_*` and `store_*` reach memory directly"),
+            Tok::Ident(w) if w == "if" || w == "while" => Error::at(pos, format!("`{w} let` isn't supported yet")).help("use `match`, or compare the value"),
+            _ => self.unexpected("an expression"),
+        }
+    }
+
     /// The condition of `if` or `while`, which can't be a bare block.
     fn cond(&mut self) -> Result<Expr, Error> {
         self.expr()
     }
 
+    #[inline(never)]
     fn if_expr(&mut self) -> Result<Expr, Error> {
         let pos = self.pos();
         self.bump();
@@ -1311,6 +1422,14 @@ impl Parser {
         };
         Ok(Expr { kind: ExprKind::If(Box::new(cond), then, els), pos })
     }
+}
+
+/// The error for `S { a: 1 }`.
+#[cold]
+#[inline(never)]
+fn struct_value(pos: Pos, path: &[String]) -> Error {
+    Error::at(pos, "struct values aren't supported yet")
+        .help(format!("a struct lives in memory: `let s = {}::at(address);`, then set its fields", path.join("::")))
 }
 
 /// Every `enum Name { A, B = 1, .. }` in a file's tokens: names and variants.

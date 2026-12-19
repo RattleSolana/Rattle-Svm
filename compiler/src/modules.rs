@@ -71,6 +71,7 @@ pub fn load(
 /// Fills in an error's file name (outside the root file) and the text of
 /// its line, for `Error::render`.
 pub fn annotate(mut e: Error, files: &Files) -> Error {
+    e.more = std::mem::take(&mut e.more).into_iter().map(|m| annotate(m, files)).collect();
     let f = e.pos.file as usize;
     if f != 0 && e.file.is_none() {
         e.file = files.names.get(f).cloned();

@@ -245,7 +245,22 @@ function, builtin, field, method or module item), builtins used without
 `use sol::..`, assigning to a variable that isn't `mut`, `=` in a
 condition, a `;` after a function's last expression, `++`, signed and
 other unsupported types, `println!`-style macros, mixed integer types, and
-`fn main` without an entry point.
+`fn main` without an entry point. A missing `;` is shown where it goes, at
+the end of its line.
+
+One run reports up to ten errors, one per function or item: an error stops
+the checking of its own function (going on inside it could report errors
+that aren't real), and the parser skips to the next item at the same
+indentation. The last line counts them:
+
+```text
+examples/vault.rt:12:5: unknown name `ammount`
+   ..
+examples/vault.rt:20:21: `fee` returns `u32` but its body gives `u64`
+   ..
+
+2 errors
+```
 
 ## Types
 
@@ -938,6 +953,10 @@ Each of these is refused with an error that says so:
 |---|---|
 | `for` over anything but a range | `` `for` loops go over a range, `a..b` or `a..=b` `` |
 | enum variants with data | `` enum variants with data aren't supported yet `` |
+| `impl`, traits, generics, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
+| tuples, array and struct values | `` tuples aren't supported yet ``, `` array values .. ``, `` struct values .. `` |
+| `if let`, `while let`, `?`, loop labels | `` `if let` isn't supported yet `` and the like |
+| `type`, `static`, `unsafe` | `` type aliases aren't supported yet `` and the like |
 | macros such as `println!` | ``macro `println!` is not supported`` |
 | references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |
 | other types | ``type `T` is not supported yet`` |
