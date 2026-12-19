@@ -20,7 +20,9 @@
 //!    becomes a move of what was stored.
 //! 5. **Dead code**: instructions whose results are never used, stores to a
 //!    slot nothing reads again (in a function whose frame's address never
-//!    leaves it), moves of a register to itself, code no path reaches, jumps to the next
+//!    leaves it), values set in r0..r5 for a return that no caller reads
+//!    (the runtime reads only r0 from the entry point), moves of a register
+//!    to itself, code no path reaches, jumps to the next
 //!    instruction; a jump to a jump goes straight to the end of the chain,
 //!    and a jump to an `exit` becomes one.
 //! 6. **Peepholes**: a comparison made into a `bool` only to be tested
@@ -241,7 +243,7 @@ pub fn optimize(out: &mut Output) {
     let mut starts: Vec<usize> = out.functions.iter().map(|(_, pc)| node_at[*pc]).collect();
     let mut entry = node_at[out.entry];
 
-    let mut opt = Optimizer { nodes };
+    let mut opt = Optimizer { nodes, exit_uses: Default::default() };
     let ranges = opt.ranges(&starts);
     for &(s, e) in &ranges {
         opt.promote(s, e);
@@ -254,10 +256,12 @@ pub fn optimize(out: &mut Output) {
             changed |= opt.unreachable(s, e);
         }
         changed |= opt.compact(&mut starts, &mut entry);
+        opt.find_exit_uses(&starts, entry);
         for (s, e) in opt.ranges(&starts) {
             changed |= opt.dead_code(s, e);
         }
         changed |= opt.compact(&mut starts, &mut entry);
+        opt.find_exit_uses(&starts, entry);
         for (s, e) in opt.ranges(&starts) {
             changed |= opt.peephole(s, e);
         }
@@ -300,6 +304,9 @@ pub fn optimize(out: &mut Output) {
 
 struct Optimizer {
     nodes: Vec<Node>,
+    /// For each function, by its first node: the registers its callers can
+    /// read when it returns. Missing means r0..r5.
+    exit_uses: std::collections::HashMap<usize, u16>,
 }
 
 /// What a register is known to hold.
@@ -685,6 +692,54 @@ impl Optimizer {
         changed
     }
 
+    // ------------------------------------------------- what returns read
+
+    fn exit_mask(&self, start: usize) -> u16 {
+        self.exit_uses.get(&start).copied().unwrap_or(CLOBBERED)
+    }
+
+    /// Which of r0..r5 each function's callers read after it returns: the
+    /// union, over its call sites, of what is live after the call. The entry
+    /// point's caller, the runtime, reads only r0. Starting from "all of
+    /// r0..r5" and recomputing only ever shrinks the sets, and every step is
+    /// safe: what is live after a call never needs more than the callee's
+    /// current set, which already covers it. Off when a call goes anywhere
+    /// but a function's start.
+    fn find_exit_uses(&mut self, starts: &[usize], entry: usize) {
+        self.exit_uses.clear();
+        let ranges = self.ranges(starts);
+        let is_start = |t: usize| ranges.iter().any(|&(s, _)| s == t);
+        if self.nodes.iter().any(|n| !n.dead && is_call(&n.insn) && n.target.is_some_and(|t| !is_start(t))) {
+            return;
+        }
+        for _ in 0..8 {
+            let mut next: std::collections::HashMap<usize, u16> = Default::default();
+            next.insert(entry, bit(0));
+            for &(s, e) in &ranges {
+                let slots = self.private_slots(s, e).unwrap_or_default();
+                let live_in = self.liveness(s, e, &slots);
+                for k in s..e {
+                    let n = &self.nodes[k];
+                    if n.dead || !is_call(&n.insn) {
+                        continue;
+                    }
+                    if let Some(t) = n.target {
+                        let after = (self.live_out(k, s, e, &live_in) as u16) & CLOBBERED;
+                        *next.entry(t).or_insert(0) |= after;
+                    }
+                }
+            }
+            // A function nobody calls (or only the runtime) keeps what it had.
+            for &(s, _) in &ranges {
+                next.entry(s).or_insert_with(|| self.exit_mask(s));
+            }
+            if next == self.exit_uses {
+                return;
+            }
+            self.exit_uses = next;
+        }
+    }
+
     // ------------------------------------------------------- dead code
 
     /// The stack slots of a function whose frame's address never leaves
@@ -722,7 +777,7 @@ impl Optimizer {
                 let out = self.live_out(k, s, e, &live_in);
                 let n = &self.nodes[k];
                 let i = n.insn;
-                let mut u = uses(n) as u128;
+                let mut u = if is_exit(&i) { self.exit_mask(s) as u128 } else { uses(n) as u128 };
                 let mut d = defs(n) as u128;
                 if i.opc == sbpf::LDXDW && i.src == R10 {
                     u |= slot_bit(i.off);
