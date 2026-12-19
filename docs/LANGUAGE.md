@@ -1027,7 +1027,7 @@ whose data is a `T`), with attributes for what to check:
 | `#[address("base58")]` | it is that address |
 | `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator; never 0, nor another type's |
 | `#[init]` | for a `#[writable]` `Account<T>` being created, which is also `#[signer]` (a new keypair account) or `#[seeds(..)]` (a PDA): all its data is still 0, and once every check passes, loading writes the discriminator (else 2014 `DiscriminatorAlreadySet`) |
-| `#[has_one(f)]`, `#[has_one(f, E::X)]` | for an `Account<T>`: `T`'s `[u8; 32]` field `f` is the key of the account named `f` (else 2017 `HasOneMismatch`, or `E::X`) |
+| `#[has_one(f)]`, `#[has_one(f, E::X)]` | for an `Account<T>` (not `#[init]`): `T`'s `[u8; 32]` or `Pubkey` field `f` is the key of the account named `f` (else 2017 `HasOneMismatch`, or `E::X`, a variant of an `#[error]` enum) |
 | `#[constraint(cond)]`, `#[constraint(cond, E::X)]` | `cond` holds once the accounts are loaded, before the instruction runs (else 2018 `ConstraintFailed`, or `E::X`) |
 | `#[realloc(space = N, payer = p, zero)]` | loading resizes the account to `N` bytes, `p` paying the rent it then needs or getting back what it no longer needs; `zero` zeroes new bytes (else 2019 `ReallocTooLarge`) |
 | `#[close(to = d)]` | once the instruction succeeds, its lamports go to `d`, its data is zeroed and it is the system program's |
@@ -1177,7 +1177,10 @@ and at most 10,240 more than it had when the transaction's instruction
 began (else 2019 `ReallocTooLarge`). A bigger account that is no longer
 rent-exempt gets the difference from `p` (another `#[signer]`
 `#[writable]` account) through the system program, which the struct must
-list; a smaller one gives `p` what it holds beyond the rent minimum.
+list. A smaller one gives `p` the rent it no longer needs (the rent
+minimum for its old size, less the one for its new size; never lamports
+deposited beyond that), once the instruction has returned 0, so that a
+call of the system program during the instruction still balances.
 `zero` zeroes the new bytes, which otherwise may hold what a shrink
 earlier in the instruction left.
 
@@ -1260,9 +1263,11 @@ does, so explorers and clients find it as `Program data:` in the logs: the
 8 bytes of its discriminator (the first 8 bytes of
 SHA-256("event:E")), then the fields in order, packed, little-endian. A
 field is an integer, a `bool` or bytes (`[u8; N]` or `Pubkey`), whose
-value in `emit!` is the address of the bytes; all of them, in the order
-the struct declares them (a field named like a variable can be just its
-name). The IDL lists the events. `emit!` builds the event in the 1 KiB
+value in `emit!` is a `&[u8]` of exactly N bytes (an account's `key`, a
+byte string; another length aborts); all of them, in the order the
+struct declares them (a field named like a variable can be just its
+name). Two events can't share a name, even in different modules, as
+their discriminators would be the same. The IDL lists the events. `emit!` builds the event in the 1 KiB
 below the accounts API's memory, at most 1,008 bytes of it.
 
 ```rust
@@ -1282,7 +1287,7 @@ struct Deposit {
 
 #[instruction(0)]
 fn deposit(a: &Deposit, amount: u64) -> u64 {
-    emit!(Deposited { user: a.user.key.as_ptr(), amount });
+    emit!(Deposited { user: a.user.key, amount });
     0
 }
 ```

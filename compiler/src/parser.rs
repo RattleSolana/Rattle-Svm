@@ -531,6 +531,7 @@ impl Parser {
             return Err(Error::at(pos, format!("enum `{name}` has no variants")));
         }
         if error {
+            self.interface.error_enums.push(name.clone());
             for (v, code, vpos) in &variants {
                 // 0 is success; 100 to 2999 are the generated checks'; past
                 // 2^32 - 1 a code reads as one of the runtime's own errors.

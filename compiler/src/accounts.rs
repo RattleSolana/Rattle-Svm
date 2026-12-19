@@ -53,7 +53,15 @@ pub fn event_fn(name: &str, public: bool, fields: &[crate::ast::FieldDef], pos: 
     let mut at = 8u64;
     for (i, f) in fields.iter().enumerate() {
         let (ty, size, write) = match f.ty {
-            FieldTy::Bytes(n) => ("u64".to_string(), n, format!("sol::memcpy({:#x}, v{i}, {n})", EVENT_AT + at)),
+            FieldTy::Bytes(n) => (
+                "&[u8]".to_string(),
+                n,
+                format!(
+                    "if v{i}.len() != {n} {{\n        sol::log(\"{name}: `{}` must be {n} bytes\");\n        sol::abort();\n    }}\n    sol::memcpy({:#x}, v{i}.as_ptr(), {n})",
+                    f.name,
+                    EVENT_AT + at
+                ),
+            ),
             FieldTy::Scalar(t) if t.is_int() || t == Type::Bool => {
                 let bits = if t == Type::Bool { 8 } else { t.bits() };
                 (t.name().to_string(), bits as u64 / 8, format!("sol::store_u{bits}({:#x}, v{i} as u{bits})", EVENT_AT + at))
@@ -278,6 +286,8 @@ pub struct Interface {
     pub errors: Vec<(String, u64)>,
     /// The doc comments of `#[error]` variants, by code: the IDL's `msg`.
     pub error_msgs: Vec<(u64, String)>,
+    /// The `#[error]` enums' names.
+    pub error_enums: Vec<String>,
 }
 
 impl Interface {
@@ -286,6 +296,7 @@ impl Interface {
         self.instructions.extend(other.instructions);
         self.errors.extend(other.errors);
         self.error_msgs.extend(other.error_msgs);
+        self.error_enums.extend(other.error_enums);
     }
 }
 
@@ -663,9 +674,6 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             sol::log(\"{who}: its payer couldn't pay the rent\");
             return c{k};
         }}
-    }} else if have{k} > rent{k} && new{k} < old{k} {{
-        sol::store_u64(a{k} + 72, rent{k});
-        sol::store_u64(a{j} + 72, sol::load_u64(a{j} + 72) + have{k} - rent{k});
     }}
     sol::store_u64(a{k} + 80, new{k});
     if new{k} > old{k} {{
@@ -772,7 +780,13 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         let d = f.discriminator.or(f.data.as_deref().map(discriminator)).unwrap_or(0);
         s.push_str(&format!("    sol::store_u64(a{k} + 88, {d:#x});\n"));
     }
-    // `#[has_one]` and `#[constraint]`, on the loaded struct.
+    // `#[has_one]` and `#[constraint]`, on the loaded struct. A failed one
+    // returns its error, or the default code if that error would read as
+    // success (0) or as the struct's address (2^32 and up).
+    let fail = |err: Option<&str>, code: u64| match err {
+        None => format!("        return {code};\n"),
+        Some(e) => format!("        let e: u64 = {e};\n        if e == 0 || e > 0xffff_ffff {{\n            return {code};\n        }}\n        return e;\n"),
+    };
     let mut checks = String::new();
     for (k, f) in fields.iter().enumerate() {
         let who = format!("account `{}` ({k})", f.name);
@@ -783,16 +797,19 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             }
             let key = if fields[j].data.is_some() { format!("s.{field}_info.key.as_ptr()") } else { format!("s.{field}.key.as_ptr()") };
             let words = (0..4).map(|i| format!("sol::load_u64(h{k}_{j} + {}) != sol::load_u64(k{k}_{j} + {})", 8 * i, 8 * i)).collect::<Vec<_>>().join(" || ");
+            if f.init {
+                return Err(Error::at(f.pos, format!("`{}`: `#[has_one({field})]` on an `#[init]` account would check data not written yet", f.name)));
+            }
             checks.push_str(&format!(
-                "    let h{k}_{j}: u64 = s.{}.{field}.as_ptr();\n    let k{k}_{j}: u64 = {key};\n    if {words} {{\n        sol::log(\"{who}: its `{field}` isn't account `{field}`\");\n        return {};\n    }}\n",
+                "    let h{k}_{j}: u64 = s.{}.{field}.as_ptr();\n    let k{k}_{j}: u64 = {key};\n    if {words} {{\n        sol::log(\"{who}: its `{field}` isn't account `{field}`\");\n{}    }}\n",
                 f.name,
-                err.as_deref().unwrap_or("2017")
+                fail(err.as_deref(), 2017)
             ));
         }
         for (expr, err) in &f.constraints {
             checks.push_str(&format!(
-                "    if !({expr}) {{\n        sol::log(\"{who}: a constraint doesn't hold\");\n        return {};\n    }}\n",
-                err.as_deref().unwrap_or("2018")
+                "    if !({expr}) {{\n        sol::log(\"{who}: a constraint doesn't hold\");\n{}    }}\n",
+                fail(err.as_deref(), 2018)
             ));
         }
     }
@@ -814,8 +831,37 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         let names: String = slots.iter().map(|(n, _, _)| format!("    let {n} = s.{n};\n")).collect();
         s.push_str(&format!("{vis}fn {name}__check(s: &mut {name}) -> u64 {{\n{names}    let program_id = s.program_id;\n{checks}    0\n}}\n\n"));
     }
-    // After the instruction succeeds: the accounts it closes.
+    // After the instruction succeeds: what a smaller account no longer
+    // needs for rent goes back to the payer (here, after any calls the
+    // instruction made, which a balance moved before would upset), then
+    // the accounts it closes.
     s.push_str(&format!("{vis}fn {name}__finish() -> u64 {{\n"));
+    for (k, f) in fields.iter().enumerate() {
+        let Some((space, payer, _)) = &f.realloc else { continue };
+        let j = index(payer, "`#[realloc(payer = ..)]`")?;
+        s.push_str(&format!(
+            "    let r{k} = sol::load_u64({WALK_TABLE:#x} + {});
+    let p{k} = sol::load_u64({WALK_TABLE:#x} + {});
+    let was{k} = sol::load_u32(r{k} + 4) as u64;
+    let now{k}: u64 = {space};
+    if now{k} < was{k} {{
+        let keep{k} = sol::rent_minimum(now{k});
+        let have{k} = sol::load_u64(r{k} + 72);
+        let mut back{k} = sol::rent_minimum(was{k}) - keep{k};
+        if have{k} < keep{k} + back{k} {{
+            back{k} = 0;
+            if have{k} > keep{k} {{
+                back{k} = have{k} - keep{k};
+            }}
+        }}
+        sol::store_u64(r{k} + 72, have{k} - back{k});
+        sol::store_u64(p{k} + 72, sol::load_u64(p{k} + 72) + back{k});
+    }}
+",
+            16 + 8 * k,
+            16 + 8 * j,
+        ));
+    }
     for (k, f) in fields.iter().enumerate() {
         let Some(to) = &f.close else { continue };
         let j = index(to, "`#[close(to = ..)]`")?;
@@ -1145,6 +1191,45 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
         if let Some((what, pos)) = found {
             return Err(Error::at(pos, what).help("an `#[instruction]` gets its accounts as its first parameter"));
         }
+    }
+    // `#[has_one(f)]`: `f` is 32 bytes. A custom error is an `#[error]`
+    // enum's variant.
+    for st in &iface.structs {
+        for f in &st.fields {
+            for err in f.has_one.iter().map(|h| &h.1).chain(f.constraints.iter().map(|c| &c.1)).flatten() {
+                let mut parts = err.rsplit("::");
+                let (variant, en) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if !iface.error_enums.iter().any(|e| e == en) || !iface.errors.iter().any(|e| e.0 == variant) {
+                    return Err(Error::at(f.pos, format!("`{}`: `{err}` isn't a variant of an `#[error]` enum", f.name)));
+                }
+            }
+            if f.has_one.is_empty() {
+                continue;
+            }
+            let def = data_type(program, st, f).and_then(|full| {
+                program.items.iter().find_map(|i| match i {
+                    crate::ast::Item::Struct(s) if s.name == full => Some(s),
+                    _ => None,
+                })
+            });
+            for (field, _) in &f.has_one {
+                let ok = def.and_then(|d| d.fields.iter().find(|x| x.name == *field)).is_some_and(|x| x.ty == crate::ast::FieldTy::Bytes(32));
+                if !ok {
+                    return Err(Error::at(f.pos, format!("`{}`: `#[has_one({field})]` needs its data's `{field}` to be a key, `[u8; 32]` or `Pubkey`", f.name)));
+                }
+            }
+        }
+    }
+    // Each event its own name, which its discriminator comes from.
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for item in &program.items {
+        let crate::ast::Item::Fn(f) = item else { continue };
+        let Some((full, _)) = f.name.split_once("__emit__") else { continue };
+        let short = full.rsplit("::").next().unwrap_or(full);
+        if let Some((other, _)) = seen.iter().find(|s| s.1 == short && s.0 != full) {
+            return Err(Error::at(f.pos, format!("`{full}` and `{other}` are both events named `{short}`, which would share a discriminator")).help("give one of them another name"));
+        }
+        seen.push((full, short));
     }
     // `emit!(E { .. })` names `E`'s fields, in order.
     let defined: Vec<&str> = program.items.iter().filter_map(|i| match i {

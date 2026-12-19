@@ -32,7 +32,7 @@ struct Deposit {
 fn deposit(a: &Deposit, amount: u64) -> u64 {
     let fee: u16 = 7;
     emit!(Deposited {
-        user: a.user.key.as_ptr(),
+        user: a.user.key,
         amount: amount * 2,
         fee,
         first: amount > 10,
@@ -105,4 +105,29 @@ fn an_event_in_a_module() {
     let root = "use sol::*;\nmod ev;\nfn entrypoint() -> u64 {\n    emit!(ev::Ping { n: 3 });\n    0\n}\n";
     let mut read = |name: &str| name.ends_with("ev.rt").then(|| "#[event]\npub struct Ping { n: u64 }\n".to_string());
     rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Audit: a byte field takes bytes of its length, not any address (which
+/// would log whatever memory follows a shorter buffer); two events of one
+/// name in two modules would share a discriminator.
+#[test]
+fn event_bytes_have_their_length_and_names_are_unique() {
+    let e = rattle_svm::compile(&SRC.replace("user: a.user.key,", "user: a.user.key.as_ptr(),")).err().expect("an address for a key").to_string();
+    assert!(e.contains("&[u8]"), "{e}");
+    // A slice of another length aborts.
+    let short = SRC.replace("user: a.user.key,", "user: b\"short\",");
+    let elf = rattle_svm::compile(&short).unwrap_or_else(|e| panic!("{e}"));
+    let mut svm = LiteSVM::new().with_mainnet_features();
+    let id = Address::new_unique();
+    svm.add_program(id, &elf).unwrap();
+    let user = Keypair::new();
+    svm.airdrop(&user.pubkey(), 1_000_000_000).unwrap();
+    let ix = Instruction { program_id: id, accounts: vec![AccountMeta::new_readonly(user.pubkey(), true)], data: [vec![0u8], 21u64.to_le_bytes().to_vec()].concat() };
+    let tx = Transaction::new(&[&user], Message::new(&[ix], Some(&user.pubkey())), svm.latest_blockhash());
+    let e = svm.send_transaction(tx).unwrap_err();
+    assert!(e.meta.logs.iter().any(|l| l.contains("`user` must be 32 bytes")), "{:#?}", e.meta.logs);
+    let root = "use sol::*;\nmod a;\nmod b;\nfn entrypoint() -> u64 {\n    emit!(a::Ping { n: 3 });\n    emit!(b::Ping { n: 4 });\n    0\n}\n";
+    let mut read = |name: &str| (name.ends_with("a.rt") || name.ends_with("b.rt")).then(|| "#[event]\npub struct Ping { n: u64 }\n".to_string());
+    let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("two events named Ping").to_string();
+    assert!(e.contains("are both events named `Ping`"), "{e}");
 }

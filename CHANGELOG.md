@@ -4,6 +4,27 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Security
+- A custom error for `#[has_one(f, E::X)]` or `#[constraint(c, E::X)]`
+  must be a variant of an `#[error]` enum. Before, a plain enum's first
+  variant (0) made a failed check pass, and a constant of 2^32 or more
+  was read as an address. The generated code also falls back to 2017 or
+  2018 for an error of 0 or past 2^32 - 1.
+- `#[realloc]` gives a shrinking account's rent back after the
+  instruction has returned 0, not while loading, so a system program call
+  during the instruction (a growing `#[realloc]`, an `#[init]` with the
+  same payer, a transfer) no longer fails as unbalanced; and it gives
+  back only rent(old size) - rent(new size), not every lamport above the
+  rent minimum (deposits held in the account stay there).
+- `#[has_one(f)]` needs `f` to be `[u8; 32]` or `Pubkey` (it compares 32
+  bytes, which for a shorter field ran into the fields after it), and is
+  refused on an `#[init]` account, whose data isn't written yet.
+- Two `#[event]`s with one name in different modules, which would share a
+  discriminator, are a compile error.
+- An event's byte field takes a `&[u8]` of its exact length (checked when
+  the program runs); before, any number was taken as an address and as
+  many bytes as the field holds were logged from it.
+
 ### Accounts
 - Events: `#[event] struct E { .. }` and `emit!(E { field: value, .. })`,
   logged with `sol_log_data` as Anchor does: the event's discriminator

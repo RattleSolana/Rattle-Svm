@@ -110,3 +110,26 @@ fn has_one_and_constraints_are_checked_when_compiled() {
     assert!(json.contains(r#""hasOne": ["authority"]"#), "{json}");
     assert!(json.contains(r#""code": 2018, "name": "ConstraintFailed""#), "{json}");
 }
+
+/// Audit: a custom error that isn't an `#[error]` variant could be 0, and
+/// a failed check would then pass; `#[has_one]` compares 32 bytes, so its
+/// field must be a key; on an `#[init]` account it would check nothing.
+#[test]
+fn custom_errors_and_has_one_fields_are_checked() {
+    let plain = SRC.replace("#[error]\nenum VaultError", "enum Plain { A, B }\n\n#[error]\nenum VaultError").replace("#[constraint(vault.amount != 99)]", "#[constraint(vault.amount == 12345, Plain::A)]");
+    let e = rattle_svm::compile(&plain).err().expect("a plain enum's variant as the error").to_string();
+    assert!(e.contains("`Plain::A` isn't a variant of an `#[error]` enum"), "{e}");
+    let e = rattle_svm::compile(&SRC.replace("#[error]\nenum VaultError", "const BIG: u64 = 4294967296;\n\n#[error]\nenum VaultError").replace("#[constraint(vault.amount != 99)]", "#[constraint(vault.amount != 99, BIG)]")).err().expect("a constant as the error").to_string();
+    assert!(e.contains("isn't a variant of an `#[error]` enum") || e.contains("comes an error, such as"), "{e}");
+    // A constant reached by a path, as `limits::BIG`, isn't one either.
+    let root = SRC.replace("#[error]\nenum VaultError", "mod limits;\n\n#[error]\nenum VaultError").replace("#[constraint(vault.amount != 99)]", "#[constraint(vault.amount != 99, limits::BIG)]");
+    let mut read = |name: &str| name.ends_with("limits.rt").then(|| "pub const BIG: u64 = 4294967296;\n".to_string());
+    let e = rattle_svm::compile_files("main.rt", &root, &mut read, rattle_svm::Options::default()).err().expect("a constant past 2^32 as the error").to_string();
+    assert!(e.contains("`limits::BIG` isn't a variant of an `#[error]` enum"), "{e}");
+    let short = SRC.replace("authority: [u8; 32],\n    amount", "authority: [u8; 8],\n    pad: [u8; 24],\n    amount");
+    let e = rattle_svm::compile(&short).err().expect("an 8-byte has_one field").to_string();
+    assert!(e.contains("needs its data's `authority` to be a key"), "{e}");
+    let init = "use sol::*;\n#[repr(C)]\nstruct V { boss: [u8; 32] }\n#[accounts]\nstruct S {\n    #[signer]\n    boss: Account,\n    #[init]\n    #[writable]\n    #[has_one(boss)]\n    #[seeds(\"v\")]\n    v: Account<V>,\n}\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
+    let e = rattle_svm::compile(init).err().expect("has_one on #[init]").to_string();
+    assert!(e.contains("would check data not written yet"), "{e}");
+}
