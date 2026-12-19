@@ -1,8 +1,10 @@
 # Changelog
 
-All notable changes to rattle-svm. Versions follow semantic versioning.
+All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semantic versioning.
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-19
 
 ### Renamed: rattlec
 - The project, crate, library and binary are now **rattlec** (repository
