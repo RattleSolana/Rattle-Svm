@@ -39,6 +39,7 @@ enum Builtin {
     LoadU64,
     StoreU8,
     StoreU64,
+    Slot,
 }
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -50,6 +51,7 @@ fn builtin(name: &str) -> Option<Builtin> {
         "load_u64" => Builtin::LoadU64,
         "store_u8" => Builtin::StoreU8,
         "store_u64" => Builtin::StoreU64,
+        "slot" => Builtin::Slot,
         _ => return None,
     })
 }
@@ -130,7 +132,7 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
                     }
                     let last = path.last().cloned().unwrap_or_default();
                     if last == "*" {
-                        for name in ["log", "log_u64", "abort", "load_u8", "load_u64", "store_u8", "store_u64"] {
+                        for name in ["log", "log_u64", "abort", "load_u8", "load_u64", "store_u8", "store_u64", "slot"] {
                             g.imports.insert(name.to_string(), name.to_string());
                         }
                     } else if builtin(&last).is_some() {
@@ -436,7 +438,7 @@ impl Gen {
                 let name = path.last()?;
                 match name.as_str() {
                     "load_u8" if !self.fns.contains_key(name) => Some(Type::U8),
-                    "load_u64" if !self.fns.contains_key(name) => Some(Type::U64),
+                    "load_u64" | "slot" if !self.fns.contains_key(name) => Some(Type::U64),
                     _ => self.fns.get(name).map(|s| s.ret).or(Some(Type::Unit)),
                 }
             }
@@ -864,6 +866,21 @@ impl Gen {
                 let (opc, ty) = if matches!(b, Builtin::LoadU8) { (sbpf::LDXB, Type::U8) } else { (sbpf::LDXDW, Type::U64) };
                 self.emit(opc, R0, R0, 0, 0);
                 return Ok(ty);
+            }
+            Builtin::Slot => {
+                // The clock sysvar is 40 bytes; its first word is the slot.
+                // Read it into five stack slots, whose lowest address is the
+                // struct's start.
+                if !args.is_empty() {
+                    return Err(Error::at(pos, "`slot` takes no arguments"));
+                }
+                let base = self.alloc(5, pos)?;
+                self.emit(sbpf::MOV64_X, R1, R10, 0, 0);
+                self.emit(sbpf::ADD64_K, R1, 0, 0, Self::slot_off(base + 4) as i32);
+                self.syscall("sol_get_clock_sysvar");
+                self.load(R0, base + 4);
+                self.next_slot = base;
+                return Ok(Type::U64);
             }
             Builtin::StoreU8 | Builtin::StoreU64 => {
                 // Writes memory; the VM refuses writes to read-only regions.

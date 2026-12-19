@@ -1910,6 +1910,7 @@ dependencies = [
  "rattle-svm",
  "solana-account",
  "solana-address 2.8.0",
+ "solana-clock 3.2.1",
  "solana-instruction 3.5.1",
  "solana-keypair",
  "solana-message",

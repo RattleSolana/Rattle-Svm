@@ -300,3 +300,20 @@ mod amm {
         assert!(send(&mut q, 0, 1, 1).unwrap_err().0.contains("Custom(2)"), "not owned");
     }
 }
+
+#[test]
+fn reads_the_clock() {
+    let program = example("clock");
+    let mut svm = LiteSVM::new().with_mainnet_features();
+    let mut clock = svm.get_sysvar::<solana_clock::Clock>();
+    clock.slot = 123_456;
+    svm.set_sysvar(&clock);
+    let id = Address::new_unique();
+    svm.add_program(id, &program).unwrap();
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+    let ix = Instruction { program_id: id, accounts: vec![], data: vec![] };
+    let tx = Transaction::new(&[&payer], Message::new(&[ix], Some(&payer.pubkey())), svm.latest_blockhash());
+    let logs = svm.send_transaction(tx).map(|m| m.logs).map_err(|e| e.meta.logs).unwrap();
+    assert!(logs.iter().any(|l| l == "Program log: 0x1e240, 0x0, 0x0, 0x0, 0x0"), "{logs:#?}");
+}
