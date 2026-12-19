@@ -298,8 +298,9 @@ directory, so a program never carries where it was built.
 | `&[u8]` | 2 | a byte slice: an address and a length |
 | `&S`, `&mut S` | 1 | a reference to a [struct](#structs) `S` in memory: its address |
 | `()` | 0 | no value |
+| `(A, B, ..)` | up to 4 | a [tuple](#tuples) of integers, `bool`s and struct references |
 
-There are no tuples or
+There are no
 references other than `&str`, `&[u8]` and references to structs yet. `T::MAX` and `T::MIN` give an integer type's
 limits.
 
@@ -428,6 +429,57 @@ other memory are [struct](#structs) fields.
 fn entrypoint() -> u64 {
     let a = [1u64, 2, 3];
     let b = a;
+    0
+}
+```
+
+There are no references to arrays or slices of structs (`&[S; N]`,
+`&[S]`): the error says to reach element `i` as
+`S::at(base + i * S::SIZE)`.
+
+### Tuples
+
+A function can return a tuple of integers, `bool`s and struct references,
+up to 4 words in all (a 128-bit integer takes 2); it comes back in
+registers r0 to r3, so nothing goes through memory. `let (a, mut b, _) =
+f();` takes it apart, `_` skipping an element; `let t = f();` keeps it
+whole, and `t.0`, `t.1` read its elements, as does `f().1`. A tuple is
+written `(a, b)`, as a function's result or a `let`'s value.
+
+```rust
+use sol::log_u64;
+
+fn div_rem(a: u64, b: u64) -> (u64, u64) {
+    if b == 0 {
+        return (0, 0);
+    }
+    (a / b, a % b)
+}
+
+fn checked(x: u64) -> (u128, bool) {
+    ((x as u128) * 1_000_000_007, x > 10)
+}
+
+fn entrypoint() -> u64 {
+    let (q, r) = div_rem(17, 5);
+    let (mut big, ok) = checked(12);
+    big += 1;
+    let t = div_rem(100, 7);
+    log_u64(q, r, big as u64, ok as u64, t.0 + t.1);
+    0
+}
+```
+
+A tuple can't be a parameter or a struct field; pass or store its
+elements.
+
+```rust,compile_fail
+// error: a tuple can't be a parameter
+fn sum(t: (u64, u64)) -> u64 {
+    t.0 + t.1
+}
+
+fn entrypoint() -> u64 {
     0
 }
 ```
@@ -1155,7 +1207,7 @@ Each of these is refused with an error that says so:
 | `for` over anything but a range | `` `for` loops go over a range, `a..b` or `a..=b` `` |
 | enum variants with data | `` enum variants with data aren't supported yet `` |
 | `impl`, traits, generics, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
-| tuples, struct values, arrays as values | `` tuples aren't supported yet ``, `` struct values .. ``, `` `a` is an array .. `` |
+| tuple parameters, struct values, arrays as values | `` a tuple can't be a parameter ``, `` struct values .. ``, `` `a` is an array .. `` |
 | `if let`, `while let`, `?`, loop labels | `` `if let` isn't supported yet `` and the like |
 | `type`, `static`, `unsafe` | `` type aliases aren't supported yet `` and the like |
 | macros such as `println!` | ``macro `println!` is not supported`` |
@@ -1184,6 +1236,6 @@ fn entrypoint() -> u64 {
 
 Also not supported yet: structs by value (a field can hold a
 reference to one), enum variants with data, arrays of other than integers
-and `bool`s or passed as values, tuples, closures, traits, generics, `pub(crate)` and other restricted
+and `bool`s or passed as values, tuples as parameters or fields, closures, traits, generics, `pub(crate)` and other restricted
 visibility, re-exports with `pub use`, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

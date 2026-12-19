@@ -537,7 +537,7 @@ impl Resolver<'_> {
                 }
             }
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) => self.expr(x)?,
-            ExprKind::Array(v) => {
+            ExprKind::Array(v) | ExprKind::Tuple(v) => {
                 for a in v {
                     self.expr(a)?;
                 }

@@ -380,7 +380,7 @@ fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit_expr(a, f);
             visit_expr(b, f);
         }
-        ExprKind::Call(_, args) | ExprKind::Array(args) => args.iter().for_each(|a| visit_expr(a, f)),
+        ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().for_each(|a| visit_expr(a, f)),
         ExprKind::Repeat(a, b) => {
             visit_expr(a, f);
             visit_expr(b, f);
@@ -588,22 +588,17 @@ impl Gen {
         self.emit(sbpf::LDXDW, reg, R10, Self::slot_off(slot), 0);
     }
 
-    /// Stores the value in r0 (and r1) into slots starting at `slot`.
+    /// Stores the value in r0 (and r1 .. r3, for a wide one or a tuple)
+    /// into slots starting at `slot`.
     fn store_value(&mut self, slot: usize, ty: Type) {
-        if ty.words() >= 1 {
-            self.store(slot, R0);
-        }
-        if ty.words() == 2 {
-            self.store(slot + 1, R1);
+        for w in 0..ty.words() {
+            self.store(slot + w, R0 + w as Reg);
         }
     }
 
     fn load_value(&mut self, slot: usize, ty: Type) {
-        if ty.words() >= 1 {
-            self.load(R0, slot);
-        }
-        if ty.words() == 2 {
-            self.load(R1, slot + 1);
+        for w in 0..ty.words() {
+            self.load(R0 + w as Reg, slot + w);
         }
     }
 
@@ -619,7 +614,7 @@ impl Gen {
         if words > MAX_ARG_WORDS {
             return Err(Error::at(f.pos, format!("a function can take at most {MAX_ARG_WORDS} words of arguments")));
         }
-        if f.ret.words() > 1 && !f.ret.is_wide() {
+        if f.ret.words() > 1 && !f.ret.is_wide() && !matches!(f.ret, Type::Tuple(_)) {
             return Err(Error::at(f.pos, format!("returning `{}` is not supported yet", f.ret.name())));
         }
         // Spill the arguments from r1..r5 into their slots. Past five words,
@@ -717,7 +712,14 @@ impl Gen {
             ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
             ExprKind::Field(base, name) => {
                 let t = self.type_of(base)?;
+                if let Type::Tuple(_) = t {
+                    return t.element(name.parse().ok()?).map(|e| e.0);
+                }
                 self.field_of(t, name, Pos::default()).ok().map(|(_, f)| f.value_type())
+            }
+            ExprKind::Tuple(elems) => {
+                let ts: Option<Vec<Type>> = elems.iter().map(|e| self.type_of(e)).collect();
+                ts.map(Type::tuple)
             }
             ExprKind::Unary(_, x) => self.type_of(x),
             ExprKind::Binary(op, l, r) => {
@@ -818,6 +820,56 @@ impl Gen {
             ExprKind::Assign(place, op, value) => self.assign(place, *op, value, pos),
             ExprKind::Call(path, args) => self.call(path, args, pos),
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
+            ExprKind::Field(base, name) if matches!(self.type_of(base), Some(Type::Tuple(_))) => {
+                // A tuple's element: from its local's slots, or from the
+                // registers the tuple arrives in.
+                let bt = self.type_of(base).unwrap();
+                let i: usize = name.parse().map_err(|_| Error::at(pos, format!("a tuple's elements are `.0`, `.1` and so on, not `.{name}`")))?;
+                let (et, off) = bt.element(i).ok_or_else(|| Error::at(pos, format!("`{}` has no element {i}", bt.name())))?;
+                if let ExprKind::Path(p) = &base.kind {
+                    if let Some(l) = self.lookup(&p[0]).cloned() {
+                        self.load_value(l.slot + off, et);
+                        return Ok(et);
+                    }
+                }
+                self.expr(base, None)?;
+                for w in 0..et.words() {
+                    if off > 0 {
+                        self.emit(sbpf::MOV64_X, R0 + w as Reg, R0 + (off + w) as Reg, 0, 0);
+                    }
+                }
+                Ok(et)
+            }
+            ExprKind::Tuple(elems) => {
+                let want = match expected {
+                    Some(Type::Tuple(ts)) if ts.len() == elems.len() => Some(ts),
+                    _ => None,
+                };
+                let start = self.next_slot;
+                let mut parts = Vec::new();
+                for (i, e) in elems.iter().enumerate() {
+                    let t = self.expr(e, want.map(|w| w[i]))?;
+                    if !(t.is_int() || matches!(t, Type::Bool | Type::Struct(..))) {
+                        return Err(Error::at(e.pos, format!("a tuple holds integers, `bool`s and struct references, not `{}`", t.name())));
+                    }
+                    let slot = self.alloc(t.words(), e.pos)?;
+                    self.store_value(slot, t);
+                    parts.push((t, slot));
+                }
+                let t = Type::tuple(parts.iter().map(|p| p.0).collect());
+                if t.words() > 4 {
+                    return Err(Error::at(pos, format!("`{}` is more than 4 words", t.name())));
+                }
+                let mut w = 0;
+                for (pt, slot) in parts {
+                    for k in 0..pt.words() {
+                        self.load(R0 + w as Reg, slot + k);
+                        w += 1;
+                    }
+                }
+                self.next_slot = start;
+                Ok(t)
+            }
             ExprKind::Field(base, name) => self.read_field(base, name, pos),
             ExprKind::Array(_) | ExprKind::Repeat(..) => Err(Error::at(pos, "an array value can only start a `let`: `let a = [0u64; 4];`")),
             ExprKind::Index(base, idx) if self.local_array(base).is_some() => {
@@ -2797,7 +2849,7 @@ fn breaks(b: &Block) -> bool {
             ExprKind::Loop(_) | ExprKind::While(..) => false,
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => expr(x),
             ExprKind::Binary(_, l, r) | ExprKind::Assign(l, _, r) | ExprKind::Index(l, r) => expr(l) || expr(r),
-            ExprKind::Call(_, args) | ExprKind::Array(args) => args.iter().any(expr),
+            ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter().any(expr),
             ExprKind::Repeat(x, _) => expr(x),
             ExprKind::MethodCall(recv, _, args) => expr(recv) || args.iter().any(expr),
             ExprKind::If(c, then, els) => expr(c) || breaks(then) || els.as_deref().is_some_and(expr),

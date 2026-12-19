@@ -154,6 +154,8 @@ enum V {
     Mem(u64, u64),
     /// A local array: its elements and their type.
     Array(Vec<V>, Type),
+    /// A tuple's elements.
+    Tuple(Vec<V>),
     Unit,
 }
 
@@ -161,6 +163,7 @@ impl V {
     fn ty(&self) -> Type {
         match self {
             V::Int(_, t) | V::Bytes(_, t) | V::Array(_, t) => *t,
+            V::Tuple(items) => Type::tuple(items.iter().map(V::ty).collect()),
             V::Mem(..) => Type::Bytes,
             V::Bool(_) => Type::Bool,
             V::Unit => Type::Unit,
@@ -324,7 +327,14 @@ impl<'a> Machine<'a> {
                 .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
             ExprKind::Path(p) if p.len() == 2 && self.structs.contains_key(&p[0]) => Some(Type::U64),
             ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
-            ExprKind::Field(base, name) => self.field(self.type_in(base, locals)?, name).map(|f| f.1.value_type()),
+            ExprKind::Field(base, name) => match self.type_in(base, locals)? {
+                t @ Type::Tuple(_) => t.element(name.parse().ok()?).map(|e| e.0),
+                t => self.field(t, name).map(|f| f.1.value_type()),
+            },
+            ExprKind::Tuple(elems) => {
+                let ts: Option<Vec<Type>> = elems.iter().map(|e| self.type_in(e, locals)).collect();
+                ts.map(Type::tuple)
+            }
             ExprKind::Unary(_, x) => self.type_in(x, locals),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
@@ -436,6 +446,22 @@ impl<'a> Machine<'a> {
                 }
             }
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, expected, pos),
+            ExprKind::Tuple(elems) => {
+                let want = match expected {
+                    Some(Type::Tuple(ts)) if ts.len() == elems.len() => Some(ts),
+                    _ => None,
+                };
+                let mut items = Vec::new();
+                for (i, e) in elems.iter().enumerate() {
+                    items.push(self.expr(e, want.map(|w| w[i]))?);
+                }
+                Ok(V::Tuple(items))
+            }
+            ExprKind::Field(base, name) if matches!(self.type_of(base), Some(Type::Tuple(_))) => {
+                let V::Tuple(items) = self.expr(base, None)? else { return unsupported("an element of a non-tuple") };
+                let Some(v) = name.parse::<usize>().ok().and_then(|i| items.get(i).cloned()) else { return unsupported("a missing element") };
+                Ok(v)
+            }
             ExprKind::Field(base, name) => {
                 let b = self.expr(base, None)?;
                 let Some((off, ft)) = self.field(b.ty(), name) else { return unsupported("an unknown field") };

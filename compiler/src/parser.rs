@@ -757,6 +757,9 @@ impl Parser {
             let pname = self.ident()?;
             self.expect_punct(":")?;
             let ty = self.ty()?;
+            if matches!(ty, Type::Tuple(_)) {
+                return Err(Error::at(ppos, format!("`{pname}`: a tuple can't be a parameter")).help("pass its elements"));
+            }
             params.push(Param { name: pname, ty, pos: ppos });
             if !self.eat_punct(",") {
                 self.expect_punct(")")?;
@@ -806,7 +809,12 @@ impl Parser {
             self.expect_punct("]")?;
             let elem = if self.is_enum(&inner) { Some(Type::U64) } else { Type::from_name(&inner).filter(|t| t.is_int() || *t == Type::Bool) };
             let Some(elem) = elem else {
-                return Err(Error::at(pos, format!("`[{inner}; N]` fields are not supported yet: an array holds integers or `bool`s")));
+                let e = Error::at(pos, format!("`[{inner}; N]` fields are not supported yet: an array holds integers or `bool`s"));
+                return Err(if Type::from_name(&inner).is_none() {
+                    e.help(format!("place the `{inner}`s one after another and reach element `i` as `{inner}::at(base + i * {inner}::SIZE)`"))
+                } else {
+                    e
+                });
             };
             let ft = if elem == Type::U8 { FieldTy::Bytes(n as u64) } else { FieldTy::Array(elem, n as u64) };
             if n == 0 || ft.size() > 10240 {
@@ -833,15 +841,48 @@ impl Parser {
     fn ty(&mut self) -> Result<Type, Error> {
         let pos = self.pos();
         if self.eat_punct("(") {
+            if self.eat_punct(")") {
+                return Ok(Type::Unit);
+            }
+            // `(T)` is `T`; `(A, B, ..)` a tuple.
+            let mut types = vec![self.ty()?];
+            while self.eat_punct(",") {
+                if self.is_punct(")") {
+                    break;
+                }
+                types.push(self.ty()?);
+            }
             self.expect_punct(")")?;
-            return Ok(Type::Unit);
+            if types.len() == 1 {
+                return Ok(types[0]);
+            }
+            let t = Type::tuple(types);
+            if t.words() > 4 || matches!(t, Type::Tuple(ts) if ts.iter().any(|e| !(e.is_int() || matches!(e, Type::Bool | Type::Struct(..))))) {
+                return Err(Error::at(pos, format!("`{}`: a tuple holds integers, `bool`s and struct references, at most 4 words (a 128-bit integer takes 2)", t.name())));
+            }
+            return Ok(t);
         }
         if self.eat_punct("&") {
             if self.eat_punct("[") {
                 let inner = self.ident()?;
+                let builtin = Type::from_name(&inner).is_some();
+                if self.is_punct(";") {
+                    // `&[S; N]`: no reference to an array, of structs or
+                    // anything else; say what works instead.
+                    let help = if builtin {
+                        format!("a local array is `let a = [0{inner}; N];`, and one in memory a field `[{inner}; N]` of a struct")
+                    } else {
+                        format!("reach element `i` as `{inner}::at(base + i * {inner}::SIZE)`, or keep the array in a struct field of integers")
+                    };
+                    return Err(Error::at(pos, format!("`&[{inner}; N]`: references to arrays aren't supported")).help(help));
+                }
                 self.expect_punct("]")?;
                 if inner == "u8" {
                     return Ok(Type::Bytes);
+                }
+                if !builtin {
+                    return Err(Error::at(pos, format!("`&[{inner}]`: slices of structs aren't supported"))
+                        .help(format!("reach element `i` as `{inner}::at(base + i * {inner}::SIZE)`")));
                 }
                 return Err(Error::at(pos, format!("`&[{inner}]` is not supported yet; use `&[u8]`")));
             }
@@ -917,6 +958,39 @@ impl Parser {
                 continue;
             }
             if self.eat_punct(";") {
+                continue;
+            }
+            if self.is_ident("let") && matches!(self.peek_at(1), Tok::Punct("(")) {
+                // `let (a, mut b, _) = value;`: the tuple in a hidden
+                // local, then each name its element.
+                let lpos = self.pos();
+                self.bump();
+                self.bump();
+                let mut names = Vec::new();
+                while !self.eat_punct(")") {
+                    let mutable = self.eat_ident("mut");
+                    let name = self.ident()?;
+                    names.push((name, mutable));
+                    if !self.eat_punct(",") {
+                        self.expect_punct(")")?;
+                        break;
+                    }
+                }
+                let ty = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+                self.expect_punct("=")?;
+                let init = self.expr()?;
+                self.expect_punct(";")?;
+                let tmp = format!("__tuple{}", self.matches);
+                self.matches += 1;
+                stmts.push(Stmt::Let { name: tmp.clone(), mutable: false, ty, init, pos: lpos });
+                for (i, (name, mutable)) in names.into_iter().enumerate() {
+                    if name == "_" {
+                        continue;
+                    }
+                    let base = Expr { kind: ExprKind::Path(vec![tmp.clone()]), pos: lpos };
+                    let init = Expr { kind: ExprKind::Field(Box::new(base), i.to_string()), pos: lpos };
+                    stmts.push(Stmt::Let { name, mutable, ty: None, init, pos: lpos });
+                }
                 continue;
             }
             if self.is_ident("let") {
@@ -1142,6 +1216,12 @@ impl Parser {
             first = false;
             let pos = self.pos();
             if self.eat_punct(".") {
+                // `t.0`: a tuple's element.
+                if let Tok::Int(n, None) = self.peek().clone() {
+                    self.bump();
+                    e = Expr { kind: ExprKind::Field(Box::new(e), n.to_string()), pos };
+                    continue;
+                }
                 let name = self.ident()?;
                 e = if self.is_punct("(") {
                     let args = self.args()?;
@@ -1223,7 +1303,18 @@ impl Parser {
                 }
                 let e = self.expr()?;
                 if self.is_punct(",") {
-                    return Err(Error::at(pos, "tuples aren't supported yet").help("use separate variables, or a struct"));
+                    let mut elems = vec![e];
+                    while self.eat_punct(",") {
+                        if self.is_punct(")") {
+                            break;
+                        }
+                        elems.push(self.expr()?);
+                    }
+                    self.expect_punct(")")?;
+                    if elems.len() == 1 {
+                        return Ok(elems.pop().unwrap());
+                    }
+                    return Ok(Expr { kind: ExprKind::Tuple(elems), pos });
                 }
                 self.expect_punct(")")?;
                 Ok(e)

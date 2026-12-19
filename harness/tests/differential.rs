@@ -184,12 +184,21 @@ struct Func {
     ret: Ty,
 }
 
+/// A function returning a tuple: its name, parameters and elements.
+#[derive(Clone)]
+struct TupleFn {
+    name: String,
+    params: Vec<Ty>,
+    elems: Vec<Ty>,
+}
+
 const HEAP: u64 = 0x3_0000_0000;
 
 struct Gen {
     rng: Rng,
     scopes: Vec<Vec<Var>>,
     funcs: Vec<Func>,
+    tuple_fns: Vec<TupleFn>,
     names: usize,
     /// Nesting of loops around the current statement.
     loops: usize,
@@ -271,6 +280,57 @@ impl Gen {
         let a = self.rng.pick(&arrays).clone();
         let idx = self.index(a.len);
         Some(format!("{}[{idx}]", a.name))
+    }
+
+    /// A call of a tuple function, its arguments made up.
+    fn tuple_call(&mut self, f: &TupleFn) -> String {
+        let args: Vec<String> = f.params.clone().iter().map(|&p| self.expr(p, 1, true)).collect();
+        format!("{}({})", f.name, args.join(", "))
+    }
+
+    /// `let (a, mut b, _) = tI(..);`, or the tuple in one local read by
+    /// element.
+    fn let_tuple(&mut self) {
+        let f = self.rng.pick(&self.tuple_fns).clone();
+        let call = self.tuple_call(&f);
+        if self.rng.chance(25) {
+            let t = self.fresh("tup");
+            self.line(&format!("let {t} = {call};"));
+            let k = self.rng.below(f.elems.len() as u64) as usize;
+            let v = self.fresh("v");
+            self.line(&format!("let {v}: {} = {t}.{k};", f.elems[k].name()));
+            self.declare(Var { name: v, ty: f.elems[k], assignable: false, len: 0 });
+            return;
+        }
+        let mut names = Vec::new();
+        let mut vars = Vec::new();
+        for &e in &f.elems {
+            if self.rng.chance(20) {
+                names.push("_".to_string());
+                continue;
+            }
+            let n = self.fresh("v");
+            let m = self.rng.chance(40);
+            names.push(if m { format!("mut {n}") } else { n.clone() });
+            vars.push(Var { name: n, ty: e, assignable: m, len: 0 });
+        }
+        self.line(&format!("let ({}) = {call};", names.join(", ")));
+        for v in vars {
+            self.declare(v);
+        }
+    }
+
+    /// `tI(..).k`: an element of a tuple function's result, of `ty`.
+    fn tuple_element(&mut self, ty: Ty) -> Option<String> {
+        let fs: Vec<TupleFn> = self.tuple_fns.iter().filter(|f| f.elems.contains(&ty)).cloned().collect();
+        if fs.is_empty() {
+            return None;
+        }
+        let f = self.rng.pick(&fs).clone();
+        let ks: Vec<usize> = (0..f.elems.len()).filter(|&k| f.elems[k] == ty).collect();
+        let k = *self.rng.pick(&ks);
+        let call = self.tuple_call(&f);
+        Some(format!("{call}.{k}"))
     }
 
     /// `let arrN = [..];`: a local array of a few integers or `bool`s.
@@ -557,6 +617,11 @@ impl Gen {
                     return e;
                 }
             }
+            if self.rng.chance(8) {
+                if let Some(e) = self.tuple_element(ty) {
+                    return e;
+                }
+            }
             if ty == Ty::U64 && self.rng.chance(5) {
                 if let Some(a) = self.arrays(None).first() {
                     return format!("{}.len()", a.name);
@@ -814,6 +879,11 @@ impl Gen {
                     return e;
                 }
             }
+            if self.rng.chance(8) {
+                if let Some(e) = self.tuple_element(Ty::Bool) {
+                    return e;
+                }
+            }
             return if self.rng.chance(50) { "true".into() } else { "false".into() };
         }
         let d = depth - 1;
@@ -932,6 +1002,7 @@ impl Gen {
                 }
             }
             8 if self.rng.chance(50) => self.let_array(),
+            10 if !self.tuple_fns.is_empty() && self.rng.chance(60) => self.let_tuple(),
             9 if self.rng.chance(50) => self.array_write(),
             8..=10 => self.log(),
             11 => {
@@ -1177,6 +1248,52 @@ impl Gen {
     }
 }
 
+/// `fn tI(..) -> (A, B, ..) { .. }`: two or three elements, at most four
+/// words, sometimes returned early.
+fn tuple_fn(g: &mut Gen, i: u64) {
+    let mut elems = Vec::new();
+    for _ in 0..2 + g.rng.below(2) {
+        let e = g.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::U128, Ty::Bool]);
+        if elems.iter().map(|e: &Ty| e.words()).sum::<usize>() + e.words() <= 4 {
+            elems.push(e);
+        }
+    }
+    if elems.len() < 2 {
+        elems.push(Ty::Bool);
+    }
+    let params: Vec<Ty> = (0..g.rng.below(4)).map(|_| g.some_int(&[Ty::U8, Ty::U32, Ty::U64, Ty::U128, Ty::Bool])).collect();
+    let name = format!("t{i}");
+    g.scopes = vec![Vec::new()];
+    g.ret = Ty::U64;
+    let mut ps = Vec::new();
+    for &p in &params {
+        let n = g.fresh("p");
+        ps.push(format!("{n}: {}", p.name()));
+        g.declare(Var { name: n, ty: p, assignable: false, len: 0 });
+    }
+    let types: Vec<&str> = elems.iter().map(|e| e.name()).collect();
+    g.line(&format!("fn {name}({}) -> ({}) {{", ps.join(", "), types.join(", ")));
+    g.indent += 1;
+    let depth = g.max_depth.min(3);
+    let mut tuple = |g: &mut Gen| {
+        let xs: Vec<String> = elems.clone().iter().map(|&e| g.expr(e, depth, true)).collect();
+        format!("({})", xs.join(", "))
+    };
+    if g.rng.chance(30) {
+        let c = g.bool_expr(2);
+        let early = tuple(g);
+        g.line(&format!("if {c} {{"));
+        g.line(&format!("    return {early};"));
+        g.line("}");
+    }
+    let tail = tuple(g);
+    g.line(&tail);
+    g.indent -= 1;
+    g.line("}");
+    g.out.push('\n');
+    g.tuple_fns.push(TupleFn { name, params, elems });
+}
+
 /// A constant: a literal, a cast of one (which keeps the low bits), or an
 /// earlier constant combined with a literal.
 fn constant(g: &mut Gen) {
@@ -1268,6 +1385,7 @@ fn generate(seed: u64) -> String {
         rng: Rng::new(seed),
         scopes: Vec::new(),
         funcs: Vec::new(),
+        tuple_fns: Vec::new(),
         names: 0,
         loops: 0,
         fuel: 0,
@@ -1382,6 +1500,9 @@ fn generate(seed: u64) -> String {
             g.call_prefix = "helpers::";
         }
         g.in_module = false;
+    }
+    for i in 0..g.rng.below(3) {
+        tuple_fn(&mut g, i);
     }
     let fuel = 4 + g.rng.below(14) as usize;
     g.entry = true;
@@ -1550,6 +1671,9 @@ fn the_generator_covers_its_constructs() {
         "..=255 {",
         "..=127 {",
         "let mut arr",
+        "-> (",
+        "let (",
+        "return (",
         "in 0..arr",
         "] += ",
         ": [i64; ",

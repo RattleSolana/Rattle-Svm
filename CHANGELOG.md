@@ -108,6 +108,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   within the transaction unless its data is zeroed.
 
 ### Compiler
+- Tuples: a function returns up to 4 words of integers, `bool`s and
+  struct references, `-> (u64, bool)`, in registers r0 to r3; `let (a,
+  mut b, _) = f();` takes one apart, and `t.0` or `f().1` reads an
+  element. The interpreter and the differential generator cover them.
+- `&[S; N]` and `&[S]` for a struct `S`, and `[S; N]` fields, are refused
+  with an error that shows `S::at(base + i * S::SIZE)` instead of a parse
+  error.
 - Local fixed arrays: `let a = [0u64; 4];`, `let b = [x, y, z];`, `let c:
   [i64; 3] = ..`, of integers or `bool`s, read and written by
   bounds-checked index (`a[i] += 1`), with `a.len()` for `for i in

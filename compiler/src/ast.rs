@@ -25,6 +25,9 @@ pub enum Type {
     Bytes,
     /// `&S` or `&mut S` (when `true`) for a `struct S`: an address.
     Struct(&'static str, bool),
+    /// `(A, B, ..)`: its elements' words in order, at most 4 in all, as a
+    /// function returns them in r0 to r3.
+    Tuple(&'static [Type]),
 }
 
 impl Type {
@@ -33,8 +36,21 @@ impl Type {
         match self {
             Type::Unit => 0,
             Type::Str | Type::Bytes | Type::U128 | Type::I128 => 2,
+            Type::Tuple(ts) => ts.iter().map(|t| t.words()).sum(),
             _ => 1,
         }
+    }
+
+    /// A tuple of these types.
+    pub fn tuple(types: Vec<Type>) -> Type {
+        Type::Tuple(Box::leak(types.into_boxed_slice()))
+    }
+
+    /// For a tuple, element `i`'s type and the word it starts at.
+    pub fn element(self, i: usize) -> Option<(Type, usize)> {
+        let Type::Tuple(ts) = self else { return None };
+        let t = *ts.get(i)?;
+        Some((t, ts[..i].iter().map(|t| t.words()).sum()))
     }
 
     /// A reference to a struct, `&mut` or not, by its struct's name.
@@ -132,6 +148,7 @@ impl Type {
             Type::Struct(name, mutable) => {
                 Box::leak(format!("&{}{name}", if mutable { "mut " } else { "" }).into_boxed_str())
             }
+            Type::Tuple(ts) => Box::leak(format!("({})", ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")).into_boxed_str()),
         }
     }
 
@@ -400,6 +417,8 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     /// `[value; n]`, `n` a constant expression.
     Repeat(Box<Expr>, Box<Expr>),
+    /// `(a, b, ..)`: a tuple, of two or more elements.
+    Tuple(Vec<Expr>),
     Cast(Box<Expr>, Type),
     If(Box<Expr>, Block, Option<Box<Expr>>),
     While(Box<Expr>, Block),
