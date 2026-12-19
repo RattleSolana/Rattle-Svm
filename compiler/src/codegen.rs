@@ -640,7 +640,9 @@ impl Gen {
         self.jump(sbpf::JA, 0, 0, 0, end);
         self.place(other);
         let t2 = match els {
-            Some(e) => self.expr(e, expected.or(Some(t1)))?,
+            // The `then` branch's type decides the `else` branch's, as in
+            // Rust: `if c { 5u8 } else { 0 }` is a `u8` in any context.
+            Some(e) => self.expr(e, Some(t1).filter(|t| *t != Type::Unit).or(expected))?,
             None => Type::Unit,
         };
         self.place(end);

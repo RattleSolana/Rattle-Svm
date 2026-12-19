@@ -386,7 +386,7 @@ impl<'a> Machine<'a> {
                     match els {
                         Some(e) => {
                             let then_ty = then.tail.as_ref().and_then(|t| self.type_of(t));
-                            self.expr(e, expected.or(then_ty))
+                            self.expr(e, then_ty.filter(|t| *t != Type::Unit).or(expected))
                         }
                         None => Ok(V::Unit),
                     }
