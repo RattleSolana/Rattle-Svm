@@ -79,6 +79,7 @@ the counter are in [`results.json`](results.json) at each commit.
 | Optimizer: stack slots in registers, dead code | 987 | 13,360 |
 | Optimizer: copy and constant propagation, constant folding | 777 | 11,216 |
 | Optimizer: unreachable code, jump chains, jumps to the next instruction | 771 | 10,952 |
+| Optimizer: loads of stack slots just stored, dead stores | 752 | 10,696 |
 
 ## Same behaviour, checked
 

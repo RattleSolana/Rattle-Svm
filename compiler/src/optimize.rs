@@ -16,14 +16,18 @@
 //! 3. **Constant folding**: an operation on known values becomes a load of
 //!    the result, and a conditional jump on known values becomes a jump or
 //!    nothing, so checks that can't fail disappear.
-//! 4. **Dead code**: instructions whose results are never used, moves of a
-//!    register to itself, code no path reaches, jumps to the next
+//! 4. **Stack slots in straight-line code**: a load of a slot just stored
+//!    becomes a move of what was stored.
+//! 5. **Dead code**: instructions whose results are never used, stores to a
+//!    slot nothing reads again (in a function whose frame's address never
+//!    leaves it), moves of a register to itself, code no path reaches, jumps to the next
 //!    instruction; a jump to a jump goes straight to the end of the chain,
 //!    and a jump to an `exit` becomes one.
 //!
-//! Steps 2 to 4 repeat until nothing changes. Nothing here reorders memory
-//! accesses, removes a store, a call, or an instruction that can fail (a
-//! division by a register, a load or store outside the stack).
+//! Steps 2 to 5 repeat until nothing changes. Nothing here reorders memory
+//! accesses, or removes a call, a store other than to a private stack slot,
+//! or an instruction that can fail (a division by a register, a load or
+//! store outside the stack).
 
 use std::collections::HashSet;
 
@@ -300,21 +304,26 @@ enum Val {
     Copy(Reg),
 }
 
-struct State([Val; 11]);
+struct State {
+    regs: [Val; 11],
+    /// Stack slots, by offset from r10, whose contents are known.
+    slots: Vec<(i16, Val)>,
+}
 
 impl State {
     fn new() -> State {
-        State([Val::Unknown; 11])
+        State { regs: [Val::Unknown; 11], slots: Vec::new() }
     }
 
     /// `r` gets a new value: forget it, and every copy of it.
     fn write(&mut self, r: Reg, v: Val) {
-        for x in self.0.iter_mut() {
+        for x in self.regs.iter_mut() {
             if *x == Val::Copy(r) {
                 *x = Val::Unknown;
             }
         }
-        self.0[r as usize] = match v {
+        self.slots.retain(|(_, x)| *x != Val::Copy(r));
+        self.regs[r as usize] = match v {
             Val::Copy(s) if s == r => Val::Unknown,
             v => v,
         };
@@ -322,9 +331,9 @@ impl State {
 
     /// The constant a register holds, if known.
     fn constant(&self, r: Reg) -> Option<u64> {
-        match self.0[r as usize] {
+        match self.regs[r as usize] {
             Val::Const(c) => Some(c),
-            Val::Copy(s) => match self.0[s as usize] {
+            Val::Copy(s) => match self.regs[s as usize] {
                 Val::Const(c) => Some(c),
                 _ => None,
             },
@@ -334,10 +343,24 @@ impl State {
 
     /// The register holding the same value as `r` that has held it longest.
     fn original(&self, r: Reg) -> Reg {
-        match self.0[r as usize] {
+        match self.regs[r as usize] {
             Val::Copy(s) => s,
             _ => r,
         }
+    }
+
+    /// A doubleword store of register `src` to the stack slot at `off`.
+    fn store_slot(&mut self, off: i16, src: Reg) {
+        self.slots.retain(|(o, _)| (o - off).abs() >= 8);
+        let v = match self.constant(src) {
+            Some(c) => Val::Const(c),
+            None => Val::Copy(self.original(src)),
+        };
+        self.slots.push((off, v));
+    }
+
+    fn slot(&self, off: i16) -> Option<Val> {
+        self.slots.iter().find(|(o, _)| *o == off).map(|(_, v)| *v)
     }
 }
 
@@ -482,7 +505,7 @@ impl Optimizer {
                     _ => None,
                 };
                 if let Some(v) = folded {
-                    if st.constant(i.dst) == Some(v) && st.0[i.dst as usize] == Val::Const(v) {
+                    if st.constant(i.dst) == Some(v) && st.regs[i.dst as usize] == Val::Const(v) {
                         n.dead = true;
                         return;
                     }
@@ -493,7 +516,7 @@ impl Optimizer {
                     return;
                 }
                 if op == OP_MOV && is_reg_form(i.opc) {
-                    if i.src == i.dst || st.0[i.dst as usize] == Val::Copy(i.src) {
+                    if i.src == i.dst || st.regs[i.dst as usize] == Val::Copy(i.src) {
                         n.dead = true;
                         return;
                     }
@@ -506,7 +529,7 @@ impl Optimizer {
             }
             _ if i.opc == sbpf::LDDW => {
                 let v = (i.imm as u32 as u64) | ((n.hi.unwrap().imm as u32 as u64) << 32);
-                if st.0[i.dst as usize] == Val::Const(v) {
+                if st.regs[i.dst as usize] == Val::Const(v) {
                     n.dead = true;
                     return;
                 }
@@ -516,6 +539,28 @@ impl Optimizer {
                 st.write(i.dst, Val::Const(v));
             }
             LDX => {
+                // A load of a stack slot whose contents are known.
+                if i.opc == sbpf::LDXDW && i.src == R10 {
+                    match st.slot(i.off) {
+                        Some(Val::Const(c)) => {
+                            let (insn, hi) = load_const(i.dst, c);
+                            n.insn = insn;
+                            n.hi = hi;
+                            st.write(i.dst, Val::Const(c));
+                            return;
+                        }
+                        Some(Val::Copy(r)) => {
+                            if r == i.dst || st.regs[i.dst as usize] == Val::Copy(r) {
+                                n.dead = true;
+                                return;
+                            }
+                            n.insn = Insn::new(sbpf::MOV64_X, i.dst, r, 0, 0);
+                            st.write(i.dst, Val::Copy(r));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 i.src = st.original(i.src);
                 n.insn = i;
                 st.write(i.dst, Val::Unknown);
@@ -524,11 +569,19 @@ impl Optimizer {
                 i.src = st.original(i.src);
                 i.dst = st.original(i.dst);
                 n.insn = i;
+                if i.opc == sbpf::STXDW && i.dst == R10 {
+                    st.store_slot(i.off, i.src);
+                } else {
+                    // It may write anywhere, the stack included.
+                    st.slots.clear();
+                }
             }
             JMP if is_call(&i) => {
                 for r in 0..=5 {
                     st.write(r, Val::Unknown);
                 }
+                // A call may write the stack through a pointer it was given.
+                st.slots.clear();
             }
             JMP if is_cond(&i) => {
                 let op = i.opc & 0xf0;
@@ -627,42 +680,89 @@ impl Optimizer {
 
     // ------------------------------------------------------- dead code
 
-    fn dead_code(&mut self, s: usize, e: usize) -> bool {
-        let len = e - s;
-        let mut live_in = vec![0u16; len + 1];
-        let succs = |opt: &Optimizer, k: usize| -> Vec<usize> {
-            let n = &opt.nodes[k];
-            let mut v = Vec::new();
-            if !is_ja(&n.insn) && !is_exit(&n.insn) && k + 1 < e {
-                v.push(k + 1);
-            }
-            if let Some(t) = n.target {
-                if !is_call(&n.insn) && t >= s && t < e {
-                    v.push(t);
+    /// The stack slots of a function whose frame's address never leaves
+    /// it: r10 appears only as the base of doubleword loads and stores, so
+    /// nothing else, not even a function it calls, can reach its slots.
+    /// `None` if it does leave, or there are too many slots to track.
+    fn private_slots(&self, s: usize, e: usize) -> Option<Vec<i16>> {
+        let mut slots = Vec::new();
+        for n in &self.nodes[s..e] {
+            let i = n.insn;
+            let off = match i.opc {
+                sbpf::LDXDW if i.src == R10 && i.dst != R10 => Some(i.off),
+                sbpf::STXDW if i.dst == R10 && i.src != R10 => Some(i.off),
+                _ if i.src == R10 || i.dst == R10 => return None,
+                _ => None,
+            };
+            if let Some(o) = off {
+                if !slots.contains(&o) {
+                    slots.push(o);
                 }
             }
-            v
-        };
+        }
+        let overlap = slots.iter().any(|a| slots.iter().any(|b| a != b && (a - b).abs() < 8));
+        (!overlap && slots.len() <= 112).then_some(slots)
+    }
+
+    /// Liveness of registers (bits 0..15) and, given `slots`, of those stack
+    /// slots (bits 16..): what is live on entry to each node of s..e.
+    fn liveness(&self, s: usize, e: usize, slots: &[i16]) -> Vec<u128> {
+        let slot_bit = |off: i16| slots.iter().position(|o| *o == off).map(|p| 1u128 << (16 + p)).unwrap_or(0);
+        let mut live_in = vec![0u128; e - s];
         loop {
             let mut changed = false;
             for k in (s..e).rev() {
-                let out: u16 = succs(self, k).iter().fold(0, |acc, &j| acc | live_in[j - s]);
+                let out = self.live_out(k, s, e, &live_in);
                 let n = &self.nodes[k];
-                let li = uses(n) | (out & !defs(n));
+                let i = n.insn;
+                let mut u = uses(n) as u128;
+                let mut d = defs(n) as u128;
+                if i.opc == sbpf::LDXDW && i.src == R10 {
+                    u |= slot_bit(i.off);
+                }
+                if i.opc == sbpf::STXDW && i.dst == R10 {
+                    d |= slot_bit(i.off);
+                }
+                let li = u | (out & !d);
                 if li != live_in[k - s] {
                     live_in[k - s] = li;
                     changed = true;
                 }
             }
             if !changed {
-                break;
+                return live_in;
             }
         }
+    }
+
+    /// What is live after node k: the union over its successors. A frame
+    /// ends at `exit`, so its slots are dead there.
+    fn live_out(&self, k: usize, s: usize, e: usize, live_in: &[u128]) -> u128 {
+        let n = &self.nodes[k];
+        let mut out = 0;
+        if !is_ja(&n.insn) && !is_exit(&n.insn) && k + 1 < e {
+            out |= live_in[k + 1 - s];
+        }
+        if let Some(t) = n.target {
+            if !is_call(&n.insn) && t >= s && t < e {
+                out |= live_in[t - s];
+            }
+        }
+        out
+    }
+
+    fn dead_code(&mut self, s: usize, e: usize) -> bool {
+        let slots = self.private_slots(s, e).unwrap_or_default();
+        let live_in = self.liveness(s, e, &slots);
         let mut changed = false;
         for k in s..e {
-            let out: u16 = succs(self, k).iter().fold(0, |acc, &j| acc | live_in[j - s]);
+            let out = self.live_out(k, s, e, &live_in);
             let n = &self.nodes[k];
-            if removable(n) && defs(n) & out == 0 {
+            let i = n.insn;
+            let dead_store = i.opc == sbpf::STXDW
+                && i.dst == R10
+                && slots.iter().position(|o| *o == i.off).is_some_and(|p| out & (1u128 << (16 + p)) == 0);
+            if dead_store || (removable(n) && (defs(n) as u128) & out == 0) {
                 self.nodes[k].dead = true;
                 changed = true;
             }
