@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rattle Playground: compile Solana programs in your browser</title>
+<script type="importmap">
+{ "imports": {
+  "@solana/web3.js": "https://esm.sh/@solana/web3.js@1.99.0",
+  "buffer": "https://esm.sh/buffer@6.0.3"
+} }
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="mark">◆</span> Rattle Playground <span class="pill">devnet</span></div>
+  <button id="connect" class="btn">Connect wallet</button>
+</header>
+
+<main>
+  <section class="intro">
+    <h1>Write a Solana program. Compile it here.</h1>
+    <p>The <a href="https://github.com/RattleSolana/Rattle-Svm">rattle-svm</a> compiler runs in this page as
+      WebAssembly: it turns Rattle into an sBPF program for Solana without leaving your browser. No Rust,
+      no LLVM, no install, and nothing is sent to a server. Deploy the result to devnet with your wallet, or
+      check that a deployed program is exactly what its source says.</p>
+  </section>
+
+  <section class="workbench">
+    <div class="pane">
+      <div class="toolbar">
+        <select id="example" aria-label="Example">
+          <option value="hello">hello.rt</option>
+          <option value="unlock">unlock.rt</option>
+          <option value="counter">counter.rt</option>
+          <option value="amm">amm.rt</option>
+          <option value="bonding_curve">bonding_curve.rt</option>
+        </select>
+        <span class="spacer"></span>
+        <button id="compile" class="btn primary small">Compile <kbd>⌘↵</kbd></button>
+      </div>
+      <textarea id="source" spellcheck="false" aria-label="Rattle source"></textarea>
+    </div>
+    <div class="pane">
+      <div class="toolbar">
+        <span id="status" class="status">Loading the compiler…</span>
+        <span class="spacer"></span>
+        <button id="download" class="btn small" disabled>Download .so</button>
+      </div>
+      <pre id="asm" class="asm" aria-label="sBPF listing"></pre>
+    </div>
+  </section>
+
+  <section class="cards">
+    <div class="card">
+      <h2>Deploy to devnet</h2>
+      <p class="muted">Deploys the compiled program with the upgradeable loader: one transaction for the
+        buffer, one per 900 bytes, and one to deploy. Your wallet signs them all at once.</p>
+      <button id="deploy" class="btn primary" disabled>Deploy</button>
+      <p id="deploy-status" class="result"></p>
+    </div>
+    <div class="card">
+      <h2>Verify a program</h2>
+      <p class="muted">Fetches a program's bytes from devnet, compiles the source in the editor, and compares
+        them. Try one of ours:
+        <button class="link" data-verify="unlock" data-address="7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8">unlock</button>,
+        <button class="link" data-verify="counter" data-address="5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7">counter</button>,
+        <button class="link" data-verify="amm" data-address="9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7">amm</button>,
+        <button class="link" data-verify="bonding_curve" data-address="DBKYSX2aKV9EXcuYaGiW6xnzzpAiuGwQcyT8dUF4hRre">bonding curve</button>.</p>
+      <div class="row">
+        <input id="address" placeholder="Program address" autocomplete="off" spellcheck="false">
+        <button id="verify" class="btn">Verify</button>
+      </div>
+      <p id="verify-status" class="result"></p>
+    </div>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
