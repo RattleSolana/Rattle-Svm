@@ -947,6 +947,8 @@ fn a_constant_stack_address_is_refused() {
         let e = rattlec::compile(src).map(|_| ()).expect_err(src).render();
         assert!(e.contains("is in the stack"), "{src}\n---\n{e}");
     }
-    // The heap and the input are fine.
+    // The heap and the input are fine, and so is an address past the
+    // stack's frames, where nothing is mapped (it faults when run).
     rattlec::compile("use sol::*;\nfn entrypoint() -> u64 { store_u64(0x3_0000_0000, 1); load_u64(0x4_0000_0000) }").unwrap();
+    rattlec::compile("use sol::*;\nfn entrypoint() -> u64 { store_u128(0x2_a737_ea27, 1); 0 }").unwrap();
 }

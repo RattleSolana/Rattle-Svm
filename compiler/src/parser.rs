@@ -115,8 +115,10 @@ fn internal_calls(items: &[Item], made_at: &[Pos]) -> Option<Error> {
 /// stores it may drop (LANGUAGE.md, the memory map). A constant made of
 /// literals, `+`, `-`, casts and `const`s; generated code is exempt.
 fn stack_addresses(items: &[Item], made_at: &[Pos]) -> Option<Error> {
+    // The stack: 64 frames of 4 KiB from 0x2_0000_0000. Past them nothing
+    // is mapped, and an access faults like any other.
     const FROM: u128 = 0x2_0000_0000;
-    const TO: u128 = 0x3_0000_0000;
+    const TO: u128 = 0x2_0004_0000;
     fn consts(items: &[Item], out: &mut std::collections::HashMap<String, Expr>) {
         for item in items {
             match item {
@@ -159,7 +161,7 @@ fn stack_addresses(items: &[Item], made_at: &[Pos]) -> Option<Error> {
         for a in args {
             if let Some(v) = constant(a, &named, 0).filter(|v| (FROM..TO).contains(v)) {
                 found = Some(
-                    Error::at(a.pos, format!("`{name}` is given {v:#x}, which is in the stack (0x2_0000_0000 up to 0x3_0000_0000), the compiler's own"))
+                    Error::at(a.pos, format!("`{name}` is given {v:#x}, which is in the stack (0x2_0000_0000 up to 0x2_0004_0000), the compiler's own"))
                         .help("keep data in a local, the heap (from 0x3_0000_0000) or account data"),
                 );
                 return;
