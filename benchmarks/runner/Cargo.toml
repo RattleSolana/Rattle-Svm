@@ -1,0 +1,20 @@
+[package]
+name = "rattle-svm-benchmarks"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Measures programs built by rattle-svm, Anchor and Rust in Solana's VM"
+
+[dependencies]
+rattle-svm = { path = "../../compiler" }
+litesvm = "0.18.4"
+solana-keypair = "3"
+solana-message = "4"
+solana-signer = "3"
+solana-instruction = "3"
+solana-transaction = "4"
+solana-address = "2"
+solana-account = "4"
+sha2 = "0.10"
+
+[workspace]
