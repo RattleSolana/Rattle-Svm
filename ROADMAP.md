@@ -28,8 +28,9 @@ of work from here. Each step lands with tests, in small commits.
 
 ## Next
 
-6. **Structs and typed accounts.** Fixed-layout `struct`s, so programs read
-   account fields by name instead of by offset.
+6. **Structs and typed accounts.** Done: `#[repr(C)]` structs over account
+   data, read and written by field name (`S::at`, `S::SIZE`);
+   `examples/counter.rt` uses them.
 7. **Modules.** `mod` and `use` across files, so shared code such as the
    cross-program-call helpers becomes a library.
 8. **Better errors.** The offending source line with the error underlined,

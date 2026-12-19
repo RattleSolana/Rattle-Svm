@@ -157,10 +157,11 @@ of the program with the same name as a builtin takes precedence.
 | `bool` | 1 | `true`, `false` |
 | `&str` | 2 | a UTF-8 string: an address and a length |
 | `&[u8]` | 2 | a byte slice: an address and a length |
+| `&S`, `&mut S` | 1 | a reference to a [struct](#structs) `S` in memory: its address |
 | `()` | 0 | no value |
 
-There are no signed integers, structs, arrays, tuples or references other
-than `&str` and `&[u8]` yet. `T::MAX` and `T::MIN` give an integer type's
+There are no signed integers, arrays (outside struct fields), tuples or
+references other than `&str`, `&[u8]` and references to structs yet. `T::MAX` and `T::MIN` give an integer type's
 limits.
 
 A `u128` supports every integer operator, comparison, cast and method, with
@@ -199,6 +200,93 @@ fn entrypoint() -> u64 {
     let greeting: &str = "hi";
     log(greeting);
     if first_byte(b"Rattle") == 'R' as u8 && greeting.len() == 2 { 0 } else { 1 }
+}
+```
+
+## Structs
+
+A `struct` describes bytes in memory, such as an account's data, so a
+program reads and writes them by field name instead of by offset:
+
+```rust
+use sol::log_u64;
+
+#[repr(C)]
+struct Vault {
+    owner: [u8; 32],
+    balance: u64,
+    bump: u8,
+    open: bool,
+}
+
+const HEAP: u64 = 0x3_0000_0000;
+
+fn deposit(vault: &mut Vault, amount: u64) {
+    vault.balance += amount;
+}
+
+fn entrypoint() -> u64 {
+    let vault = Vault::at(HEAP);
+    vault.open = true;
+    deposit(vault, 5);
+    log_u64(vault.balance, vault.owner.len(), Vault::SIZE, 0, 0);
+    if vault.open && vault.owner[0] == 0 { 0 } else { 1 }
+}
+```
+
+- Fields are integers, `bool` or `[u8; N]`.
+- `S::at(address)` is a `&mut S` over the bytes at `address`, and
+  `S::SIZE` is the struct's size in bytes. rattle-svm provides both for every
+  struct; in Rust they'd be a small `impl` with an `unsafe` cast. Nothing
+  checks that the bytes are there: check an account's `data_len` against
+  `S::SIZE` first. The VM refuses a load or store outside memory the
+  program may reach.
+- `r.field` reads a field and `r.field = value` (or `+=` and the like)
+  writes one, through a `&mut S`. A `&mut S` can be passed where a `&S` is
+  expected; writing through a `&S` is an error.
+- A `[u8; N]` field reads as a `&[u8]` of length N over the struct's bytes,
+  not a copy: index it, take its `len()` or its `as_ptr()`. Write its bytes
+  with `memcpy` or `store_u8`.
+- A `bool` field reads as `true` for any non-zero byte and is written as 0
+  or 1.
+- A reference casts to its address: `r as u64`.
+
+**Layout** is that of `#[repr(C)]` on sBPF: fields in order, each at the
+next offset that is a multiple of its alignment, and the size rounded up to
+the largest alignment. A field's alignment is its size, at most 8 (so a
+`u128` aligns to 8, as on sBPF); a `[u8; N]` or `bool` aligns to 1.
+`#[repr(C, packed)]` leaves no padding. Without a `repr` attribute
+rattle-svm uses the `#[repr(C)]` layout; write it, since Rust would
+otherwise be free to reorder the fields. Solana's own account header has
+exactly this layout, as [`examples/counter.rt`](../examples/counter.rt)
+shows.
+
+```rust,compile_fail
+// error: writing a field needs a `&mut Counter`
+#[repr(C)]
+struct Counter {
+    count: u64,
+}
+
+fn bump(counter: &Counter) {
+    counter.count += 1;
+}
+
+fn entrypoint() -> u64 {
+    0
+}
+```
+
+```rust,compile_fail
+// error: `Counter` has no field `total`
+#[repr(C)]
+struct Counter {
+    count: u64,
+}
+
+fn entrypoint() -> u64 {
+    let c = Counter::at(0x3_0000_0000);
+    c.total
 }
 ```
 
@@ -534,6 +622,7 @@ fn entrypoint() -> u64 {
 }
 ```
 
-Also not supported yet: signed integers, structs, enums, arrays,
+Also not supported yet: signed integers, structs by value or inside
+structs, enums, arrays outside struct fields,
 tuples, closures, traits, generics, modules across files, and `unsafe`.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

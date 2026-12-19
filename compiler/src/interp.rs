@@ -63,6 +63,7 @@ pub fn run(program: &Program, config: Config) -> Outcome {
     let mut m = Machine {
         fns: HashMap::new(),
         consts: HashMap::new(),
+        structs: HashMap::new(),
         imports: HashMap::new(),
         scopes: Vec::new(),
         ret: Type::Unit,
@@ -83,6 +84,9 @@ pub fn run(program: &Program, config: Config) -> Outcome {
                 m.fns.insert(f.name.clone(), f);
             }
             Item::Const(_) => {}
+            Item::Struct(st) => {
+                m.structs.insert(st.name.clone(), st.layout());
+            }
             Item::Use(paths, _) => {
                 for path in paths {
                     let last = path.last().cloned().unwrap_or_default();
@@ -139,6 +143,8 @@ enum V {
     Int(u128, Type),
     Bool(bool),
     Bytes(Vec<u8>, Type),
+    /// A `&[u8]` over memory: an address and a length (an array field).
+    Mem(u64, u64),
     Unit,
 }
 
@@ -146,6 +152,7 @@ impl V {
     fn ty(&self) -> Type {
         match self {
             V::Int(_, t) | V::Bytes(_, t) => *t,
+            V::Mem(..) => Type::Bytes,
             V::Bool(_) => Type::Bool,
             V::Unit => Type::Unit,
         }
@@ -191,6 +198,7 @@ fn mask(ty: Type) -> u128 {
 struct Machine<'a> {
     fns: HashMap<String, &'a FnDef>,
     consts: HashMap<String, (u128, Type)>,
+    structs: HashMap<String, Layout>,
     imports: HashMap<String, ()>,
     /// Each scope: a name's value and whether it's `mut`.
     scopes: Vec<HashMap<String, (V, bool)>>,
@@ -306,7 +314,9 @@ impl<'a> Machine<'a> {
                 .map(|(_, t)| *t)
                 .or_else(|| self.lookup(&p[0]).map(|(v, _)| v.ty()))
                 .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
+            ExprKind::Path(p) if p.len() == 2 && self.structs.contains_key(&p[0]) => Some(Type::U64),
             ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
+            ExprKind::Field(base, name) => self.field(self.type_in(base, locals)?, name).map(|f| f.1.value_type()),
             ExprKind::Unary(_, x) => self.type_in(x, locals),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
@@ -318,6 +328,9 @@ impl<'a> Machine<'a> {
                 }
             }
             ExprKind::Assign(..) => Some(Type::Unit),
+            ExprKind::Call(path, _) if path.len() == 2 && self.structs.contains_key(&path[0]) => {
+                Some(Type::struct_ref(&path[0], true))
+            }
             ExprKind::Call(path, _) => {
                 let name = path.last()?;
                 if let Some(f) = self.fns.get(name) {
@@ -371,6 +384,11 @@ impl<'a> Machine<'a> {
                 if let Some((v, ty)) = Type::assoc_const(path) {
                     return Ok(V::Int(v, ty));
                 }
+                if let (2, Some(layout)) = (path.len(), self.structs.get(&path[0])) {
+                    if path[1] == "SIZE" {
+                        return Ok(V::Int(layout.size as u128, Type::U64));
+                    }
+                }
                 unsupported(format!("unknown name `{}`", path.join("::")))
             }
             ExprKind::Unary(op, x) => {
@@ -382,6 +400,37 @@ impl<'a> Machine<'a> {
                 }
             }
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, expected, pos),
+            ExprKind::Field(base, name) => {
+                let b = self.expr(base, None)?;
+                let Some((off, ft)) = self.field(b.ty(), name) else { return unsupported("an unknown field") };
+                let at = b.word().wrapping_add(off);
+                match ft {
+                    FieldTy::Bytes(n) => Ok(V::Mem(at, n)),
+                    FieldTy::Scalar(Type::Bool) => Ok(V::Bool(self.read(at, 1)?[0] != 0)),
+                    FieldTy::Scalar(t) => {
+                        let bytes = self.read(at, t.bits() as u64 / 8)?;
+                        let v = bytes.iter().rev().fold(0u128, |acc, b| acc << 8 | *b as u128);
+                        Ok(V::Int(v, t))
+                    }
+                }
+            }
+            ExprKind::Assign(place, op, value) if matches!(place.kind, ExprKind::Field(..)) => {
+                let ExprKind::Field(base, name) = &place.kind else { unreachable!() };
+                let bt = self.type_of(base).unwrap_or(Type::Unit);
+                let Some((off, FieldTy::Scalar(vt))) = self.field(bt, name) else { return unsupported("an unknown field") };
+                let new = match op {
+                    None => self.expr(value, Some(vt))?,
+                    Some(op) => {
+                        let combined = Expr { kind: ExprKind::Binary(*op, place.clone(), value.clone()), pos };
+                        self.expr(&combined, Some(vt))?
+                    }
+                };
+                let at = self.expr(base, None)?.word().wrapping_add(off);
+                let size = if vt == Type::Bool { 1 } else { vt.bits() as usize / 8 };
+                let bytes: Vec<u8> = (0..size).map(|i| (new.int() >> (8 * i)) as u8).collect();
+                self.write(at, &bytes)?;
+                Ok(V::Unit)
+            }
             ExprKind::Assign(place, op, value) => {
                 let ExprKind::Path(path) = &place.kind else { return unsupported("assignment to a non-variable") };
                 let Some((old, _)) = self.lookup(&path[0]).cloned() else { return unsupported("unknown variable") };
@@ -405,6 +454,12 @@ impl<'a> Machine<'a> {
             ExprKind::Index(base, idx) => {
                 let b = self.expr(base, None)?;
                 let i = self.expr(idx, Some(Type::U64))?.word();
+                if let V::Mem(at, len) = b {
+                    if i >= len {
+                        return Err(self.panic(pos, "index out of bounds"));
+                    }
+                    return Ok(V::Int(self.read(at + i, 1)?[0] as u128, Type::U8));
+                }
                 let V::Bytes(bytes, _) = b else { return unsupported("indexing a non-slice") };
                 match bytes.get(i as usize) {
                     Some(&byte) if i < bytes.len() as u64 => Ok(V::Int(byte as u128, Type::U8)),
@@ -544,7 +599,12 @@ impl<'a> Machine<'a> {
         match name {
             "len" => match self.expr(recv, None)? {
                 V::Bytes(b, _) => Ok(V::Int(b.len() as u128, Type::U64)),
+                V::Mem(_, len) => Ok(V::Int(len as u128, Type::U64)),
                 _ => unsupported("len of a non-slice"),
+            },
+            "as_ptr" => match self.expr(recv, None)? {
+                V::Mem(at, _) => Ok(V::Int(at as u128, Type::U64)),
+                _ => unsupported("the address of a literal"),
             },
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" if args.len() == 1 => {
                 let ty = self.type_of(recv).or_else(|| self.type_of(&args[0])).or(expected).unwrap_or(Type::U64);
@@ -567,6 +627,10 @@ impl<'a> Machine<'a> {
 
     fn call(&mut self, path: &[String], args: &[Expr], _pos: crate::error::Pos) -> R {
         let name = path.last().unwrap();
+        if path.len() == 2 && self.structs.contains_key(&path[0]) && path[1] == "at" {
+            let at = self.expr(&args[0], Some(Type::U64))?.word();
+            return Ok(V::Int(at as u128, Type::struct_ref(&path[0], true)));
+        }
         let builtin = (path.len() == 2 && path[0] == "sol")
             || (path.len() == 1 && self.imports.contains_key(name) && !self.fns.contains_key(name));
         if builtin {
@@ -584,7 +648,11 @@ impl<'a> Machine<'a> {
         let width = |n: &str| -> u32 { n.trim_start_matches("load_u").trim_start_matches("store_u").parse().unwrap_or(64) };
         match name {
             "log" => {
-                let V::Bytes(bytes, _) = self.expr(&args[0], None)? else { return unsupported("log of a non-string") };
+                let bytes = match self.expr(&args[0], None)? {
+                    V::Bytes(bytes, _) => bytes,
+                    V::Mem(at, len) => self.read(at, len)?,
+                    _ => return unsupported("log of a non-string"),
+                };
                 match String::from_utf8(bytes) {
                     Ok(s) => self.logs.push(s),
                     Err(_) => return stop(Stop::Fault("log of invalid UTF-8".into())),
@@ -651,6 +719,12 @@ impl<'a> Machine<'a> {
             }
             other => unsupported(format!("builtin `{other}`")),
         }
+    }
+
+    /// A field's offset and type, for a reference of type `t`.
+    fn field(&self, t: Type, name: &str) -> Option<(u64, FieldTy)> {
+        let Type::Struct(s, _) = t else { return None };
+        self.structs.get(s)?.fields.iter().find(|f| f.0 == name).map(|f| (f.1, f.2))
     }
 
     fn three(&mut self, args: &[Expr]) -> Result<(u64, u64, u64), Flow> {

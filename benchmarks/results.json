@@ -4,7 +4,7 @@
     {"program": "hello", "implementation": "Anchor", "key": "anchor", "size": 50088, "cu": 288, "deploy_lamports": 129422075, "deploy_lamports_cli_2x": 258398675},
     {"program": "hello", "implementation": "Rust (solana-program)", "key": "native", "size": 10552, "cu": 154, "deploy_lamports": 27616875, "deploy_lamports_cli_2x": 54788275},
     {"program": "hello", "implementation": "Rust (pinocchio, no_std)", "key": "pinocchio", "size": 3456, "cu": 107, "deploy_lamports": 9344675, "deploy_lamports_cli_2x": 18243875},
-    {"program": "counter", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 3472, "cu": 327, "deploy_lamports": 9385875, "deploy_lamports_cli_2x": 18326275},
+    {"program": "counter", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 3192, "cu": 322, "deploy_lamports": 8664875, "deploy_lamports_cli_2x": 16884275},
     {"program": "counter", "implementation": "Anchor", "key": "anchor", "size": 83568, "cu": 1510, "deploy_lamports": 215633075, "deploy_lamports_cli_2x": 430820675},
     {"program": "counter", "implementation": "Rust (solana-program)", "key": "native", "size": 11000, "cu": 607, "deploy_lamports": 28770475, "deploy_lamports_cli_2x": 57095475},
     {"program": "counter", "implementation": "Rust (pinocchio, no_std)", "key": "pinocchio", "size": 4832, "cu": 256, "deploy_lamports": 12887875, "deploy_lamports_cli_2x": 25330275},

@@ -4,7 +4,7 @@
 | hello | Anchor | 50088 | 288 | 0.12942 |
 | hello | Rust (solana-program) | 10552 | 154 | 0.02762 |
 | hello | Rust (pinocchio, no_std) | 3456 | 107 | 0.00934 |
-| counter (increment) | Rattle (rattle-svm) | 3472 | 327 | 0.00939 |
+| counter (increment) | Rattle (rattle-svm) | 3192 | 322 | 0.00866 |
 | counter (increment) | Anchor | 83568 | 1510 | 0.21563 |
 | counter (increment) | Rust (solana-program) | 11000 | 607 | 0.02877 |
 | counter (increment) | Rust (pinocchio, no_std) | 4832 | 256 | 0.01289 |

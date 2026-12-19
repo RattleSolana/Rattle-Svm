@@ -4,23 +4,42 @@
 //! Accounts: [0] the counter, writable, owned by this program, at least 8
 //! bytes of data. Instruction data: none. The program checks all of this
 //! before it writes anything; adding past `u64::MAX` aborts.
+//!
+//! The same program as `counter_raw.rt`, with typed accounts: the account's
+//! header in Solana's input and the counter's data are structs, read and
+//! written by field name instead of by offset.
 
-use sol::{log, log_u64, load_u8, load_u64, store_u64};
+use sol::{log, log_u64, load_u64};
 
 const NOT_ONE_ACCOUNT: u64 = 1;
 const NOT_WRITABLE: u64 = 2;
 const NOT_OWNED: u64 = 3;
 const TOO_SMALL: u64 = 4;
 
-/// Solana's input region, for one account that isn't a duplicate:
-/// the account count, then the account's header, key, owner, lamports,
-/// data length, data, 10 KiB of room to grow, padding to 8, and its rent
-/// epoch; then the instruction data's length, the data, and the program id.
-const ACCOUNT: u64 = 8;
-const IS_WRITABLE: u64 = ACCOUNT + 2;
-const OWNER: u64 = ACCOUNT + 40;
-const DATA_LEN: u64 = ACCOUNT + 80;
-const DATA: u64 = ACCOUNT + 88;
+/// An account in Solana's input region, as the runtime lays it out before
+/// the account's data (which follows it directly).
+#[repr(C)]
+struct AccountHeader {
+    /// 0xff when the account isn't a duplicate of an earlier one.
+    duplicate: u8,
+    is_signer: bool,
+    is_writable: bool,
+    executable: bool,
+    original_data_len: u32,
+    key: [u8; 32],
+    owner: [u8; 32],
+    lamports: u64,
+    data_len: u64,
+}
+
+/// The counter account's data.
+#[repr(C)]
+struct Counter {
+    count: u64,
+}
+
+/// After an account's data: 10 KiB of room to grow, padding to 8, and its
+/// rent epoch.
 const GROWTH_ROOM: u64 = 10240;
 
 /// Whether the 32 bytes at `a` and at `b` are equal.
@@ -34,11 +53,11 @@ fn key_eq(a: u64, b: u64) -> bool
         && load_u64(a + 24) == load_u64(b + 24)
 }
 
-/// The address of the program id, which follows the instruction data.
+/// The address of the program id, which follows the instruction data,
+/// which follows the only account.
 #[total]
-fn program_id_at(input: u64) -> u64 {
-    let data_len = load_u64(input + DATA_LEN);
-    let end = input + DATA + data_len + GROWTH_ROOM;
+fn program_id_at(account: &AccountHeader) -> u64 {
+    let end = account as u64 + AccountHeader::SIZE + account.data_len + GROWTH_ROOM;
     let rent_epoch = (end + 7) & !7;
     let ix_len_at = rent_epoch + 8;
     ix_len_at + 8 + load_u64(ix_len_at)
@@ -51,18 +70,19 @@ fn entrypoint(input: u64) -> u64
     if load_u64(input) != 1 {
         return NOT_ONE_ACCOUNT;
     }
-    if load_u8(input + IS_WRITABLE) == 0 {
+    let account = AccountHeader::at(input + 8);
+    if !account.is_writable {
         return NOT_WRITABLE;
     }
-    if !key_eq(input + OWNER, program_id_at(input)) {
+    if !key_eq(account.owner.as_ptr(), program_id_at(account)) {
         return NOT_OWNED;
     }
-    if load_u64(input + DATA_LEN) < 8 {
+    if account.data_len < Counter::SIZE {
         return TOO_SMALL;
     }
-    let count = load_u64(input + DATA) + 1;
-    store_u64(input + DATA, count);
+    let counter = Counter::at(input + 8 + AccountHeader::SIZE);
+    counter.count += 1;
     log("count is now");
-    log_u64(count, 0, 0, 0, 0);
+    log_u64(counter.count, 0, 0, 0, 0);
     0
 }

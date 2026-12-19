@@ -16,6 +16,8 @@ pub enum Type {
     Str,
     /// `&[u8]`: a pointer and a length.
     Bytes,
+    /// `&S` or `&mut S` (when `true`) for a `struct S`: an address.
+    Struct(&'static str, bool),
 }
 
 impl Type {
@@ -26,6 +28,17 @@ impl Type {
             Type::Str | Type::Bytes | Type::U128 => 2,
             _ => 1,
         }
+    }
+
+    /// A reference to a struct, `&mut` or not, by its struct's name.
+    pub fn struct_ref(name: &str, mutable: bool) -> Type {
+        Type::Struct(Box::leak(name.to_string().into_boxed_str()), mutable)
+    }
+
+    /// Whether a value of type `got` can go where a `self` is expected:
+    /// the same type, or a `&mut S` where a `&S` is expected.
+    pub fn accepts(self, got: Type) -> bool {
+        self == got || matches!((self, got), (Type::Struct(a, false), Type::Struct(b, true)) if a == b)
     }
 
     pub fn is_int(self) -> bool {
@@ -65,6 +78,9 @@ impl Type {
             Type::Unit => "()",
             Type::Str => "&str",
             Type::Bytes => "&[u8]",
+            Type::Struct(name, mutable) => {
+                Box::leak(format!("&{}{name}", if mutable { "mut " } else { "" }).into_boxed_str())
+            }
         }
     }
 
@@ -103,6 +119,85 @@ pub enum Item {
     Const(ConstDef),
     /// `use a::b;` or `use a::{b, c};`, as one path per name, with `*` for a glob.
     Use(Vec<Vec<String>>, Pos),
+    Struct(StructDef),
+}
+
+/// `struct Name { field: Type, .. }`, laid out as `#[repr(C)]` or, with
+/// `#[repr(C, packed)]`, without padding.
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub packed: bool,
+    pub pos: Pos,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    pub name: String,
+    pub ty: FieldTy,
+    pub pos: Pos,
+}
+
+/// What a struct field can hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldTy {
+    /// An integer or a `bool`.
+    Scalar(Type),
+    /// `[u8; N]`; reading the field gives a `&[u8]` of length N over it.
+    Bytes(u64),
+}
+
+impl FieldTy {
+    pub fn size(self) -> u64 {
+        match self {
+            FieldTy::Scalar(Type::Bool) => 1,
+            FieldTy::Scalar(t) => t.bits() as u64 / 8,
+            FieldTy::Bytes(n) => n,
+        }
+    }
+
+    /// Alignment as in `#[repr(C)]` on sBPF: a field's size, at most 8.
+    pub fn align(self) -> u64 {
+        match self {
+            FieldTy::Bytes(_) => 1,
+            t => t.size().min(8),
+        }
+    }
+
+    /// The type of the field's value when read.
+    pub fn value_type(self) -> Type {
+        match self {
+            FieldTy::Scalar(t) => t,
+            FieldTy::Bytes(_) => Type::Bytes,
+        }
+    }
+}
+
+/// Where a struct's fields are, and its size.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    /// Each field: name, byte offset, type.
+    pub fields: Vec<(String, u64, FieldTy)>,
+    pub size: u64,
+}
+
+impl StructDef {
+    /// Fields in order, each at the next offset that is a multiple of its
+    /// alignment (1 when packed); the size rounds up to the largest
+    /// alignment.
+    pub fn layout(&self) -> Layout {
+        let mut fields = Vec::new();
+        let (mut at, mut max_align) = (0u64, 1u64);
+        for f in &self.fields {
+            let align = if self.packed { 1 } else { f.ty.align() };
+            at = at.div_ceil(align) * align;
+            fields.push((f.name.clone(), at, f.ty));
+            at += f.ty.size();
+            max_align = max_align.max(align);
+        }
+        Layout { fields, size: at.div_ceil(max_align) * max_align }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +295,8 @@ pub enum ExprKind {
     Assign(Box<Expr>, Option<BinOp>, Box<Expr>),
     Call(Vec<String>, Vec<Expr>),
     MethodCall(Box<Expr>, String, Vec<Expr>),
+    /// `base.field`, for a reference to a struct.
+    Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, Type),
     If(Box<Expr>, Block, Option<Box<Expr>>),

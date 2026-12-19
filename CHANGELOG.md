@@ -34,8 +34,17 @@ the first release is tagged.
   code, jump chains, and peepholes for comparisons and copies. AMM swap
   987 to 697 compute units, counter increment 480 to 327, hello 110 to 105;
   every program smaller.
+- Structs: `#[repr(C)]` (or `#[repr(C, packed)]`) `struct`s of integers,
+  `bool` and `[u8; N]` fields; `S::at(address)` gives a `&mut S` over
+  memory such as an account's data, `S::SIZE` its size; fields read and
+  written by name. `&mut S` passes where `&S` is expected, and writing
+  through a `&S` is an error.
 
 ### Examples
+- `counter.rt` reads Solana's account header and the counter through
+  structs (3,192 bytes and 322 compute units, from 3,472 and 327);
+  `counter_raw.rt` keeps the raw-offset version, and both pass the same
+  tests.
 - `amm.rt` and `bonding_curve.rt` do their `mul_div` with `u128` instead of
   a 64-step division loop: an AMM swap costs 987 compute units, down from
   7,056, with the same results.

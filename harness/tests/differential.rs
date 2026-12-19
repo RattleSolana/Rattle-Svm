@@ -8,7 +8,8 @@
 //! shift too far, comparisons, casts, `wrapping_*`, `min`, `max`, bounded
 //! `while` and `loop`s with `break` and `continue`, calls between functions,
 //! shadowing, byte strings and indexing, heap loads and stores, `u128`
-//! arithmetic, `T::MAX`, and calls with more than five words of arguments.
+//! arithmetic, `T::MAX`, calls with more than five words of arguments, and
+//! structs (packed or not) over the heap, read and written by field.
 //!
 //! `RATTLE_DIFF_CASES` sets how many cases run (500 by default) and
 //! `RATTLE_DIFF_SEED` the first case. A failing case is written to
@@ -76,6 +77,15 @@ enum Ty {
     Bool,
     Str,
     Bytes,
+    /// `&mut S0`, `&mut S1` or `&mut S2`: a reference to a generated struct.
+    Ref(usize),
+}
+
+/// A generated struct's field: an integer or `bool`, or `[u8; N]`.
+#[derive(Clone, Copy)]
+enum Fld {
+    Scalar(Ty),
+    Array(u64),
 }
 
 const INTS: [Ty; 5] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128];
@@ -91,6 +101,7 @@ impl Ty {
             Ty::Bool => "bool",
             Ty::Str => "&str",
             Ty::Bytes => "&[u8]",
+            Ty::Ref(i) => ["&mut S0", "&mut S1", "&mut S2"][i],
         }
     }
 
@@ -161,6 +172,8 @@ struct Gen {
     /// How often, in percent, a literal takes an extreme value. Low values
     /// let most of a program run; high ones reach the overflow checks.
     danger: u64,
+    /// The structs, each a list of fields named f0, f1, ...
+    structs: Vec<Vec<Fld>>,
 }
 
 impl Gen {
@@ -261,7 +274,74 @@ impl Gen {
                 let text = *self.rng.pick(&["", "z", "rattle", "0123456789abcdef"]);
                 if ty == Ty::Str { format!("\"{text}\"") } else { format!("b\"{text}\"") }
             }
+            Ty::Ref(i) => self.struct_ref(i),
             _ => self.int_expr(ty, depth, ctx),
+        }
+    }
+
+    /// A reference to struct `i`: a variable, or `Si::at(address)` in the heap.
+    fn struct_ref(&mut self, i: usize) -> String {
+        let vars = self.vars_of(Ty::Ref(i));
+        if !vars.is_empty() && self.rng.chance(60) {
+            return self.rng.pick(&vars).name.clone();
+        }
+        let off = self.rng.below(9) * 8 + if self.rng.chance(10) { self.rng.below(8) } else { 0 };
+        format!("S{i}::at({HEAP:#x} + {off})")
+    }
+
+    /// A read of a struct field of type `ty`, if some struct has one.
+    fn field_read(&mut self, ty: Ty) -> Option<String> {
+        if self.structs.is_empty() {
+            return None;
+        }
+        let i = self.rng.below(self.structs.len() as u64) as usize;
+        if ty == Ty::U64 && self.rng.chance(10) {
+            return Some(format!("S{i}::SIZE"));
+        }
+        let mut options = Vec::new();
+        for (k, f) in self.structs[i].clone().iter().enumerate() {
+            match *f {
+                Fld::Scalar(t) if t == ty => options.push(format!("f{k}")),
+                Fld::Array(n) if ty == Ty::U8 => {
+                    let idx = if self.rng.chance(85) { self.rng.below(n) } else { n + self.rng.below(2) };
+                    options.push(format!("f{k}[{idx}]"));
+                }
+                Fld::Array(_) if ty == Ty::U64 => options.push(format!("f{k}.len()")),
+                _ => {}
+            }
+        }
+        if options.is_empty() {
+            return None;
+        }
+        let field = self.rng.pick(&options).clone();
+        let base = self.struct_ref(i);
+        Some(format!("{base}.{field}"))
+    }
+
+    /// A write to a struct field, as a statement, if there is a struct.
+    fn field_write(&mut self) -> Option<String> {
+        if self.structs.is_empty() {
+            return None;
+        }
+        let i = self.rng.below(self.structs.len() as u64) as usize;
+        let scalars: Vec<(usize, Ty)> = self.structs[i]
+            .iter()
+            .enumerate()
+            .filter_map(|(k, f)| if let Fld::Scalar(t) = f { Some((k, *t)) } else { None })
+            .collect();
+        if scalars.is_empty() {
+            return None;
+        }
+        let (k, t) = *self.rng.pick(&scalars);
+        let base = self.struct_ref(i);
+        let depth = self.max_depth;
+        if t != Ty::Bool && self.rng.chance(40) {
+            let op = *self.rng.pick(&["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]);
+            let value = self.expr(t, depth, true);
+            Some(format!("{base}.f{k} {op} {value};"))
+        } else {
+            let value = self.expr(t, depth, true);
+            Some(format!("{base}.f{k} = {value};"))
         }
     }
 
@@ -367,6 +447,12 @@ impl Gen {
                 }
             }
             _ => {
+                // A struct's field, half the time when there is one.
+                if self.rng.chance(50) {
+                    if let Some(e) = self.field_read(ty) {
+                        return e;
+                    }
+                }
                 // A heap load, of any width, cast to the type.
                 let w = *self.rng.pick(&INTS);
                 let off = self.rng.below(8) * 8;
@@ -382,6 +468,11 @@ impl Gen {
             let vars = self.vars_of(Ty::Bool);
             if !vars.is_empty() && self.rng.chance(50) {
                 return self.rng.pick(&vars).name.clone();
+            }
+            if self.rng.chance(25) {
+                if let Some(e) = self.field_read(Ty::Bool) {
+                    return e;
+                }
             }
             return if self.rng.chance(50) { "true".into() } else { "false".into() };
         }
@@ -512,6 +603,22 @@ impl Gen {
                 let c = self.bool_expr(2);
                 let what = if self.rng.chance(50) { "break" } else { "continue" };
                 self.line(&format!("if {c} {{ {what}; }}"));
+            }
+            17 if self.rng.chance(50) && !self.structs.is_empty() => {
+                if self.rng.chance(30) {
+                    // A reference in a variable, for later reads and writes.
+                    let i = self.rng.below(self.structs.len() as u64) as usize;
+                    let name = self.fresh("s");
+                    let init = self.struct_ref(i);
+                    if self.rng.chance(50) {
+                        self.line(&format!("let {name}: {} = {init};", Ty::Ref(i).name()));
+                    } else {
+                        self.line(&format!("let {name} = {init};"));
+                    }
+                    self.declare(Var { name, ty: Ty::Ref(i), assignable: false, len: 0 });
+                } else if let Some(w) = self.field_write() {
+                    self.line(&w);
+                }
             }
             17 => {
                 let w = *self.rng.pick(&INTS);
@@ -680,6 +787,7 @@ fn generate(seed: u64) -> String {
         consts: Vec::new(),
         max_depth: 3,
         danger: 0,
+        structs: Vec::new(),
     };
     let _ = writeln!(g.out, "// differential case {seed}");
     g.qualified = g.rng.chance(30);
@@ -699,6 +807,28 @@ fn generate(seed: u64) -> String {
             g.out.push_str("use sol::{store_u8, store_u16, store_u32, store_u64, store_u128};\n\n");
         }
     }
+    // Structs over the heap, which the program also reads and writes raw.
+    for i in 0..g.rng.below(3) {
+        let packed = g.rng.chance(25);
+        let mut fields = Vec::new();
+        let mut text = format!("{}\nstruct S{i} {{\n", if packed { "#[repr(C, packed)]" } else { "#[repr(C)]" });
+        for k in 0..1 + g.rng.below(6) {
+            let f = if g.rng.chance(20) {
+                Fld::Array(1 + g.rng.below(12))
+            } else {
+                Fld::Scalar(*g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]))
+            };
+            let ty = match f {
+                Fld::Scalar(t) => t.name().to_string(),
+                Fld::Array(n) => format!("[u8; {n}]"),
+            };
+            text.push_str(&format!("    f{k}: {ty},\n"));
+            fields.push(f);
+        }
+        text.push_str("}\n\n");
+        g.out.push_str(&text);
+        g.structs.push(fields);
+    }
     let helpers = g.rng.below(4);
     for i in 0..helpers {
         // Up to nine words of parameters; strings and u128s take two.
@@ -707,7 +837,10 @@ fn generate(seed: u64) -> String {
         let mut params = Vec::new();
         let mut words = 0;
         for _ in 0..g.rng.below(9) {
-            let p = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool, Ty::Str, Ty::Bytes]);
+            let mut p = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool, Ty::Str, Ty::Bytes]);
+            if !g.structs.is_empty() && g.rng.chance(15) {
+                p = Ty::Ref(g.rng.below(g.structs.len() as u64) as usize);
+            }
             let w = p.words();
             if words + w <= max_words {
                 params.push(p);

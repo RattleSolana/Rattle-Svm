@@ -152,6 +152,9 @@ impl Parser {
             let text = self.skip_group()?;
             if !inner {
                 let name = text.trim_start_matches('[').trim().split([' ', '(']).next().unwrap_or("");
+                if name == "repr" && text.contains("packed") {
+                    names.push("repr_packed".to_string());
+                }
                 names.push(name.to_string());
             }
         }
@@ -217,7 +220,26 @@ impl Parser {
         if self.eat_ident("fn") {
             return Ok(Some(Item::Fn(self.function(attrs, pos)?)));
         }
-        Err(self.unexpected("`fn`, `const`, `use` or `ghost`"))
+        if self.eat_ident("struct") {
+            let name = self.ident()?;
+            self.expect_punct("{")?;
+            let mut fields = Vec::new();
+            while !self.eat_punct("}") {
+                let fpos = self.pos();
+                self.eat_ident("pub");
+                let fname = self.ident()?;
+                self.expect_punct(":")?;
+                let ty = self.field_ty()?;
+                fields.push(FieldDef { name: fname, ty, pos: fpos });
+                if !self.eat_punct(",") {
+                    self.expect_punct("}")?;
+                    break;
+                }
+            }
+            let packed = attrs.iter().any(|a| a == "repr_packed");
+            return Ok(Some(Item::Struct(StructDef { name, fields, packed, pos })));
+        }
+        Err(self.unexpected("`fn`, `const`, `struct`, `use` or `ghost`"))
     }
 
     fn function(&mut self, attrs: Vec<String>, pos: Pos) -> Result<FnDef, Error> {
@@ -254,6 +276,32 @@ impl Parser {
         Ok(FnDef { name, params, ret, body, attrs, contracts, pos })
     }
 
+    /// A struct field's type: an integer, `bool`, or `[u8; N]`.
+    fn field_ty(&mut self) -> Result<FieldTy, Error> {
+        let pos = self.pos();
+        if self.eat_punct("[") {
+            let inner = self.ident()?;
+            self.expect_punct(";")?;
+            let n = match self.bump().tok {
+                Tok::Int(n, _) => n,
+                _ => return Err(Error::at(pos, "an array field's length must be a number")),
+            };
+            self.expect_punct("]")?;
+            if inner != "u8" {
+                return Err(Error::at(pos, format!("`[{inner}; N]` fields are not supported yet; use `[u8; N]`")));
+            }
+            if n == 0 || n > 10240 {
+                return Err(Error::at(pos, "an array field holds 1 to 10,240 bytes"));
+            }
+            return Ok(FieldTy::Bytes(n as u64));
+        }
+        let name = self.ident()?;
+        match Type::from_name(&name) {
+            Some(t) => Ok(FieldTy::Scalar(t)),
+            None => Err(Error::at(pos, format!("a field can't be a `{name}`: use an integer, `bool` or `[u8; N]`"))),
+        }
+    }
+
     fn ty(&mut self) -> Result<Type, Error> {
         let pos = self.pos();
         if self.eat_punct("(") {
@@ -269,11 +317,16 @@ impl Parser {
                 }
                 return Err(Error::at(pos, format!("`&[{inner}]` is not supported yet; use `&[u8]`")));
             }
+            let mutable = self.eat_ident("mut");
             let inner = self.ident()?;
-            if inner == "str" {
+            if inner == "str" && !mutable {
                 return Ok(Type::Str);
             }
-            return Err(Error::at(pos, format!("`&{inner}` is not supported yet")));
+            if Type::from_name(&inner).is_some() || inner == "str" {
+                return Err(Error::at(pos, format!("`&{inner}` is not supported yet")));
+            }
+            // A reference to a struct; the code generator checks it exists.
+            return Ok(Type::struct_ref(&inner, mutable));
         }
         let name = self.ident()?;
         Type::from_name(&name).ok_or_else(|| Error::at(pos, format!("type `{name}` is not supported yet")))
@@ -431,8 +484,12 @@ impl Parser {
             let pos = self.pos();
             if self.eat_punct(".") {
                 let name = self.ident()?;
-                let args = if self.is_punct("(") { self.args()? } else { Vec::new() };
-                e = Expr { kind: ExprKind::MethodCall(Box::new(e), name, args), pos };
+                e = if self.is_punct("(") {
+                    let args = self.args()?;
+                    Expr { kind: ExprKind::MethodCall(Box::new(e), name, args), pos }
+                } else {
+                    Expr { kind: ExprKind::Field(Box::new(e), name), pos }
+                };
             } else if self.eat_punct("[") {
                 let idx = self.expr()?;
                 self.expect_punct("]")?;

@@ -140,10 +140,28 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
         loops: Vec::new(),
         ret: Type::Unit,
         helpers: Vec::new(),
+        structs: HashMap::new(),
     };
 
     // Constants may use each other in any order, as long as none needs itself.
     g.consts = eval_consts(program)?;
+    for item in &program.items {
+        if let Item::Struct(st) = item {
+            if g.structs.contains_key(&st.name) || Type::from_name(&st.name).is_some() {
+                return Err(Error::at(st.pos, format!("`{}` is defined twice", st.name)));
+            }
+            for (k, f) in st.fields.iter().enumerate() {
+                if st.fields[..k].iter().any(|g| g.name == f.name) {
+                    return Err(Error::at(f.pos, format!("`{}` has two fields named `{}`", st.name, f.name)));
+                }
+            }
+            let layout = st.layout();
+            if layout.size > i16::MAX as u64 - 16 {
+                return Err(Error::at(st.pos, format!("`{}` is larger than 32 KiB", st.name)));
+            }
+            g.structs.insert(st.name.clone(), layout);
+        }
+    }
     // Names first, so that functions can call each other in any order.
     let mut entry_name = None;
     for item in &program.items {
@@ -151,6 +169,9 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
             Item::Fn(f) => {
                 if g.fns.contains_key(&f.name) {
                     return Err(Error::at(f.pos, format!("function `{}` is defined twice", f.name)));
+                }
+                for t in f.params.iter().map(|p| (p.ty, p.pos)).chain([(f.ret, f.pos)]) {
+                    g.known_type(t.0, t.1)?;
                 }
                 let label = g.new_label();
                 g.fn_index.insert(f.name.clone(), g.fn_labels.len());
@@ -166,7 +187,7 @@ pub fn compile(program: &Program) -> Result<Output, Error> {
                     entry_name = Some(f.name.clone());
                 }
             }
-            Item::Const(_) => {}
+            Item::Const(_) | Item::Struct(_) => {}
             Item::Use(paths, pos) => {
                 for path in paths {
                     if path.first().map(String::as_str) != Some(BUILTIN_MODULE) {
@@ -249,6 +270,8 @@ struct Gen {
     ret: Type,
     /// The u128 helpers called so far, with their labels.
     helpers: Vec<(Helper, usize)>,
+    /// Each struct's layout, by name.
+    structs: HashMap<String, Layout>,
 }
 
 /// Small functions that u128 multiplication and division call, emitted
@@ -441,7 +464,7 @@ impl Gen {
             self.scopes[0].insert(p.name.clone(), Local { slot, ty: p.ty, mutable: false });
         }
         let ty = self.block(&f.body, Some(f.ret))?;
-        if ty != f.ret && ty != Type::Unit {
+        if !f.ret.accepts(ty) && ty != Type::Unit {
             return Err(Error::at(f.body.pos, format!("`{}` returns `{}` but its body gives `{}`", f.name, f.ret.name(), ty.name())));
         }
         if ty == Type::Unit && f.ret != Type::Unit && !ends_in_return(&f.body) {
@@ -473,11 +496,15 @@ impl Gen {
     fn stmt(&mut self, s: &Stmt) -> Result<(), Error> {
         match s {
             Stmt::Let { name, mutable, ty, init, pos } => {
-                let t = self.expr(init, *ty)?;
                 if let Some(want) = ty {
-                    if *want != t {
+                    self.known_type(*want, *pos)?;
+                }
+                let mut t = self.expr(init, *ty)?;
+                if let Some(want) = ty {
+                    if !want.accepts(t) {
                         return Err(Error::at(*pos, format!("`{name}` is `{}` but is given a `{}`", want.name(), t.name())));
                     }
+                    t = *want;
                 }
                 if t == Type::Unit {
                     return Err(Error::at(*pos, format!("`{name}` would hold no value")));
@@ -506,7 +533,12 @@ impl Gen {
                 .lookup(&p[0])
                 .map(|l| l.ty)
                 .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
+            ExprKind::Path(p) if p.len() == 2 && self.structs.contains_key(&p[0]) => Some(Type::U64),
             ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
+            ExprKind::Field(base, name) => {
+                let t = self.type_of(base)?;
+                self.field_of(t, name, Pos::default()).ok().map(|(_, f)| f.value_type())
+            }
             ExprKind::Unary(_, x) => self.type_of(x),
             ExprKind::Binary(op, l, r) => {
                 if op.is_comparison() || matches!(op, BinOp::And | BinOp::Or) {
@@ -518,6 +550,9 @@ impl Gen {
                 }
             }
             ExprKind::Assign(..) => Some(Type::Unit),
+            ExprKind::Call(path, _) if path.len() == 2 && self.structs.contains_key(&path[0]) => {
+                Some(Type::struct_ref(&path[0], true))
+            }
             ExprKind::Call(path, _) => {
                 let name = path.last()?;
                 match name.as_str() {
@@ -584,6 +619,13 @@ impl Gen {
                     self.load_int(v, ty);
                     return Ok(ty);
                 }
+                if let (2, Some(layout)) = (path.len(), self.structs.get(&path[0])) {
+                    if path[1] == "SIZE" {
+                        let size = layout.size;
+                        self.load_imm(R0, size);
+                        return Ok(Type::U64);
+                    }
+                }
                 Err(Error::at(pos, format!("unknown name `{}`", path.join("::"))))
             }
             ExprKind::Unary(op, x) => self.unary(*op, x, expected, pos),
@@ -591,6 +633,7 @@ impl Gen {
             ExprKind::Assign(place, op, value) => self.assign(place, *op, value, pos),
             ExprKind::Call(path, args) => self.call(path, args, pos),
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
+            ExprKind::Field(base, name) => self.read_field(base, name, pos),
             ExprKind::Index(base, idx) => {
                 let bt = self.expr(base, None)?;
                 if bt != Type::Bytes && bt != Type::Str {
@@ -612,7 +655,8 @@ impl Gen {
             }
             ExprKind::Cast(x, to) => {
                 let from = self.expr(x, None)?;
-                let int_or_bool = |t: Type| t.is_int() || t == Type::Bool;
+                // A struct reference casts to its address.
+                let int_or_bool = |t: Type| t.is_int() || t == Type::Bool || (matches!(t, Type::Struct(..)) && *to == Type::U64);
                 if !to.is_int() || !int_or_bool(from) {
                     return Err(Error::at(pos, format!("can't cast `{}` to `{}`", from.name(), to.name())));
                 }
@@ -663,7 +707,7 @@ impl Gen {
                     Some(v) => self.expr(v, Some(want))?,
                     None => Type::Unit,
                 };
-                if ty != want {
+                if !want.accepts(ty) {
                     return Err(Error::at(pos, format!("returns `{}` where `{}` is expected", ty.name(), want.name())));
                 }
                 self.emit(sbpf::EXIT, 0, 0, 0, 0);
@@ -872,8 +916,11 @@ impl Gen {
     }
 
     fn assign(&mut self, place: &Expr, op: Option<BinOp>, value: &Expr, pos: Pos) -> Result<Type, Error> {
+        if let ExprKind::Field(base, name) = &place.kind {
+            return self.write_field(place, base, name, op, value, pos);
+        }
         let ExprKind::Path(path) = &place.kind else {
-            return Err(Error::at(pos, "can only assign to a variable"));
+            return Err(Error::at(pos, "can only assign to a variable or a struct's field"));
         };
         let local = match (path.len(), self.lookup(&path[0]).cloned()) {
             (1, Some(l)) => l,
@@ -885,7 +932,7 @@ impl Gen {
         match op {
             None => {
                 let t = self.expr(value, Some(local.ty))?;
-                if t != local.ty {
+                if !local.ty.accepts(t) {
                     return Err(Error::at(pos, format!("`{}` is `{}` but is given a `{}`", path[0], local.ty.name(), t.name())));
                 }
                 self.store_value(local.slot, t);
@@ -909,7 +956,7 @@ impl Gen {
         for (a, want) in args.iter().zip(types) {
             let t = self.expr(a, *want)?;
             if let Some(w) = want {
-                if *w != t {
+                if !w.accepts(t) {
                     return Err(Error::at(a.pos, format!("expected `{}`, found `{}`", w.name(), t.name())));
                 }
             }
@@ -951,6 +998,20 @@ impl Gen {
 
     fn call(&mut self, path: &[String], args: &[Expr], pos: Pos) -> Result<Type, Error> {
         let name = path.last().unwrap();
+        // `S::at(address)`: a `&mut S` over the bytes at `address`.
+        if path.len() == 2 && self.structs.contains_key(&path[0]) {
+            if path[1] != "at" {
+                return Err(Error::at(pos, format!("`{}` has no `{}`; `{}::at(address)` makes a reference", path[0], path[1], path[0])));
+            }
+            if args.len() != 1 {
+                return Err(Error::at(pos, format!("`{}::at` takes an address", path[0])));
+            }
+            let t = self.expr(&args[0], Some(Type::U64))?;
+            if t != Type::U64 {
+                return Err(Error::at(args[0].pos, "an address must be a `u64`"));
+            }
+            return Ok(Type::struct_ref(&path[0], true));
+        }
         // A builtin: `sol::log(..)`, or `log(..)` after `use sol::log`.
         let is_builtin = (path.len() == 2 && path[0] == BUILTIN_MODULE)
             || (path.len() == 1 && self.imports.contains_key(name) && !self.fns.contains_key(name));
@@ -1104,6 +1165,124 @@ impl Gen {
             }
             _ => Err(Error::at(pos, format!("method `{name}` is not supported yet"))),
         }
+    }
+}
+
+// ---------------------------------------------------------------- structs
+
+impl Gen {
+    /// Checks a type names only structs that exist.
+    fn known_type(&self, t: Type, pos: Pos) -> Result<(), Error> {
+        match t {
+            Type::Struct(name, _) if !self.structs.contains_key(name) => {
+                Err(Error::at(pos, format!("unknown struct `{name}`")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A field's offset and type, for a reference of type `t`.
+    fn field_of(&self, t: Type, name: &str, pos: Pos) -> Result<(u64, FieldTy), Error> {
+        let Type::Struct(s, _) = t else {
+            return Err(Error::at(pos, format!("`{}` has no fields", t.name())));
+        };
+        let layout = self.structs.get(s).ok_or_else(|| Error::at(pos, format!("unknown struct `{s}`")))?;
+        layout
+            .fields
+            .iter()
+            .find(|f| f.0 == name)
+            .map(|f| (f.1, f.2))
+            .ok_or_else(|| Error::at(pos, format!("`{s}` has no field `{name}`")))
+    }
+
+    /// `base.name`: reads the field into r0 (and r1).
+    fn read_field(&mut self, base: &Expr, name: &str, pos: Pos) -> Result<Type, Error> {
+        let bt = self.expr(base, None)?;
+        let (off, ft) = self.field_of(bt, name, pos)?;
+        let off = off as i16;
+        match ft {
+            FieldTy::Scalar(Type::U128) => {
+                self.emit(sbpf::LDXDW, R1, R0, off + 8, 0);
+                self.emit(sbpf::LDXDW, R0, R0, off, 0);
+            }
+            FieldTy::Scalar(Type::Bool) => {
+                // Any non-zero byte reads as `true`.
+                self.emit(sbpf::LDXB, R0, R0, off, 0);
+                self.emit(sbpf::JEQ_K, R0, 0, 1, 0);
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
+            }
+            FieldTy::Scalar(t) => self.emit(load_opc(t.bits()), R0, R0, off, 0),
+            FieldTy::Bytes(n) => {
+                self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32);
+                self.load_imm(R1, n);
+            }
+        }
+        Ok(ft.value_type())
+    }
+
+    /// `base.name = value`, or `base.name op= value`.
+    fn write_field(
+        &mut self,
+        place: &Expr,
+        base: &Expr,
+        name: &str,
+        op: Option<BinOp>,
+        value: &Expr,
+        pos: Pos,
+    ) -> Result<Type, Error> {
+        let bt = self.type_of(base).ok_or_else(|| Error::at(pos, "can't tell what this field belongs to"))?;
+        let (off, ft) = self.field_of(bt, name, pos)?;
+        if let Type::Struct(s, false) = bt {
+            return Err(Error::at(pos, format!("writing a field needs a `&mut {s}`, not a `&{s}`")));
+        }
+        let FieldTy::Scalar(vt) = ft else {
+            return Err(Error::at(pos, format!("`{name}` is an array; write its bytes with `memcpy` or `store_u8`")));
+        };
+        let t = match op {
+            None => self.expr(value, Some(vt))?,
+            Some(op) => {
+                let combined = Expr { kind: ExprKind::Binary(op, Box::new(place.clone()), Box::new(value.clone())), pos };
+                self.expr(&combined, Some(vt))?
+            }
+        };
+        if t != vt {
+            return Err(Error::at(pos, format!("`{name}` is `{}` but is given a `{}`", vt.name(), t.name())));
+        }
+        let slot = self.alloc(2, pos)?;
+        self.store_value(slot, vt);
+        self.expr(base, None)?;
+        self.emit(sbpf::MOV64_X, R2, R0, 0, 0);
+        self.load(R3, slot);
+        let off = off as i16;
+        match vt {
+            Type::U128 => {
+                self.load(R4, slot + 1);
+                self.emit(sbpf::STXDW, R2, R3, off, 0);
+                self.emit(sbpf::STXDW, R2, R4, off + 8, 0);
+            }
+            Type::Bool => self.emit(sbpf::STXB, R2, R3, off, 0),
+            t => self.emit(store_opc(t.bits()), R2, R3, off, 0),
+        }
+        self.next_slot = slot;
+        Ok(Type::Unit)
+    }
+}
+
+fn load_opc(bits: u32) -> u8 {
+    match bits {
+        8 => sbpf::LDXB,
+        16 => sbpf::LDXH,
+        32 => sbpf::LDXW,
+        _ => sbpf::LDXDW,
+    }
+}
+
+fn store_opc(bits: u32) -> u8 {
+    match bits {
+        8 => sbpf::STXB,
+        16 => sbpf::STXH,
+        32 => sbpf::STXW,
+        _ => sbpf::STXDW,
     }
 }
 

@@ -68,3 +68,30 @@ fn u128_values() {
     );
     assert_eq!(o.result, Ok(0));
 }
+
+/// Struct layout as `#[repr(C)]` on sBPF, and packed: the offsets of every
+/// field, checked by reading them back raw.
+#[test]
+fn struct_layouts() {
+    let o = compile_and_interpret(
+        "use sol::*;\n\
+         #[repr(C)] struct A { a: u8, b: u16, c: u32, d: u8, e: u128, f: bool, g: [u8; 3], h: u64 }\n\
+         #[repr(C, packed)] struct P { a: u8, b: u64, c: u16 }\n\
+         const H: u64 = 0x3_0000_0000;\n\
+         fn entrypoint() -> u64 {\n\
+             let x = A::at(H);\n\
+             x.a = 1; x.b = 2; x.c = 3; x.d = 4; x.e = 5; x.f = true; x.h = 6;\n\
+             store_u8(x.g.as_ptr() + 2, 7);\n\
+             let p: &P = P::at(H + 256);\n\
+             let q = P::at(H + 256);\n\
+             q.b = 9; q.c = 10;\n\
+             let ok = load_u8(H) == 1 && load_u16(H + 2) == 2 && load_u32(H + 4) == 3\n\
+                 && load_u8(H + 8) == 4 && load_u128(H + 16) == 5 && load_u8(H + 32) == 1\n\
+                 && load_u8(H + 35) == 7 && x.g[2] == 7 && load_u64(H + 40) == 6\n\
+                 && A::SIZE == 48 && P::SIZE == 11 && load_u64(H + 257) == 9 && p.c == 10\n\
+                 && x as u64 == H;\n\
+             if ok { 0 } else { 1 }\n\
+         }",
+    );
+    assert_eq!(o.result, Ok(0), "{:?}", o.logs);
+}

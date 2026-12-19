@@ -15,8 +15,8 @@
 <rect x="90" y="113.0" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
 <text x="385.0" y="126.7" class="v">50,088</text>
 <text x="20" y="199.00000000000003" class="g">counter</text>
-<rect x="90" y="150.7" width="12.0" height="16.7" rx="2" fill="#2f9e6e"/>
-<text x="107.0" y="164.3" class="v">3,472</text>
+<rect x="90" y="150.7" width="11.1" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="106.1" y="164.3" class="v">3,192</text>
 <rect x="90" y="170.3" width="16.8" height="16.7" rx="2" fill="#5b7fd6"/>
 <text x="111.8" y="184.0" class="v">4,832</text>
 <rect x="90" y="190.0" width="38.2" height="16.7" rx="2" fill="#9a7fd1"/>
@@ -43,8 +43,8 @@
 <rect x="530" y="113.0" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
 <text x="825.0" y="126.7" class="v">288</text>
 <text x="460" y="199.00000000000003" class="g">counter</text>
-<rect x="530" y="150.7" width="62.8" height="16.7" rx="2" fill="#2f9e6e"/>
-<text x="597.8" y="164.3" class="v">327</text>
+<rect x="530" y="150.7" width="61.8" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="596.8" y="164.3" class="v">322</text>
 <rect x="530" y="170.3" width="49.2" height="16.7" rx="2" fill="#5b7fd6"/>
 <text x="584.2" y="184.0" class="v">256</text>
 <rect x="530" y="190.0" width="116.6" height="16.7" rx="2" fill="#9a7fd1"/>

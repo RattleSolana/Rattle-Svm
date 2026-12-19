@@ -19,7 +19,7 @@ The same three programs, written four ways, measured in Solana's VM:
 | hello | Anchor | 50088 | 288 | 0.12942 |
 | hello | Rust (solana-program) | 10552 | 154 | 0.02762 |
 | hello | Rust (pinocchio, no_std) | 3456 | 107 | 0.00934 |
-| counter (increment) | Rattle (rattle-svm) | 3472 | 327 | 0.00939 |
+| counter (increment) | Rattle (rattle-svm) | 3192 | 322 | 0.00866 |
 | counter (increment) | Anchor | 83568 | 1510 | 0.21563 |
 | counter (increment) | Rust (solana-program) | 11000 | 607 | 0.02877 |
 | counter (increment) | Rust (pinocchio, no_std) | 4832 | 256 | 0.01289 |
@@ -41,7 +41,7 @@ the program's length by default, which roughly doubles these figures
 **Where Rattle wins**
 
 * **Size.** hello is 736 bytes: 4.7× smaller than minimal Rust and 68×
-  smaller than Anchor. The counter (3,472 bytes) and the AMM (10,200) are
+  smaller than Anchor. The counter (3,192 bytes) and the AMM (10,200) are
   smaller than minimal Rust (4,832 and 12,104), and a twenty-fourth and a
   tenth of Anchor. Size sets the rent to deploy, so deploy cost follows the
   same ratios.
@@ -55,7 +55,7 @@ the program's length by default, which roughly doubles these figures
 
 **Where Rattle loses**
 
-* **Compute on the counter, against minimal Rust.** An increment costs 327
+* **Compute on the counter, against minimal Rust.** An increment costs 322
   units against minimal Rust's 256 (1.3×), though less than solana-program
   Rust (607) and a fifth of Anchor (1,510). One visible part of the
   difference: rattle-svm's counter checks every addition it makes while
@@ -80,12 +80,18 @@ the counter are in [`results.json`](results.json) at each commit.
 | Optimizer: loads of stack slots just stored, dead stores | 752 | 10,696 |
 | Optimizer: comparisons straight into jumps, loads into their copies | 697 | 10,200 |
 
+The counter went from 3,472 bytes and 327 units to 3,192 and 322 when
+`examples/counter.rt` moved to typed accounts (structs): a field read is one
+load at a fixed offset, where the raw version added offsets at run time.
+`examples/counter_raw.rt` keeps the raw version.
+
 The optimizer's whole effect, from `u128` to now:
 
 | Program | Size before | Size after | Units before | Units after |
 |---|---:|---:|---:|---:|
 | hello | 776 | 736 | 110 | 105 |
 | counter (increment) | 4,728 | 3,472 | 480 | 327 |
+| counter, with structs | 3,472 | 3,192 | 327 | 322 |
 | AMM (swap, mean of 100) | 13,368 | 10,200 | 987 | 697 |
 
 ## Same behaviour, checked
