@@ -1315,6 +1315,7 @@ impl Gen {
             ExprKind::While(cond, body) => {
                 let (top, end) = (self.new_label(), self.new_label());
                 self.place(top);
+                self.carried(Some(cond), body);
                 self.condition(cond)?;
                 self.jump(sbpf::JEQ_K, R0, 0, 0, end);
                 self.loops.push((end, top));
@@ -1327,6 +1328,7 @@ impl Gen {
             ExprKind::Loop(body) => {
                 let (top, end) = (self.new_label(), self.new_label());
                 self.place(top);
+                self.carried(None, body);
                 self.loops.push((end, top));
                 self.block(body, None)?;
                 self.loops.pop();
@@ -2585,6 +2587,125 @@ impl Gen {
             ExprKind::Block(b) => self.block_origins(b, out),
             _ => {}
         }
+    }
+
+    /// Before a loop is compiled: what its variables can point into on any
+    /// pass, not just the first. Each assignment in it, and each `let`, is
+    /// followed again until none adds anything (what a variable points
+    /// into only grows), so a read before the assignment that, on the
+    /// previous pass, gave it a reference into the frame knows of it.
+    fn carried(&mut self, cond: Option<&Expr>, body: &Block) {
+        if !self.checks() {
+            return;
+        }
+        for _ in 0..64 {
+            let mut grew = false;
+            if let Some(c) = cond {
+                grew |= self.carry_expr(c);
+            }
+            grew |= self.carry_block(body);
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    fn carry_block(&mut self, b: &Block) -> bool {
+        self.scopes.push(HashMap::new());
+        let mut grew = false;
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { name, mutable, ty, init, .. } => {
+                    grew |= self.carry_expr(init);
+                    let t = ty.or_else(|| self.type_of(init)).unwrap_or(Type::U64);
+                    let origins = if has_ref(t) || ty.is_none() { self.origins(init) } else { Vec::new() };
+                    // Standing in for the local while this looks; no code.
+                    self.scopes.last_mut().unwrap().insert(name.clone(), Local { slot: 0, ty: t, mutable: *mutable, array: None, origins });
+                }
+                Stmt::Expr(e) => grew |= self.carry_expr(e),
+            }
+        }
+        if let Some(e) = &b.tail {
+            grew |= self.carry_expr(e);
+            let o = self.origins(e);
+            let have = self.tails.entry(b as *const Block as usize).or_default();
+            for x in o {
+                if !have.contains(&x) {
+                    have.push(x);
+                    grew = true;
+                }
+            }
+        }
+        self.scopes.pop();
+        grew
+    }
+
+    /// Follows the assignments in `e`; whether any variable now points
+    /// into more.
+    fn carry_expr(&mut self, e: &Expr) -> bool {
+        let mut grew = false;
+        match &e.kind {
+            ExprKind::Assign(place, None, v) => {
+                grew |= self.carry_expr(v);
+                let name = match &place.kind {
+                    ExprKind::Path(p) if p.len() == 1 => Some(p[0].clone()),
+                    // A tuple's element.
+                    ExprKind::Field(b, _) => match &b.kind {
+                        ExprKind::Path(p) if p.len() == 1 && matches!(self.lookup(&p[0]).map(|l| l.ty), Some(Type::Tuple(_))) => Some(p[0].clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(n) = name {
+                    let o = self.origins(v);
+                    if let Some(l) = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(&n)) {
+                        for x in o {
+                            if !l.origins.contains(&x) {
+                                l.origins.push(x);
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+                grew |= self.carry_expr(place);
+            }
+            ExprKind::Block(b) | ExprKind::Loop(b) => grew |= self.carry_block(b),
+            ExprKind::While(c, b) => {
+                grew |= self.carry_expr(c);
+                grew |= self.carry_block(b);
+            }
+            ExprKind::If(c, then, els) => {
+                grew |= self.carry_expr(c);
+                grew |= self.carry_block(then);
+                if let Some(x) = els {
+                    grew |= self.carry_expr(x);
+                }
+            }
+            ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => grew |= self.carry_expr(x),
+            ExprKind::Binary(_, a, b) | ExprKind::Assign(a, Some(_), b) | ExprKind::Index(a, b) | ExprKind::Repeat(a, b) => {
+                grew |= self.carry_expr(a);
+                grew |= self.carry_expr(b);
+            }
+            ExprKind::Call(_, args) | ExprKind::Array(args) | ExprKind::Tuple(args) => {
+                for a in args {
+                    grew |= self.carry_expr(a);
+                }
+            }
+            ExprKind::MethodCall(r, _, args) => {
+                grew |= self.carry_expr(r);
+                for a in args {
+                    grew |= self.carry_expr(a);
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, a) in fields {
+                    grew |= self.carry_expr(a);
+                }
+            }
+            ExprKind::Return(Some(x)) => grew |= self.carry_expr(x),
+            _ => {}
+        }
+        grew
     }
 
     /// What a block's value points into: as `block` found it, with the

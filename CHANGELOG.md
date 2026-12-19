@@ -36,6 +36,14 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   form and 600 random nests of blocks, `if`s, `if let`s, `match`es,
   tuples and calls at each place a reference could escape (all refused),
   and the same nests around memory (all compile).
+- A second re-check: the rule followed a loop's body once, so a variable
+  read before the assignment that, on the previous pass, gave it a
+  reference into the frame (`while .. { s = r; r = &mut p; }`) slipped
+  by, also into memory and through a function's parameters. Each loop's
+  assignments are now followed until what each variable can point into
+  stops growing. Tested failing first, with the reported forms and 400
+  random chains of variables, assigned in random orders, in loops and
+  loops in loops.
 - The interpreter refused list methods on a `mut` struct value parameter
   (`fn f(mut b: Bag) { b.items.push(1); }`), which compiles; it now runs
   them. The differential generator's value helpers now change their

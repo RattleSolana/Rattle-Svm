@@ -1039,6 +1039,14 @@ fn a_reference_into_a_frame_cant_outlive_it() {
         ("fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; H::at(0x3_0000_0000).r = { let r = &mut p; r }; 0 }", "in memory, where it would outlive it"),
         ("fn entrypoint() -> u64 { let mut r = P::at(0x3_0000_0000); { let mut b = P { x: 1, y: 2 }; r = { let s = &mut b; s }; } r.x }", "`r` outlives `b`"),
         ("fn keep(h: &mut H, p: &mut P) { h.r = { let q = p; q }; }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; keep(H::at(0x3_0000_0000), &mut p); 0 }", "`keep` can keep this reference in memory"),
+        // Re-check of c6e39d2, bypass C: a loop reading a variable before
+        // the assignment that, on the pass before, gave it the frame.
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let mut r = P::at(0x3_0000_0000); let mut s = P::at(0x3_0000_0000); let mut i = 0u64; while i < 2 { s = r; r = &mut p; i += 1; } s }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; let h = H::at(0x3_0000_0100); let mut r = P::at(0x3_0000_0000); let mut i = 0u64; while i < 2 { h.r = r; r = &mut p; i += 1; } p.x }", "in memory, where it would outlive it"),
+        ("fn keep(h: &mut H, a: &mut P, b: &mut P) { let mut r = a; let mut i = 0u64; while i < 2 { h.r = r; r = b; i += 1; } }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; keep(H::at(0x3_0000_0100), P::at(0x3_0000_0000), &mut p); p.x }", "`keep` can keep this reference in memory"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let mut r = P::at(0x3_0000_0000); let mut s = P::at(0x3_0000_0000); let mut t = P::at(0x3_0000_0000); loop { s = t; t = r; r = &mut p; if s.x == 1 { break; } } s }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let mut r = P::at(0x3_0000_0000); let mut s = P::at(0x3_0000_0000); let mut i = 0u64; while i < 2 { let mut j = 0u64; while j < 2 { s = r; j += 1; } r = &mut p; i += 1; } s }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> (&mut P, u64) { let mut p = P { x: 1, y: 2 }; let mut t = (P::at(0x3_0000_0000), 0u64); let mut r = P::at(0x3_0000_0000); let mut i = 0u64; while i < 2 { t.0 = r; r = &mut p; i += 1; } t }\nfn entrypoint() -> u64 { f().1 }", "returns a reference into `p`"),
         // Bypass B: `if let` as an expression.
         ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; if let Some(r) = Some(&mut p) { r } else { P::at(0x3_0000_0000) } }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
         ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let x = if let Some(r) = Some(&mut p) { r } else { P::at(0x3_0000_0000) }; x }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
@@ -1134,6 +1142,66 @@ fn wrapped_frame_references_are_refused() {
         let bad = program("&mut p", true);
         let e = rattlec::compile(&bad).map(|_| ()).expect_err(&format!("case {case}: compiles\n{bad}")).render();
         let why = ["returns a reference into `p`", "outlives `p`", "where it would outlive it", "`keep` can keep this reference"];
+        assert!(why.iter().any(|w| e.contains(w)), "case {case}: refused for another reason\n{bad}\n---\n{e}");
+        let good = program(elsewhere, false);
+        if let Err(e) = rattlec::compile(&good) {
+            panic!("case {case}: refused\n{good}\n---\n{}", e.render());
+        }
+    }
+}
+
+/// Re-check of c6e39d2, bypass C: a reference into the frame handed along
+/// a chain of variables in a loop, assigned in any order (so it reaches
+/// the end only passes later), in loops in loops, is refused wherever it
+/// escapes; the same chain from memory compiles.
+#[test]
+fn loop_carried_frame_references_are_refused() {
+    let types = "use sol::*;\n#[repr(C)]\nstruct P { x: u64, y: u64 }\n#[repr(C)]\nstruct H { r: &mut P }\n";
+    let mut seed: u64 = 0xc0ffee;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let elsewhere = "P::at(0x3_0000_0200)";
+    for case in 0..400 {
+        let k = 2 + next(4) as usize;
+        // `v{i+1} = v{i}` for each link, and the source into `v0`, in a
+        // random order; some in a loop of their own.
+        let mut steps: Vec<String> = (0..k - 1).map(|i| format!("v{} = v{i};", i + 1)).collect();
+        steps.push("v0 = @SRC;".to_string());
+        for i in (1..steps.len()).rev() {
+            let j = next(i as u64 + 1) as usize;
+            steps.swap(i, j);
+        }
+        let body: Vec<String> = steps
+            .into_iter()
+            .map(|s| if next(4) == 0 { format!("let mut j = 0u64; while j < 2 {{ {s} j += 1; }}") } else { s })
+            .collect();
+        let (open, close) = match next(3) {
+            0 => ("let mut i = 0u64; while i < 3 { ", " i += 1; }"),
+            1 => ("let mut i = 0u64; loop { ", " i += 1; if i == 3 { break; } }"),
+            _ => ("let mut i = 0u64; while i < 3 { let mut m = 0u64; while m < 1 { ", " m += 1; } i += 1; }"),
+        };
+        let lets: String = (0..k).map(|i| format!("let mut v{i} = P::at(0x3_0000_0000); ")).collect();
+        let lp = format!("{lets}{open}{}{close}", body.join(" "));
+        let last = format!("v{}", k - 1);
+        let sink = next(3);
+        let program = |src: &str, frame: bool| -> String {
+            let lp = lp.replace("@SRC", src);
+            let body = match sink {
+                0 => format!("fn f() -> &mut P {{ let mut p = P {{ x: 1, y: 2 }}; {lp} {last} }}\nfn entrypoint() -> u64 {{ f().x }}"),
+                1 => format!("fn entrypoint() -> u64 {{ let mut p = P {{ x: 1, y: 2 }}; {lp} H::at(0x3_0000_0100).r = {last}; p.x }}"),
+                _ => format!(
+                    "fn keep(h: &mut H, q: &mut P) {{ {} h.r = {last}; }}\nfn entrypoint() -> u64 {{ let mut p = P {{ x: 1, y: 2 }}; keep(H::at(0x3_0000_0100), {}); p.x }}",
+                    lp.replace("&mut p", "q"),
+                    if frame { "&mut p" } else { elsewhere }
+                ),
+            };
+            format!("{types}{body}")
+        };
+        let bad = program("&mut p", true);
+        let e = rattlec::compile(&bad).map(|_| ()).expect_err(&format!("case {case}: compiles\n{bad}")).render();
+        let why = ["returns a reference into `p`", "where it would outlive it", "`keep` can keep this reference"];
         assert!(why.iter().any(|w| e.contains(w)), "case {case}: refused for another reason\n{bad}\n---\n{e}");
         let good = program(elsewhere, false);
         if let Err(e) = rattlec::compile(&good) {
