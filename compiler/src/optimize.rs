@@ -21,7 +21,8 @@
 //!    knows about its stack slots across calls and stores elsewhere.
 //! 3. **Constant folding**: an operation on known values becomes a load of
 //!    the result, and a conditional jump on known values becomes a jump or
-//!    nothing, so checks that can't fail disappear.
+//!    nothing, so checks that can't fail disappear; and a jump to a
+//!    conditional jump whose outcome is already known goes straight on.
 //! 4. **Stack slots in straight-line code**: a load of a slot just stored
 //!    becomes a move of what was stored.
 //! 5. **Dead code**: instructions whose results are never used, stores to a
@@ -708,16 +709,40 @@ impl Optimizer {
                 if self.nodes[k].dead {
                     continue;
                 }
-                let before = (self.nodes[k].insn, self.nodes[k].hi);
+                let before = (self.nodes[k].insn, self.nodes[k].hi, self.nodes[k].target);
                 let mut n = self.nodes[k];
                 Self::step(&mut n, &mut st, private);
+                // Jump threading: a jump to a conditional jump whose outcome
+                // is already known here goes straight to where that one
+                // would go.
+                if !n.dead && class(n.insn.opc) == JMP && !is_call(&n.insn) && !is_exit(&n.insn) {
+                    if let Some(t) = n.target {
+                        if let Some(to) = self.decided(t, &st, s, e) {
+                            n.target = Some(to);
+                        }
+                    }
+                }
                 self.nodes[k] = n;
-                if n.dead || (n.insn, n.hi) != before {
+                if n.dead || (n.insn, n.hi, n.target) != before {
                     changed = true;
                 }
             }
         }
         changed
+    }
+
+    /// Where execution goes from node `t` of s..e, if `t` is a conditional
+    /// jump (the first live node from `t` on) that `st` decides.
+    fn decided(&self, t: usize, st: &State, s: usize, e: usize) -> Option<usize> {
+        let t = (t..e).find(|&j| !self.nodes[j].dead)?;
+        let n = &self.nodes[t];
+        if !is_cond(&n.insn) {
+            return None;
+        }
+        let a = st.constant(n.insn.dst)?;
+        let b = if is_reg_form(n.insn.opc) { st.constant(n.insn.src)? } else { imm64(n.insn.imm) };
+        let to = if taken(n.insn.opc & 0xf0, a, b)? { n.target? } else { t + 1 };
+        (to >= s && to < e && to != t).then_some(to)
     }
 
     /// One instruction: rewrites it with what `st` knows, and updates `st`.
