@@ -5,6 +5,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Accounts
+- `#[has_one(f)]` and `#[constraint(cond)]`, each with an optional error
+  (`#[constraint(!vault.locked, VaultError::Locked)]`), checked once the
+  accounts are loaded, before the instruction: errors 2017
+  `HasOneMismatch` and 2018 `ConstraintFailed` by default. A failed
+  account check is now logged by name too. The IDL gives `hasOne`.
+- An `#[accounts]` field's attribute keeps nested brackets: the parser
+  stripped every `)` at its end, not one.
 - `#[close(to = d)]`: once the instruction returns 0, the account's
   lamports go to `d`, its data is zeroed and emptied and it is assigned
   to the system program, so it can't be used again or revived as a `T`

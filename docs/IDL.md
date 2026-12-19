@@ -84,6 +84,7 @@ in `playground/rattle_svm.js`, which returns it parsed.
 | `data` | Absent: untyped. Otherwise the name of an entry in `accounts`: the account's data must be at least that size. |
 | `discriminator` | Absent or `null`: an untyped account's first 8 bytes aren't checked, a typed one's must be its type's `discriminator`. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
 | `init` | Present and `true`: the account is being made a `data`: its first 8 bytes must be 0, and the program writes the discriminator there. |
+| `hasOne` | Fields of the account's data, each holding the key of the account of that name. |
 | `close` | The account the instruction closes, once it succeeds: its lamports go to this account. |
 | `payer` | With `init`: the program creates the account, paid by this account (a signer). It must be empty and the system program's. |
 | `space` | With `payer`, when given as a number: the bytes it is created with (else `8 +` the size of `data`). |
@@ -143,5 +144,7 @@ spaces), and for the generated codes, the meanings in the table below.
 | 2014 | `DiscriminatorAlreadySet` | An `#[init]` account already has a discriminator: it was initialized before. |
 | 2015 | `AccountInUse` | An account to create already has data or an owner other than the system program. |
 | 2016 | `CloseIntoItself` | An account to close is also the one to receive its lamports. |
+| 2017 | `HasOneMismatch` | A field `#[has_one(..)]` names doesn't hold the key of the account of that name. |
+| 2018 | `ConstraintFailed` | An account's `#[constraint(..)]` doesn't hold. |
 
 Each failed check also logs which account failed and why.

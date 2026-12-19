@@ -1026,6 +1026,8 @@ whose data is a `T`), with attributes for what to check:
 | `#[address("base58")]` | it is that address |
 | `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian, instead of `T`'s own discriminator; never 0, nor another type's |
 | `#[init]` | for a `#[writable]` `Account<T>` being created, which is also `#[signer]` (a new keypair account) or `#[seeds(..)]` (a PDA): all its data is still 0, and once every check passes, loading writes the discriminator (else 2014 `DiscriminatorAlreadySet`) |
+| `#[has_one(f)]`, `#[has_one(f, E::X)]` | for an `Account<T>`: `T`'s `[u8; 32]` field `f` is the key of the account named `f` (else 2017 `HasOneMismatch`, or `E::X`) |
+| `#[constraint(cond)]`, `#[constraint(cond, E::X)]` | `cond` holds once the accounts are loaded, before the instruction runs (else 2018 `ConstraintFailed`, or `E::X`) |
 | `#[close(to = d)]` | once the instruction succeeds, its lamports go to `d`, its data is zeroed and it is the system program's |
 | `#[init(payer = p, space = N)]` | as `#[init]`, and loading creates the account first, paid by `p` (else 2015 `AccountInUse`) |
 | `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes, another account's name (its key), or `args.name`, an argument of the instruction (its bytes in the instruction data, little-endian: what `to_le_bytes()` gives), up to 15 seeds (the bump makes 16, the runtime's limit) |
@@ -1126,7 +1128,47 @@ tops the balance up to the rent minimum (if short), allocates and
 assigns instead. Then it writes the discriminator. The struct must list
 the system program, as above. The calls build their arguments in the
 first 384 bytes of the heap and zero them again before the instruction
-runs; `S::load` refuses a struct that creates accounts. `#[close(to = d)]` on a `#[writable]` `Account<T>` closes it once the
+runs; `S::load` refuses a struct that creates accounts. `#[has_one(..)]` and `#[constraint(..)]` run after every other check
+and after `#[init]`, before the instruction. A condition names the
+accounts as the struct does (`vault`, `vault_info`, `vault_bump`, and
+`program_id`); it can't use the instruction's arguments.
+
+```rust
+use sol::*;
+
+#[error]
+enum VaultError {
+    Locked = 6000,
+}
+
+#[repr(C)]
+struct Vault {
+    authority: [u8; 32],
+    amount: u64,
+    locked: bool,
+}
+
+#[accounts]
+struct Withdraw {
+    #[signer]
+    authority: Account,
+    #[writable]
+    #[has_one(authority)]
+    #[constraint(!vault.locked, VaultError::Locked)]
+    vault: Account<Vault>,
+}
+
+#[instruction(0)]
+fn withdraw(a: &mut Withdraw, n: u64) -> u64 {
+    a.vault.amount -= n;
+    0
+}
+```
+
+An instruction that fails these, or any account check, has its error
+logged by name like one it returns.
+
+`#[close(to = d)]` on a `#[writable]` `Account<T>` closes it once the
 instruction returns 0: all its lamports go to `d` (another `#[writable]`
 account), its data is zeroed and emptied, discriminator and all, and it
 goes to the system program. So it can't be used again, even within the

@@ -34,7 +34,7 @@ pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
 /// Each: the code, its name and what it means.
-pub const ERRORS: [(u64, &str, &str); 19] = [
+pub const ERRORS: [(u64, &str, &str); 21] = [
     (100, "UnknownInstruction", "The first byte of the instruction data names no instruction"),
     (101, "InstructionDataLength", "The instruction data's length isn't what the arguments need"),
     (2000, "NotEnoughAccounts", "Fewer accounts than the instruction declares"),
@@ -54,6 +54,8 @@ pub const ERRORS: [(u64, &str, &str); 19] = [
     (2014, "DiscriminatorAlreadySet", "An account to initialize already has a discriminator"),
     (2015, "AccountInUse", "An account to create already has data or an owner other than the system program"),
     (2016, "CloseIntoItself", "An account to close is also the one to receive its lamports"),
+    (2017, "HasOneMismatch", "An account's data doesn't hold the key of the account it names"),
+    (2018, "ConstraintFailed", "An account's #[constraint] doesn't hold"),
 ];
 
 /// The system program, all zeros.
@@ -174,6 +176,12 @@ pub struct AccField {
     /// `#[close(to = d)]`: after the instruction succeeds, its lamports go
     /// to account `d`, its data is zeroed and it goes to the system program.
     pub close: Option<String>,
+    /// `#[has_one(f)]`: field `f` of its data is the key of account `f`;
+    /// with the error to return instead of 2017, if given.
+    pub has_one: Vec<(String, Option<String>)>,
+    /// `#[constraint(expr)]`, `#[constraint(expr, Error::X)]`: a condition
+    /// on the loaded accounts, and the error if it fails (else 2018).
+    pub constraints: Vec<(String, Option<String>)>,
     /// `#[seeds(..)]`: the account is this program's address for them, with
     /// the canonical bump, which the struct holds as `name_bump`.
     pub seeds: Option<Vec<Seed>>,
@@ -658,6 +666,33 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
         let d = f.discriminator.or(f.data.as_deref().map(discriminator)).unwrap_or(0);
         s.push_str(&format!("    sol::store_u64(a{k} + 88, {d:#x});\n"));
     }
+    // `#[has_one]` and `#[constraint]`, on the loaded struct.
+    let mut checks = String::new();
+    for (k, f) in fields.iter().enumerate() {
+        let who = format!("account `{}` ({k})", f.name);
+        for (field, err) in &f.has_one {
+            let j = index(field, "`#[has_one(..)]`")?;
+            if f.data.is_none() || j == k {
+                return Err(Error::at(f.pos, format!("`{}`: `#[has_one({field})]` is for an `Account<T>` whose `T` has a field `{field}` holding another account's key", f.name)));
+            }
+            let key = if fields[j].data.is_some() { format!("s.{field}_info.key.as_ptr()") } else { format!("s.{field}.key.as_ptr()") };
+            let words = (0..4).map(|i| format!("sol::load_u64(h{k}_{j} + {}) != sol::load_u64(k{k}_{j} + {})", 8 * i, 8 * i)).collect::<Vec<_>>().join(" || ");
+            checks.push_str(&format!(
+                "    let h{k}_{j}: u64 = s.{}.{field}.as_ptr();\n    let k{k}_{j}: u64 = {key};\n    if {words} {{\n        sol::log(\"{who}: its `{field}` isn't account `{field}`\");\n        return {};\n    }}\n",
+                f.name,
+                err.as_deref().unwrap_or("2017")
+            ));
+        }
+        for (expr, err) in &f.constraints {
+            checks.push_str(&format!(
+                "    if !({expr}) {{\n        sol::log(\"{who}: a constraint doesn't hold\");\n        return {};\n    }}\n",
+                err.as_deref().unwrap_or("2018")
+            ));
+        }
+    }
+    if !checks.is_empty() {
+        s.push_str(&format!("    let checked = {name}__check({name}::at({STRUCT_AT:#x}));\n    if checked != 0 {{\n        return checked;\n    }}\n"));
+    }
     s.push_str(&format!("    {STRUCT_AT:#x}\n}}\n\n"));
     // Seeds from instruction arguments need the dispatcher, which knows
     // where they are.
@@ -668,6 +703,11 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
     } else {
         String::new()
     };
+    if !checks.is_empty() {
+        // Each account by its name, for the conditions.
+        let names: String = slots.iter().map(|(n, _, _)| format!("    let {n} = s.{n};\n")).collect();
+        s.push_str(&format!("{vis}fn {name}__check(s: &mut {name}) -> u64 {{\n{names}    let program_id = s.program_id;\n{checks}    0\n}}\n\n"));
+    }
     // After the instruction succeeds: the accounts it closes.
     s.push_str(&format!("{vis}fn {name}__finish() -> u64 {{\n"));
     for (k, f) in fields.iter().enumerate() {
@@ -818,11 +858,12 @@ fn entrypoint(input: u64) -> u64 {
         }}
 {checks}        let a = {}__try_load();
         if a < 0x1_0000_0000 {{
-            return a;
-        }}
-        r = {}({}::at(a){call_args});
-        if r == 0 {{
-            r = {}__finish();
+            r = a;
+        }} else {{
+            r = {}({}::at(a){call_args});
+            if r == 0 {{
+                r = {}__finish();
+            }}
         }}
     }}
 ",
@@ -1078,6 +1119,10 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             }
             if let Some(d) = &f.close {
                 parts.push(format!("\"close\": {}", json_str(d)));
+            }
+            if !f.has_one.is_empty() {
+                let list: Vec<String> = f.has_one.iter().map(|h| json_str(&h.0)).collect();
+                parts.push(format!("\"hasOne\": [{}]", list.join(", ")));
             }
             if let Some(p) = &f.payer {
                 parts.push(format!("\"payer\": {}", json_str(p)));

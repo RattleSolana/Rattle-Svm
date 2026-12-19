@@ -582,9 +582,11 @@ impl Parser {
                 return Err(self.unexpected("`[`"));
             }
             let text = self.skip_group()?;
-            let inner = text.trim().trim_start_matches('[').trim_end_matches(']').trim();
+            let inner = text.trim();
+            let inner = inner.strip_prefix('[').unwrap_or(inner);
+            let inner = inner.strip_suffix(']').unwrap_or(inner).trim();
             let (name, args) = match inner.split_once('(') {
-                Some((n, rest)) => (n.trim().to_string(), rest.trim_end().trim_end_matches(')').trim().to_string()),
+                Some((n, rest)) => (n.trim().to_string(), rest.trim_end().strip_suffix(')').unwrap_or(rest).trim().to_string()),
                 None => (inner.to_string(), String::new()),
             };
             out.push((name, args, pos));
@@ -635,6 +637,8 @@ impl Parser {
                 payer: None,
                 space: None,
                 close: None,
+                has_one: Vec::new(),
+                constraints: Vec::new(),
                 seeds: None,
                 token: None,
                 mint: false,
@@ -705,6 +709,40 @@ impl Parser {
                         Some(("to", v)) if !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_') => f.close = Some(v.to_string()),
                         _ => return Err(Error::at(apos, "`#[close(..)]` takes `to = account`, which receives the lamports")),
                     },
+                    "has_one" | "constraint" => {
+                        // The condition, then the error after the last
+                        // top-level comma, if it is a path.
+                        let mut depth = 0i32;
+                        let mut cut = None;
+                        for (i, c) in args.char_indices() {
+                            match c {
+                                '(' | '[' | '{' => depth += 1,
+                                ')' | ']' | '}' => depth -= 1,
+                                ',' if depth == 0 => cut = Some(i),
+                                _ => {}
+                            }
+                        }
+                        let (head, err) = match cut {
+                            Some(i) => (args[..i].trim().to_string(), Some(args[i + 1..].split_whitespace().collect::<String>())),
+                            None => (args.trim().to_string(), None),
+                        };
+                        if let Some(e) = &err {
+                            if !e.contains("::") || !e.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') {
+                                return Err(Error::at(apos, format!("`#[{a}(..)]`: after the comma comes an error, such as `MyError::Denied`")));
+                            }
+                        }
+                        if head.is_empty() {
+                            return Err(Error::at(apos, format!("`#[{a}(..)]` needs {}", if a == "has_one" { "a field's name" } else { "a condition" })));
+                        }
+                        if a == "has_one" {
+                            if !head.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                                return Err(Error::at(apos, "`#[has_one(..)]` takes the name of a field of the account's data, which is also the name of an account"));
+                            }
+                            f.has_one.push((head, err));
+                        } else {
+                            f.constraints.push((head, err));
+                        }
+                    }
                     "mint" if args.is_empty() => f.mint = true,
                     "mint" if args == "no_extensions" => {
                         f.mint = true;
@@ -725,7 +763,7 @@ impl Parser {
                     }
                     other => {
                         return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))
-                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint", "close"])));
+                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint", "close", "has_one", "constraint"])));
                     }
                 }
             }
