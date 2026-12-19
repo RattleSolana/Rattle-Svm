@@ -17,6 +17,7 @@ the compiler.
 - [Statements and blocks](#statements-and-blocks)
 - [Checked arithmetic](#checked-arithmetic)
 - [Builtins](#builtins)
+- [Accounts and instructions](#accounts-and-instructions)
 - [Cross-program calls](#cross-program-calls)
 - [What the prover reads and rattle-svm sets aside](#what-the-prover-reads-and-rattle-svm-sets-aside)
 - [Limits](#limits)
@@ -642,6 +643,78 @@ fn entrypoint(input: u64) -> u64 {
     0
 }
 ```
+
+## Accounts and instructions
+
+Instead of finding and checking accounts in the input by hand, a program
+can declare them, and the compiler writes the parsing, the checks and the
+dispatch. The result is ordinary Rattle, so nothing about it is hidden
+from the optimizer or the reference interpreter.
+
+```rust
+use sol::log_u64;
+
+#[repr(C)]
+struct Counter {
+    count: u64,
+}
+
+#[accounts]
+struct Bump {
+    #[signer]
+    user: Account,
+    #[writable]
+    counter: Account<Counter>,
+}
+
+#[instruction(0)]
+fn bump(a: &Bump, by: u64) -> u64 {
+    a.counter.count += by;
+    log_u64(a.counter.count, a.counter_info.lamports, 0, 0, 0);
+    0
+}
+```
+
+**`#[accounts] struct S { .. }`** declares the accounts an instruction takes,
+in order. Each field is an `Account` (any account) or an `Account<T>` (one
+whose data is a `T`), with attributes for what to check:
+
+| Attribute | Checks |
+|---|---|
+| `#[signer]` | the account signed the transaction |
+| `#[writable]` (or `#[mut]`) | it was passed writable |
+| `#[owner(program)]` | this program owns it; the default for `Account<T>` |
+| `#[owner("base58")]` | that address owns it |
+| `#[address("base58")]` | it is that address |
+| `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian |
+
+An `Account<T>` also needs at least `T::SIZE` bytes of data. No account may
+be passed twice among the declared ones; more accounts may follow them.
+The struct the program receives holds, for each account, a reference:
+`name` is the `T` for an `Account<T>` (so `a.counter.count` is its data) or
+the account's header (`AccountInfo`: `key`, `owner`, `lamports`,
+`data_len`, `is_signer`, `is_writable`, `executable`) for an `Account`;
+`name_info` is the header of an `Account<T>`. A `#[writable]` account's
+references are `&mut`; any other's are `&`, so writing to an account that
+wasn't checked writable doesn't compile. `program_id` is the address of
+the program's id.
+
+**`#[instruction(N)] fn f(accounts: &S, args..) -> u64`** makes `f` the
+handler of instruction `N` (0 to 255). The program's entry point is then
+generated: it reads the first byte of the instruction data, checks the
+data's length against the arguments (integers and `bool`, little-endian,
+packed after the first byte), loads and checks the accounts, and calls the
+handler. Instructions belong at the top level of the root file, and a
+program with them has no entry point of its own.
+
+A failed check returns its own error code and logs which account failed
+and why, for example `account `pool` (1): must be writable`; the codes are
+listed in [IDL.md](IDL.md). Without instructions, `S::load(input)` in a
+program's own entry point loads and checks the accounts the same way, and
+aborts if a check fails.
+
+The accounts API uses the last 2 KiB of the heap (from `0x3_0000_7800`);
+the rest is the program's.
 
 ## Cross-program calls
 

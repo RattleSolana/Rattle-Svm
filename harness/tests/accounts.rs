@@ -1,0 +1,228 @@
+//! `#[accounts]` and `#[instruction]`: examples/amm_accounts.rt in Solana's
+//! VM. Its swaps must match the hand-written AMM's formula exactly, and
+//! every account check the compiler generates must refuse what it should,
+//! with its own error code, and leave the pool untouched.
+
+use litesvm::LiteSVM;
+use solana_account::Account;
+use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_message::Message;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+
+fn program(optimize: bool) -> Vec<u8> {
+    let path = format!("{}/../examples/amm_accounts.rt", env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(&path).unwrap();
+    let out = rattle_svm::compile_with(&src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{path}:{e}"));
+    rattle_svm::elf::write(&out)
+}
+
+/// The reference: the same formula in 128-bit Rust.
+fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64 {
+    let fee = amount_in / 1000 * 3 + (amount_in % 1000) * 3 / 1000;
+    let dx = (amount_in - fee) as u128;
+    (reserve_out as u128 * dx / (reserve_in as u128 + dx)) as u64
+}
+
+struct Setup {
+    svm: LiteSVM,
+    id: Address,
+    user: Keypair,
+    pool: Address,
+}
+
+fn setup(optimize: bool) -> Setup {
+    let mut svm = LiteSVM::new().with_mainnet_features();
+    let id = Address::new_unique();
+    svm.add_program(id, &program(optimize)).unwrap();
+    let user = Keypair::new();
+    svm.airdrop(&user.pubkey(), 10_000_000_000).unwrap();
+    let pool = Address::new_unique();
+    svm.set_account(pool, Account { lamports: 1_000_000_000, data: vec![0; 24], owner: id, executable: false, rent_epoch: 0 }).unwrap();
+    Setup { svm, id, user, pool }
+}
+
+fn data(tag: u8, a: u64, b: u64) -> Vec<u8> {
+    let mut d = vec![tag];
+    d.extend_from_slice(&a.to_le_bytes());
+    d.extend_from_slice(&b.to_le_bytes());
+    d
+}
+
+/// Sends one instruction with these accounts; the user always pays.
+fn send(s: &mut Setup, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Result<Vec<String>, (String, Vec<String>)> {
+    let ix = Instruction { program_id: s.id, accounts, data };
+    s.svm.expire_blockhash();
+    let tx = Transaction::new(&[&s.user], Message::new(&[ix], Some(&s.user.pubkey())), s.svm.latest_blockhash());
+    s.svm.send_transaction(tx).map(|m| m.logs).map_err(|e| (format!("{:?}", e.err), e.meta.logs))
+}
+
+fn usual(s: &Setup) -> Vec<AccountMeta> {
+    vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new(s.pool, false)]
+}
+
+fn reserves(s: &Setup) -> (u64, u64, u64) {
+    let d = s.svm.get_account(&s.pool).unwrap().data;
+    let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+    (word(0), word(8), word(16))
+}
+
+#[test]
+fn swaps_match_the_formula() {
+    for optimize in [true, false] {
+        let mut s = setup(optimize);
+        let (mut x, mut y) = (1_000_000_000_000u64, 5_000_000_000_000u64);
+        let accounts = usual(&s);
+        send(&mut s, accounts, data(0, x, y)).unwrap();
+        assert_eq!(reserves(&s), (1, x, y));
+        let mut r: u64 = 7;
+        for i in 0..100 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            let x_for_y = i % 2 == 0;
+            let (rin, rout) = if x_for_y { (x, y) } else { (y, x) };
+            let amount = 1 + r % (rin / 10);
+            let want = amount_out(amount, rin, rout);
+            let accounts = usual(&s);
+            send(&mut s, accounts, data(if x_for_y { 1 } else { 2 }, amount, want)).unwrap_or_else(|(e, l)| panic!("swap {i}: {e} {l:#?}"));
+            if x_for_y {
+                x += amount;
+                y -= want;
+            } else {
+                y += amount;
+                x -= want;
+            }
+            assert_eq!(reserves(&s), (1, x, y), "swap {i}");
+        }
+        // The program's own errors still come through.
+        let want = amount_out(1000, x, y);
+        let accounts = usual(&s);
+        let (err, _) = send(&mut s, accounts, data(1, 1000, want + 1)).unwrap_err();
+        assert!(err.contains("Custom(5)"), "{err}");
+    }
+}
+
+/// Each generated check: what it refuses, the code, and the log line.
+#[test]
+fn the_generated_checks_refuse_what_they_should() {
+    for optimize in [true, false] {
+        let mut s = setup(optimize);
+        let accounts = usual(&s);
+        send(&mut s, accounts, data(0, 1_000_000, 1_000_000)).unwrap();
+        let before = reserves(&s);
+        let user = s.user.pubkey();
+        let pool = s.pool;
+
+        // An owner other than the program; data too small.
+        let foreign = Address::new_unique();
+        s.svm.set_account(foreign, Account { lamports: 1_000_000_000, data: vec![0; 24], owner: Address::new_unique(), executable: false, rent_epoch: 0 }).unwrap();
+        let small = Address::new_unique();
+        s.svm.set_account(small, Account { lamports: 1_000_000_000, data: vec![0; 16], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+
+        let cases: Vec<(&str, Vec<AccountMeta>, Vec<u8>, u32, &str)> = vec![
+            ("too few accounts", vec![AccountMeta::new(user, true)], data(1, 1000, 0), 2000, "needs 2 accounts"),
+            ("the pool read-only", vec![AccountMeta::new(user, true), AccountMeta::new_readonly(pool, false)], data(1, 1000, 0), 2003, "account `pool` (1): must be writable"),
+            ("someone else's pool", vec![AccountMeta::new(user, true), AccountMeta::new(foreign, false)], data(1, 1000, 0), 2004, "account `pool` (1): not owned by this program"),
+            ("a pool too small", vec![AccountMeta::new(user, true), AccountMeta::new(small, false)], data(1, 1000, 0), 2005, "account `pool` (1): data too small"),
+            ("the same account twice", vec![AccountMeta::new(user, true), AccountMeta::new(user, true)], data(1, 1000, 0), 2001, "account `pool` (1): passed twice"),
+            ("an unknown instruction", usual(&s), data(9, 1000, 0), 100, "unknown instruction"),
+            ("too little data", usual(&s), vec![1, 2, 3], 101, "swap_x: the instruction data must be 17 bytes"),
+            ("no data", usual(&s), vec![], 101, "no instruction: the data is empty"),
+        ];
+        for (what, accounts, d, code, log) in cases {
+            let (err, logs) = send(&mut s, accounts, d).expect_err(what);
+            assert!(err.contains(&format!("Custom({code})")), "{what}: {err}");
+            assert!(logs.iter().any(|l| l.contains(log)), "{what}: {logs:#?}");
+            assert_eq!(reserves(&s), before, "{what}");
+        }
+
+        // The user as a non-signer: a transaction where someone else pays
+        // and the user is passed without signing.
+        let payer = Keypair::new();
+        s.svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+        let ix = Instruction {
+            program_id: s.id,
+            accounts: vec![AccountMeta::new_readonly(user, false), AccountMeta::new(pool, false)],
+            data: data(1, 1000, 0),
+        };
+        s.svm.expire_blockhash();
+        let tx = Transaction::new(&[&payer], Message::new(&[ix], Some(&payer.pubkey())), s.svm.latest_blockhash());
+        let e = s.svm.send_transaction(tx).expect_err("a swap the user didn't sign");
+        assert!(format!("{:?}", e.err).contains("Custom(2002)"), "{:?}", e.err);
+        assert!(e.meta.logs.iter().any(|l| l.contains("account `user` (0): must sign")), "{:#?}", e.meta.logs);
+        assert_eq!(reserves(&s), before);
+
+        // Extra accounts after the declared ones are allowed and ignored.
+        let mut accounts = usual(&s);
+        accounts.push(AccountMeta::new_readonly(foreign, false));
+        let want = amount_out(1000, before.1, before.2);
+        send(&mut s, accounts, data(1, 1000, want)).unwrap();
+    }
+}
+
+/// `#[owner("…")]`, `#[address("…")]`, `#[discriminator(N)]`, and loading
+/// the accounts by hand with `S::load` in a program's own entry point.
+#[test]
+fn addresses_owners_discriminators_and_load() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Vault { tag: u64, amount: u64 }
+#[accounts]
+struct Use {
+    #[address("11111111111111111111111111111111")]
+    system: Account,
+    #[owner("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")]
+    token_account: Account,
+    #[discriminator(0x5641554c54)]
+    vault: Account<Vault>,
+}
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let a = Use::load(input);
+    log_u64(a.vault.amount, a.vault_info.lamports, a.token_account.data_len, 0, 0);
+    0
+}"#;
+    let token_program = Address::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    for optimize in [true, false] {
+        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let mut svm = LiteSVM::new().with_mainnet_features();
+        let id = Address::new_unique();
+        svm.add_program(id, &rattle_svm::elf::write(&out)).unwrap();
+        let payer = Keypair::new();
+        svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+        let token = Address::new_unique();
+        svm.set_account(token, Account { lamports: 5, data: vec![0; 165], owner: token_program, executable: false, rent_epoch: 0 }).unwrap();
+        let fake_token = Address::new_unique();
+        svm.set_account(fake_token, Account { lamports: 5, data: vec![0; 165], owner: Address::new_unique(), executable: false, rent_epoch: 0 }).unwrap();
+        let mut vault_data = 0x5641554c54u64.to_le_bytes().to_vec();
+        vault_data.extend_from_slice(&77u64.to_le_bytes());
+        let vault = Address::new_unique();
+        svm.set_account(vault, Account { lamports: 9, data: vault_data.clone(), owner: id, executable: false, rent_epoch: 0 }).unwrap();
+        vault_data[0] ^= 1;
+        let bad_vault = Address::new_unique();
+        svm.set_account(bad_vault, Account { lamports: 9, data: vault_data, owner: id, executable: false, rent_epoch: 0 }).unwrap();
+        let system = Address::from_str_const("11111111111111111111111111111111");
+
+        let mut send = |accounts: Vec<Address>| {
+            let ix = Instruction { program_id: id, accounts: accounts.into_iter().map(|a| AccountMeta::new_readonly(a, false)).collect(), data: vec![] };
+            svm.expire_blockhash();
+            let tx = Transaction::new(&[&payer], Message::new(&[ix], Some(&payer.pubkey())), svm.latest_blockhash());
+            svm.send_transaction(tx).map(|m| m.logs).map_err(|e| e.meta.logs)
+        };
+        let logs = send(vec![system, token, vault]).unwrap_or_else(|l| panic!("{l:#?}"));
+        assert!(logs.iter().any(|l| l == "Program log: 0x4d, 0x9, 0xa5, 0x0, 0x0"), "{logs:#?}");
+        // `S::load` aborts on a failed check, after logging which one.
+        for (accounts, why) in [
+            (vec![token, token, vault], "account `system` (0): must be 11111111111111111111111111111111"),
+            (vec![system, fake_token, vault], "account `token_account` (1): must be owned by TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+            (vec![system, token, bad_vault], "account `vault` (2): wrong discriminator"),
+        ] {
+            let logs = send(accounts).expect_err(why);
+            assert!(logs.iter().any(|l| l.contains(why)), "{why}: {logs:#?}");
+            assert!(logs.iter().any(|l| l.contains("Use: the accounts failed their checks")), "{logs:#?}");
+        }
+    }
+}

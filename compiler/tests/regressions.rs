@@ -238,3 +238,76 @@ fn entrypoint() -> u64 {
     let e = rattle_svm::compile("struct O { x: &Nope }\nfn entrypoint() -> u64 { 0 }").unwrap_err();
     assert!(e.to_string().contains("unknown struct `Nope`"), "{e}");
 }
+
+/// `#[accounts]` and `#[instruction]`: the interpreter runs the code they
+/// expand into (with no accounts and no data, the dispatcher says so), and
+/// misuse gets a specific error.
+#[test]
+fn accounts_and_instructions() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/amm_accounts.rt")).unwrap();
+    rattle_svm::compile(&src).unwrap();
+    let program = rattle_svm::parse_program(&src).unwrap();
+    let run = |input: Vec<u8>| interp::run(&program, Config { input, ..Config::default() });
+    let id = [7u8; 32];
+    // No accounts, no data.
+    let mut empty = vec![0u8; 16];
+    empty.extend_from_slice(&id);
+    let o = run(empty);
+    assert_eq!(o.result, Ok(101));
+    assert_eq!(o.logs, vec!["no instruction: the data is empty".to_string()]);
+    // init(1000, 2000) with a signing user and a pool the program owns, as
+    // Solana lays out the input; then the same with the pool not writable.
+    let init: Vec<u8> = [vec![0u8], 1000u64.to_le_bytes().to_vec(), 2000u64.to_le_bytes().to_vec()].concat();
+    let o = run(input(&[([1; 32], true, true, [0; 32], 0), ([2; 32], false, true, id, 24)], &init, &id));
+    assert_eq!(o.result, Ok(0), "{:?}", o.logs);
+    assert_eq!(o.logs[1], "0x3e8, 0x7d0, 0x0, 0x0, 0x0");
+    let o = run(input(&[([1; 32], true, true, [0; 32], 0), ([2; 32], false, false, id, 24)], &init, &id));
+    assert_eq!(o.result, Ok(2003));
+    assert_eq!(o.logs, vec!["account `pool` (1): must be writable".to_string()]);
+
+    let pool = "#[repr(C)]\nstruct P { a: u64 }\n";
+    let cases = [
+        ("#[accounts]\nstruct A { #[sigher] u: Account }\nfn entrypoint() -> u64 { 0 }", "did you mean `signer`?"),
+        ("#[accounts]\nstruct A { u: Signer }\nfn entrypoint() -> u64 { 0 }", "is an `Account` or an `Account<T>`"),
+        ("#[accounts]\nstruct A { #[owner(me)] u: Account }\nfn entrypoint() -> u64 { 0 }", "takes `program` or a base58 address"),
+        ("#[accounts]\nstruct A { #[address(\"0OIl\")] u: Account }\nfn entrypoint() -> u64 { 0 }", "isn't a base58 address"),
+        ("#[accounts]\nstruct A { u: Account, u: Account }\nfn entrypoint() -> u64 { 0 }", "two accounts named `u`"),
+        ("#[accounts]\nstruct A { }\nfn entrypoint() -> u64 { 0 }", "declares no accounts"),
+        ("#[accounts]\nstruct A { u: Account }\n#[instruction(0)]\nfn f(x: u64) -> u64 { 0 }", "first parameter is its accounts"),
+        ("#[accounts]\nstruct A { u: Account }\n#[instruction(0)]\nfn f(a: &A) { }", "returns a `u64`"),
+        ("#[accounts]\nstruct A { u: Account }\n#[instruction(0)]\nfn f(a: &A, s: &str) -> u64 { 0 }", "can't be a `&str`"),
+        ("#[accounts]\nstruct A { u: Account }\n#[instruction(3)]\nfn f(a: &A) -> u64 { 0 }\n#[instruction(3)]\nfn g(a: &A) -> u64 { 0 }", "are both instruction 3"),
+        ("#[accounts]\nstruct A { u: Account }\n#[instruction(0)]\nfn f(a: &A) -> u64 { 0 }\nfn entrypoint() -> u64 { 0 }", "gets its entry point from them"),
+        ("#[accounts]\nstruct A { u: Account }\n#[instruction(256)]\nfn f(a: &A) -> u64 { 0 }", "from 0 to 255"),
+        ("#[accounts]\nstruct A { u: Account }\n#[instruction(0)]\nfn f(a: &A) -> u64 { a.u.lamports = 1; 0 }", "needs a `&mut AccountInfo`"),
+        ("#[accounts]\nstruct A { p: Account<P> }\n#[instruction(0)]\nfn f(a: &A) -> u64 { a.p.a = 1; 0 }", "needs a `&mut P`"),
+    ];
+    for (src, want) in cases {
+        let src = format!("{pool}{src}");
+        let e = rattle_svm::compile(&src).unwrap_err().render();
+        assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+}
+
+/// Solana's serialized input: each account (key, signer, writable, owner,
+/// data length) with zeroed data, then the instruction data and program id.
+fn input(accounts: &[([u8; 32], bool, bool, [u8; 32], usize)], data: &[u8], program_id: &[u8; 32]) -> Vec<u8> {
+    let mut v = (accounts.len() as u64).to_le_bytes().to_vec();
+    for (key, signer, writable, owner, len) in accounts {
+        v.extend_from_slice(&[0xff, *signer as u8, *writable as u8, 0]);
+        v.extend_from_slice(&(*len as u32).to_le_bytes());
+        v.extend_from_slice(key);
+        v.extend_from_slice(owner);
+        v.extend_from_slice(&1_000_000u64.to_le_bytes());
+        v.extend_from_slice(&(*len as u64).to_le_bytes());
+        v.extend(std::iter::repeat_n(0u8, len + 10240));
+        while v.len() % 8 != 0 {
+            v.push(0);
+        }
+        v.extend_from_slice(&0u64.to_le_bytes());
+    }
+    v.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    v.extend_from_slice(data);
+    v.extend_from_slice(program_id);
+    v
+}

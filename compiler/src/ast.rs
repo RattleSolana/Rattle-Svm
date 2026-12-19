@@ -111,6 +111,9 @@ impl Type {
 #[derive(Clone, Debug)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// The `#[accounts]` structs, `#[instruction]` functions and `#[error]`
+    /// enums, as `--idl` describes them.
+    pub interface: crate::accounts::Interface,
 }
 
 #[derive(Clone, Debug)]

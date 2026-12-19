@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+//! The constant-product AMM of `amm.rt`, with its accounts and
+//! instructions declared. The compiler writes the parts `amm.rt` does by
+//! hand: it finds each account in the input, checks it (signer, writable,
+//! owner, size), decodes each instruction's arguments, and dispatches on
+//! the instruction data's first byte. A failed check returns its own error
+//! code and logs which account failed and why (docs/IDL.md lists them).
+//!
+//! Instruction data: one byte naming the instruction, then its arguments,
+//! little-endian.
+//!   0  init(reserve_x: u64, reserve_y: u64)  accounts: payer (signs), pool
+//!   1  swap_x(amount_in: u64, min_out: u64)  accounts: user (signs), pool
+//!   2  swap_y(amount_in: u64, min_out: u64)  accounts: user (signs), pool
+//!
+//! The pool is an account this program owns, with at least 24 bytes of data.
+
+use sol::{log, log_u64};
+
+const ALREADY_INITIALIZED: u64 = 3;
+const NOT_INITIALIZED: u64 = 4;
+const SLIPPAGE: u64 = 5;
+const ZERO_AMOUNT: u64 = 6;
+const NO_LIQUIDITY: u64 = 7;
+
+/// The fee, in thousandths of the amount paid in.
+const FEE_PER_THOUSAND: u64 = 3;
+
+#[repr(C)]
+struct Pool {
+    initialized: u64,
+    reserve_x: u64,
+    reserve_y: u64,
+}
+
+#[accounts]
+struct Init {
+    #[signer]
+    payer: Account,
+    #[writable]
+    pool: Account<Pool>,
+}
+
+#[accounts]
+struct Swap {
+    #[signer]
+    user: Account,
+    #[writable]
+    pool: Account<Pool>,
+}
+
+/// What a swap pays out: the constant-product price, after the fee, rounded
+/// down, so that the product of the reserves never falls.
+fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64 {
+    let fee = amount_in / 1000 * FEE_PER_THOUSAND + (amount_in % 1000) * FEE_PER_THOUSAND / 1000;
+    let in_after_fee = (amount_in - fee) as u128;
+    (reserve_out as u128 * in_after_fee / (reserve_in as u128 + in_after_fee)) as u64
+}
+
+#[instruction(0)]
+fn init(a: &Init, reserve_x: u64, reserve_y: u64) -> u64 {
+    if a.pool.initialized != 0 {
+        return ALREADY_INITIALIZED;
+    }
+    if reserve_x == 0 || reserve_y == 0 {
+        return ZERO_AMOUNT;
+    }
+    a.pool.reserve_x = reserve_x;
+    a.pool.reserve_y = reserve_y;
+    a.pool.initialized = 1;
+    log("pool initialized: reserve x, reserve y");
+    log_u64(reserve_x, reserve_y, 0, 0, 0);
+    0
+}
+
+fn swap(pool: &mut Pool, x_for_y: bool, amount_in: u64, min_out: u64) -> u64 {
+    if pool.initialized == 0 {
+        return NOT_INITIALIZED;
+    }
+    if amount_in == 0 {
+        return ZERO_AMOUNT;
+    }
+    let reserve_in = if x_for_y { pool.reserve_x } else { pool.reserve_y };
+    let reserve_out = if x_for_y { pool.reserve_y } else { pool.reserve_x };
+    let out = amount_out(amount_in, reserve_in, reserve_out);
+    if out == 0 || out >= reserve_out {
+        return NO_LIQUIDITY;
+    }
+    if out < min_out {
+        log("slippage: would receive");
+        log_u64(out, min_out, 0, 0, 0);
+        return SLIPPAGE;
+    }
+    if x_for_y {
+        pool.reserve_x = reserve_in + amount_in;
+        pool.reserve_y = reserve_out - out;
+    } else {
+        pool.reserve_y = reserve_in + amount_in;
+        pool.reserve_x = reserve_out - out;
+    }
+    log("swap: in, out, reserve in, reserve out");
+    log_u64(amount_in, out, reserve_in + amount_in, reserve_out - out, 0);
+    0
+}
+
+#[instruction(1)]
+fn swap_x(a: &Swap, amount_in: u64, min_out: u64) -> u64 {
+    swap(a.pool, true, amount_in, min_out)
+}
+
+#[instruction(2)]
+fn swap_y(a: &Swap, amount_in: u64, min_out: u64) -> u64 {
+    swap(a.pool, false, amount_in, min_out)
+}

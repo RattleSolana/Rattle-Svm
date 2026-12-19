@@ -5,6 +5,7 @@
 pub mod asm;
 pub mod ast;
 pub mod codegen;
+pub mod accounts;
 pub mod elf;
 pub mod interp;
 pub mod error;

@@ -9,9 +9,19 @@
 //! * `requires { .. }` and `ensures name { .. }` clauses, kept as text;
 //! * `ghost { .. };` items and statements, and `prove! { .. };` statements.
 
+use crate::accounts;
 use crate::ast::*;
 use crate::error::{Error, Pos};
 use crate::lexer::{Tok, Token};
+
+/// A number as written in an attribute: decimal or `0x` hex, with `_`s.
+fn parse_number(text: &str) -> Option<u64> {
+    let t = text.trim().replace('_', "");
+    match t.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => t.parse().ok(),
+    }
+}
 
 /// The deepest the syntax tree may be. Real programs stay far below it.
 const MAX_DEPTH: usize = 256;
@@ -20,9 +30,27 @@ const MAX_DEPTH: usize = 256;
 const KEYWORDS: [&str; 12] = ["return", "let", "mut", "if", "else", "while", "loop", "break", "continue", "const", "struct", "match"];
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
-    let mut p = Parser { tokens, i: 0, depth: 0 };
-    let items = p.items(false)?;
-    Ok(Program { items })
+    let mut p = Parser::new(tokens);
+    let mut items = p.items(false)?;
+    // The `#[instruction]` functions get an entry point that dispatches.
+    if let Some(first) = p.interface.instructions.first() {
+        let pos = first.pos;
+        let own_entry = items.iter().find_map(|i| match i {
+            Item::Fn(f) if f.name == "entrypoint" || f.attrs.iter().any(|a| a == "entrypoint") => Some(f.pos),
+            _ => None,
+        });
+        if let Some(epos) = own_entry {
+            return Err(Error::at(epos, "a program with `#[instruction]` functions gets its entry point from them")
+                .help("remove this entry point; the instructions are dispatched by their first data byte"));
+        }
+        let mut src = String::new();
+        if !p.top_helpers {
+            src.push_str(&accounts::helpers(false));
+        }
+        src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors)?);
+        items.extend(p.generated(&src, pos)?);
+    }
+    Ok(Program { items, interface: p.interface })
 }
 
 struct Parser {
@@ -33,9 +61,32 @@ struct Parser {
     /// and a too-deep tree would overflow the stack (and crash the
     /// playground's browser tab) instead of giving an error.
     depth: usize,
+    /// Items an item expanded into, beyond the one it returned.
+    pending: Vec<Item>,
+    /// For each module being parsed, innermost last: whether it already
+    /// has the helpers an `#[accounts]` struct needs.
+    helpers: Vec<bool>,
+    /// Whether the file's top level got them.
+    top_helpers: bool,
+    interface: accounts::Interface,
 }
 
 impl Parser {
+    fn new(tokens: Vec<Token>) -> Parser {
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default() }
+    }
+
+    /// Parses generated source as items, every token placed at `pos` so that
+    /// an error in it points at what it was generated from.
+    fn generated(&mut self, src: &str, pos: Pos) -> Result<Vec<Item>, Error> {
+        let mut tokens = crate::lexer::lex(src)?;
+        for t in &mut tokens {
+            t.pos = pos;
+        }
+        let mut p = Parser::new(tokens);
+        p.items(false)
+    }
+
     /// One level deeper; an error past the limit.
     fn deeper(&mut self) -> Result<(), Error> {
         self.depth += 1;
@@ -193,6 +244,14 @@ impl Parser {
                         }
                     }
                 }
+                if name == "instruction" {
+                    let inside = text.split_once('(').and_then(|(_, r)| r.rsplit_once(')')).map(|(n, _)| n.trim().to_string());
+                    let tag = inside.as_deref().and_then(parse_number).filter(|n| *n <= 255);
+                    match tag {
+                        Some(n) => names.push(format!("instruction={n}")),
+                        None => return Err(Error::at(self.pos(), "`#[instruction(N)]` takes a number from 0 to 255")),
+                    }
+                }
                 names.push(name.to_string());
             }
         }
@@ -210,11 +269,17 @@ impl Parser {
 
     fn items_inner(&mut self, inner: bool) -> Result<Vec<Item>, Error> {
         let mut items = Vec::new();
+        self.helpers.push(false);
         while !self.at_eof() && !(inner && self.is_punct("}")) {
             if let Some(item) = self.item()? {
                 items.push(item);
             }
+            items.append(&mut self.pending);
         }
+        if self.helpers.len() == 1 {
+            self.top_helpers = self.helpers[0];
+        }
+        self.helpers.pop();
         Ok(items)
     }
 
@@ -288,9 +353,15 @@ impl Parser {
         if self.eat_ident("fn") {
             let mut f = self.function(attrs, pos)?;
             f.public = public;
+            if let Some(tag) = f.attrs.iter().find_map(|a| a.strip_prefix("instruction=")) {
+                self.instruction(&f, tag.parse().unwrap_or(0))?;
+            }
             return Ok(Some(Item::Fn(f)));
         }
         if self.eat_ident("struct") {
+            if attrs.iter().any(|a| a == "accounts") {
+                return self.accounts_struct(public, pos).map(Some);
+            }
             let name = self.ident()?;
             self.expect_punct("{")?;
             let mut fields = Vec::new();
@@ -310,6 +381,123 @@ impl Parser {
             return Ok(Some(Item::Struct(StructDef { name, fields, packed, public, pos })));
         }
         Err(self.unexpected("`fn`, `const`, `struct`, `mod`, `use` or `ghost`"))
+    }
+
+    /// Records an `#[instruction(N)]` function: its first parameter is its
+    /// `#[accounts]` struct, the rest its arguments.
+    fn instruction(&mut self, f: &FnDef, tag: u8) -> Result<(), Error> {
+        if self.helpers.len() != 1 {
+            return Err(Error::at(f.pos, "`#[instruction]` functions belong at the top level of the root file"));
+        }
+        let Some(Type::Struct(accounts, _)) = f.params.first().map(|p| p.ty) else {
+            return Err(Error::at(f.pos, format!("`{}`: an instruction's first parameter is its accounts, `&S` for an `#[accounts] struct S`", f.name)));
+        };
+        if f.ret != Type::U64 {
+            return Err(Error::at(f.pos, format!("`{}`: an instruction returns a `u64`: 0, or an error code", f.name)));
+        }
+        let args = f.params[1..].iter().map(|p| (p.name.clone(), p.ty)).collect();
+        self.interface.instructions.push(accounts::Instr { tag, name: f.name.clone(), accounts: accounts.to_string(), args, pos: f.pos });
+        Ok(())
+    }
+
+    /// `#[name(args)]` attributes of an `#[accounts]` field: name, the text
+    /// inside the parentheses, and where.
+    fn field_attributes(&mut self) -> Result<Vec<(String, String, Pos)>, Error> {
+        let mut out = Vec::new();
+        while self.is_punct("#") {
+            let pos = self.pos();
+            self.bump();
+            if !self.is_punct("[") {
+                return Err(self.unexpected("`[`"));
+            }
+            let text = self.skip_group()?;
+            let inner = text.trim().trim_start_matches('[').trim_end_matches(']').trim();
+            let (name, args) = match inner.split_once('(') {
+                Some((n, rest)) => (n.trim().to_string(), rest.trim_end().trim_end_matches(')').trim().to_string()),
+                None => (inner.to_string(), String::new()),
+            };
+            out.push((name, args, pos));
+        }
+        Ok(out)
+    }
+
+    /// `#[accounts] struct S { #[signer] user: Account, pool: Account<Pool>, .. }`,
+    /// after `struct`: the items it expands into.
+    fn accounts_struct(&mut self, public: bool, pos: Pos) -> Result<Item, Error> {
+        let name = self.ident()?;
+        self.expect_punct("{")?;
+        let mut fields: Vec<accounts::AccField> = Vec::new();
+        while !self.eat_punct("}") {
+            let attrs = self.field_attributes()?;
+            let fpos = self.pos();
+            self.eat_ident("pub");
+            let fname = self.ident()?;
+            self.expect_punct(":")?;
+            let tpos = self.pos();
+            let ty = self.ident()?;
+            if ty != "Account" {
+                return Err(Error::at(tpos, format!("an `#[accounts]` field is an `Account` or an `Account<T>`, not a `{ty}`")));
+            }
+            let data = if self.eat_punct("<") {
+                let mut t = self.ident()?;
+                while self.eat_punct("::") {
+                    t = format!("{t}::{}", self.ident()?);
+                }
+                self.expect_punct(">")?;
+                Some(t)
+            } else {
+                None
+            };
+            if fields.iter().any(|f| f.name == fname) {
+                return Err(Error::at(fpos, format!("`{name}` has two accounts named `{fname}`")));
+            }
+            let owner = if data.is_some() { accounts::Owner::Program } else { accounts::Owner::Any };
+            let mut f = accounts::AccField { name: fname, data, signer: false, writable: false, owner, address: None, discriminator: None, pos: fpos };
+            for (a, args, apos) in attrs {
+                let quoted = || args.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(str::to_string);
+                match a.as_str() {
+                    "signer" => f.signer = true,
+                    "writable" | "mut" => f.writable = true,
+                    "owner" if args == "program" => f.owner = accounts::Owner::Program,
+                    "owner" => {
+                        let text = quoted().ok_or_else(|| Error::at(apos, "`#[owner(..)]` takes `program` or a base58 address in quotes"))?;
+                        let words = accounts::base58(&text, apos)?;
+                        f.owner = accounts::Owner::Key(text, words);
+                    }
+                    "address" => {
+                        let text = quoted().ok_or_else(|| Error::at(apos, "`#[address(..)]` takes a base58 address in quotes"))?;
+                        let words = accounts::base58(&text, apos)?;
+                        f.address = Some((text, words));
+                    }
+                    "discriminator" => {
+                        f.discriminator = Some(parse_number(&args).ok_or_else(|| Error::at(apos, "`#[discriminator(N)]` takes a number"))?);
+                    }
+                    other => {
+                        return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))
+                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator"])));
+                    }
+                }
+            }
+            fields.push(f);
+            if !self.eat_punct(",") {
+                self.expect_punct("}")?;
+                break;
+            }
+        }
+        let mut src = String::new();
+        let first_here = !self.helpers.last().copied().unwrap_or(true);
+        if first_here {
+            src.push_str(&accounts::helpers(public));
+            if let Some(h) = self.helpers.last_mut() {
+                *h = true;
+            }
+        }
+        src.push_str(&accounts::expand(&name, public, &fields, pos)?);
+        self.interface.structs.push(accounts::AccStruct { name, fields });
+        let mut items = self.generated(&src, pos)?;
+        let first = items.remove(0);
+        self.pending.extend(items);
+        Ok(first)
     }
 
     fn function(&mut self, attrs: Vec<String>, pos: Pos) -> Result<FnDef, Error> {

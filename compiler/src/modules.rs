@@ -51,6 +51,8 @@ struct Module {
 pub struct Files {
     pub names: Vec<String>,
     pub sources: Vec<String>,
+    /// What each file's interface declarations add up to.
+    pub interface: crate::accounts::Interface,
 }
 
 /// Loads the program whose root file is `root` (named `root_name`), reading
@@ -61,7 +63,7 @@ pub fn load(
     root: &str,
     read: &mut dyn FnMut(&str) -> Option<String>,
 ) -> (Result<Program, Error>, Files) {
-    let mut files = Files { names: vec![root_name.to_string()], sources: vec![root.to_string()] };
+    let mut files = Files { names: vec![root_name.to_string()], sources: vec![root.to_string()], interface: Default::default() };
     let result = load_in(&mut files, read).map_err(|e| annotate(e, &files));
     (result, files)
 }
@@ -82,10 +84,13 @@ pub fn annotate(mut e: Error, files: &Files) -> Error {
 fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> Result<Program, Error> {
     let tokens = crate::lexer::lex_file(&files.sources[0], 0)?;
     let root = crate::parser::parse(tokens)?;
+    files.interface = root.interface;
     let mut modules = Vec::new();
     let root_dir = dir_of(&files.names[0]);
     collect(&mut modules, files, read, root.items, Vec::new(), None, &root_dir)?;
-    resolve(modules)
+    let mut program = resolve(modules)?;
+    program.interface = files.interface.clone();
+    Ok(program)
 }
 
 /// The directory part of a file name, with a trailing `/`, or "".
@@ -146,7 +151,9 @@ fn collect(
                         let file = load_file(files, read, m, dir)?;
                         let dir = dir_of(&files.names[file as usize]);
                         let tokens = crate::lexer::lex_file(&files.sources[file as usize], file)?;
-                        (crate::parser::parse(tokens)?.items, dir)
+                        let parsed = crate::parser::parse(tokens)?;
+                        files.interface.extend(parsed.interface);
+                        (parsed.items, dir)
                     }
                 };
                 let child = collect(modules, files, read, child_items, child_path, Some(me), &child_dir)?;
@@ -363,7 +370,7 @@ fn resolve(modules: Vec<Module>) -> Result<Program, Error> {
             items.push(r.item(item)?);
         }
     }
-    Ok(Program { items })
+    Ok(Program { items, interface: Default::default() })
 }
 
 struct Resolver<'a> {
@@ -439,10 +446,11 @@ impl Resolver<'_> {
             return Ok(());
         }
         // `S::at` and `S::SIZE` for a struct `S`, wherever it is.
-        if path.len() >= 2 && matches!(path.last().map(String::as_str), Some("at" | "SIZE")) {
+        if path.len() >= 2 && matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load")) {
             if let Ok(Some(Target::Item { full, kind: Kind::Struct, .. })) = self.lookup(&path[..path.len() - 1], pos) {
                 let last = path.last().cloned().unwrap_or_default();
-                *path = vec![full, last];
+                // `S::load(input)` for an `#[accounts]` struct: its loader.
+                *path = if last == "load" { vec![format!("{full}__load")] } else { vec![full, last] };
                 return Ok(());
             }
         }

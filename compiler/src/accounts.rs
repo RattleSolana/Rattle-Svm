@@ -1,0 +1,380 @@
+//! `#[accounts]` structs and `#[instruction(N)]` functions.
+//!
+//! Both are written out as ordinary Rattle, which the parser then parses in
+//! their place, so the code generator, the optimizer and the reference
+//! interpreter see nothing new:
+//!
+//! * A module with an `#[accounts]` struct gets, once, the `AccountInfo`
+//!   struct (an account's header in Solana's input) and `__rattle_walk`,
+//!   which records where each account starts in a table at the end of the
+//!   heap.
+//! * Each `#[accounts] struct S` becomes a plain struct of references, plus
+//!   `S__try_load`, which checks the accounts the struct declares and fills
+//!   one in (or returns an error code), and `S__load`, behind `S::load`,
+//!   which also walks the input and aborts on a failed check.
+//! * The `#[instruction(N)]` functions of a file get an entry point that
+//!   reads the first byte of the instruction data and calls the function it
+//!   names, with its accounts loaded and its arguments decoded.
+//!
+//! The end of the heap belongs to this: the walk's table at `WALK_TABLE`
+//! (528 bytes) and the loaded struct at `STRUCT_AT` (up to 1,520 bytes).
+
+use crate::ast::Type;
+use crate::error::{Error, Pos};
+
+/// The heap's end, 32 KiB after its start.
+const HEAP_END: u64 = 0x3_0000_8000;
+/// The walk's table: the number of accounts, the address of the instruction
+/// data's length, then each account's header address (0 for a duplicate),
+/// for the first `MAX_ACCOUNTS`.
+pub const WALK_TABLE: u64 = HEAP_END - 528;
+/// Where `S__try_load` builds the struct.
+pub const STRUCT_AT: u64 = HEAP_END - 2048;
+pub const MAX_ACCOUNTS: usize = 64;
+
+/// Error codes of the generated checks, as in docs/IDL.md.
+pub const ERRORS: [(u64, &str); 10] = [
+    (100, "UnknownInstruction"),
+    (101, "InstructionDataLength"),
+    (2000, "NotEnoughAccounts"),
+    (2001, "DuplicateAccount"),
+    (2002, "MissingSignature"),
+    (2003, "NotWritable"),
+    (2004, "WrongOwner"),
+    (2005, "DataTooSmall"),
+    (2006, "WrongAddress"),
+    (2007, "WrongDiscriminator"),
+];
+
+/// Who must own an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Any,
+    /// This program.
+    Program,
+    /// A fixed address, kept as written (base58) and as four words.
+    Key(String, [u64; 4]),
+}
+
+/// One account an `#[accounts]` struct declares.
+#[derive(Clone, Debug)]
+pub struct AccField {
+    pub name: String,
+    /// `Account<T>`: the struct its data holds.
+    pub data: Option<String>,
+    pub signer: bool,
+    pub writable: bool,
+    pub owner: Owner,
+    pub address: Option<(String, [u64; 4])>,
+    pub discriminator: Option<u64>,
+    pub pos: Pos,
+}
+
+/// An `#[accounts]` struct, as the IDL describes it.
+#[derive(Clone, Debug)]
+pub struct AccStruct {
+    pub name: String,
+    pub fields: Vec<AccField>,
+}
+
+/// An `#[instruction(N)]` function, as the IDL describes it.
+#[derive(Clone, Debug)]
+pub struct Instr {
+    pub tag: u8,
+    pub name: String,
+    /// The `#[accounts]` struct its first parameter refers to.
+    pub accounts: String,
+    pub args: Vec<(String, Type)>,
+    pub pos: Pos,
+}
+
+/// The program's interface, for `--idl`.
+#[derive(Clone, Debug, Default)]
+pub struct Interface {
+    pub structs: Vec<AccStruct>,
+    pub instructions: Vec<Instr>,
+    /// `#[error]` enums: each variant's name and code.
+    pub errors: Vec<(String, u64)>,
+}
+
+impl Interface {
+    pub fn extend(&mut self, other: Interface) {
+        self.structs.extend(other.structs);
+        self.instructions.extend(other.instructions);
+        self.errors.extend(other.errors);
+    }
+}
+
+/// The 32 bytes a base58 address stands for, as four little-endian words.
+pub fn base58(text: &str, pos: Pos) -> Result<[u64; 4], Error> {
+    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let bad = || Error::at(pos, format!("`{text}` isn't a base58 address of 32 bytes"));
+    // Big-endian bytes, built up digit by digit.
+    let mut bytes: Vec<u8> = Vec::new();
+    for c in text.bytes() {
+        let mut carry = ALPHABET.iter().position(|&a| a == c).ok_or_else(bad)? as u32;
+        for b in bytes.iter_mut().rev() {
+            carry += *b as u32 * 58;
+            *b = carry as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.insert(0, carry as u8);
+            carry >>= 8;
+        }
+    }
+    let zeros = text.bytes().take_while(|&c| c == b'1').count();
+    let mut full = vec![0u8; zeros];
+    full.extend(bytes);
+    if full.len() != 32 {
+        return Err(bad());
+    }
+    let mut words = [0u64; 4];
+    for (i, w) in words.iter_mut().enumerate() {
+        *w = u64::from_le_bytes(full[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    Ok(words)
+}
+
+/// Rattle that checks the 32 bytes at `at` equal `words`; on a mismatch,
+/// logs `why` and returns `code`.
+fn key_check(at: &str, words: &[u64; 4], why: &str, code: u64) -> String {
+    let cond: Vec<String> = (0..4).map(|i| format!("sol::load_u64({at} + {}) != {:#x}", i * 8, words[i])).collect();
+    format!("    if {} {{\n        sol::log({why:?});\n        return {code};\n    }}\n", cond.join(" || "))
+}
+
+/// The items a module gets once, with its first `#[accounts]` struct.
+pub fn helpers(public: bool) -> String {
+    let vis = if public { "pub " } else { "" };
+    format!(
+        "/// An account's header in the program's input.
+#[repr(C)]
+{vis}struct AccountInfo {{
+    dup: u8,
+    is_signer: bool,
+    is_writable: bool,
+    executable: bool,
+    original_data_len: u32,
+    key: [u8; 32],
+    owner: [u8; 32],
+    lamports: u64,
+    data_len: u64,
+}}
+
+{vis}fn __rattle_walk(input: u64) -> u64 {{
+    let count = sol::load_u64(input);
+    sol::store_u64({WALK_TABLE:#x}, count);
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < count {{
+        if sol::load_u8(at) != 0xff {{
+            if i < {MAX_ACCOUNTS} {{
+                sol::store_u64({WALK_TABLE:#x} + 16 + i * 8, 0);
+            }}
+            at = at + 8;
+        }} else {{
+            if i < {MAX_ACCOUNTS} {{
+                sol::store_u64({WALK_TABLE:#x} + 16 + i * 8, at);
+            }}
+            at = ((at + 88 + sol::load_u64(at + 80) + 10240 + 7) & !7) + 8;
+        }}
+        i = i + 1;
+    }}
+    sol::store_u64({WALK_TABLE:#x} + 8, at);
+    at
+}}
+"
+    )
+}
+
+/// Where each field of the generated struct is: each account's reference,
+/// then `NAME_info` for each typed one, then `program_id`.
+fn layout(fields: &[AccField]) -> (Vec<(String, String, u64)>, u64) {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for f in fields {
+        let m = if f.writable { "&mut " } else { "&" };
+        match &f.data {
+            Some(t) => {
+                out.push((f.name.clone(), format!("{m}{t}"), at));
+                at += 8;
+                out.push((format!("{}_info", f.name), format!("{m}AccountInfo"), at));
+            }
+            None => out.push((f.name.clone(), format!("{m}AccountInfo"), at)),
+        }
+        at += 8;
+    }
+    (out, at)
+}
+
+/// The struct and the functions an `#[accounts] struct` becomes.
+pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result<String, Error> {
+    if fields.is_empty() {
+        return Err(Error::at(pos, format!("`{name}` declares no accounts")));
+    }
+    if fields.len() > MAX_ACCOUNTS {
+        return Err(Error::at(pos, format!("`{name}` declares more than {MAX_ACCOUNTS} accounts")));
+    }
+    let vis = if public { "pub " } else { "" };
+    let (slots, program_id) = layout(fields);
+    let mut s = format!("#[repr(C)]\n{vis}struct {name} {{\n");
+    for (f, ty, _) in &slots {
+        s.push_str(&format!("    {f}: {ty},\n"));
+    }
+    s.push_str("    program_id: u64,\n}\n\n");
+
+    let n = fields.len();
+    s.push_str(&format!(
+        "{vis}fn {name}__try_load() -> u64 {{
+    if sol::load_u64({WALK_TABLE:#x}) < {n} {{
+        sol::log(\"{name}: needs {n} accounts\");
+        return 2000;
+    }}
+    let ix = sol::load_u64({WALK_TABLE:#x} + 8);
+    let program_id = ix + 8 + sol::load_u64(ix);
+    sol::store_u64({STRUCT_AT:#x} + {program_id}, program_id);
+"
+    ));
+    for (k, f) in fields.iter().enumerate() {
+        let who = format!("account `{}` ({k})", f.name);
+        s.push_str(&format!(
+            "    let a{k} = sol::load_u64({WALK_TABLE:#x} + {});\n    if a{k} == 0 {{\n        sol::log(\"{who}: passed twice\");\n        return 2001;\n    }}\n",
+            16 + 8 * k
+        ));
+        if f.signer {
+            s.push_str(&format!("    if sol::load_u8(a{k} + 1) == 0 {{\n        sol::log(\"{who}: must sign\");\n        return 2002;\n    }}\n"));
+        }
+        if f.writable {
+            s.push_str(&format!("    if sol::load_u8(a{k} + 2) == 0 {{\n        sol::log(\"{who}: must be writable\");\n        return 2003;\n    }}\n"));
+        }
+        match &f.owner {
+            Owner::Any => {}
+            Owner::Program => s.push_str(&format!(
+                "    if {} {{\n        sol::log(\"{who}: not owned by this program\");\n        return 2004;\n    }}\n",
+                (0..4).map(|i| format!("sol::load_u64(a{k} + {}) != sol::load_u64(program_id + {})", 40 + i * 8, i * 8)).collect::<Vec<_>>().join(" || ")
+            )),
+            Owner::Key(text, words) => s.push_str(&key_check(&format!("a{k} + 40"), words, &format!("{who}: must be owned by {text}"), 2004)),
+        }
+        if let Some((text, words)) = &f.address {
+            s.push_str(&key_check(&format!("a{k} + 8"), words, &format!("{who}: must be {text}"), 2006));
+        }
+        let min = match (&f.data, f.discriminator) {
+            (Some(t), _) => Some(format!("{t}::SIZE")),
+            (None, Some(_)) => Some("8".to_string()),
+            (None, None) => None,
+        };
+        if let Some(min) = min {
+            s.push_str(&format!("    if sol::load_u64(a{k} + 80) < {min} {{\n        sol::log(\"{who}: data too small\");\n        return 2005;\n    }}\n"));
+        }
+        if let Some(d) = f.discriminator {
+            s.push_str(&format!("    if sol::load_u64(a{k} + 88) != {d:#x} {{\n        sol::log(\"{who}: wrong discriminator\");\n        return 2007;\n    }}\n"));
+        }
+    }
+    for (k, f) in fields.iter().enumerate() {
+        let at = |field: &str| slots.iter().find(|s| s.0 == field).unwrap().2;
+        if f.data.is_some() {
+            s.push_str(&format!("    sol::store_u64({STRUCT_AT:#x} + {}, a{k} + 88);\n", at(&f.name)));
+            s.push_str(&format!("    sol::store_u64({STRUCT_AT:#x} + {}, a{k});\n", at(&format!("{}_info", f.name))));
+        } else {
+            s.push_str(&format!("    sol::store_u64({STRUCT_AT:#x} + {}, a{k});\n", at(&f.name)));
+        }
+    }
+    s.push_str(&format!("    {STRUCT_AT:#x}\n}}\n\n"));
+    s.push_str(&format!(
+        "{vis}fn {name}__load(input: u64) -> &mut {name} {{
+    __rattle_walk(input);
+    let r = {name}__try_load();
+    if r < 0x1_0000_0000 {{
+        sol::log(\"{name}: the accounts failed their checks\");
+        sol::abort();
+    }}
+    {name}::at(r)
+}}
+"
+    ));
+    Ok(s)
+}
+
+/// The size of an argument in the instruction data, and Rattle that reads
+/// one at `at`.
+fn arg(t: Type, at: &str) -> Option<(u64, String)> {
+    Some(match t {
+        Type::U8 => (1, format!("sol::load_u8({at})")),
+        Type::U16 => (2, format!("sol::load_u16({at})")),
+        Type::U32 => (4, format!("sol::load_u32({at})")),
+        Type::U64 => (8, format!("sol::load_u64({at})")),
+        Type::U128 => (16, format!("sol::load_u128({at})")),
+        Type::Bool => (1, format!("sol::load_u8({at}) == 1")),
+        _ => return None,
+    })
+}
+
+/// The entry point that dispatches to the `#[instruction(N)]` functions.
+pub fn dispatcher(instrs: &[Instr], errors: &[(String, u64)]) -> Result<String, Error> {
+    for (i, a) in instrs.iter().enumerate() {
+        if let Some(b) = instrs[..i].iter().find(|b| b.tag == a.tag) {
+            return Err(Error::at(a.pos, format!("`{}` and `{}` are both instruction {}", b.name, a.name, a.tag)));
+        }
+    }
+    let mut s = String::from(
+        "#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let ix = __rattle_walk(input);
+    let len = sol::load_u64(ix);
+    let data = ix + 8;
+    if len == 0 {
+        sol::log(\"no instruction: the data is empty\");
+        return 101;
+    }
+    let tag = sol::load_u8(data);
+    let mut r: u64 = 0;
+    let mut found = false;
+",
+    );
+    for ins in instrs {
+        let mut size = 1u64;
+        let mut reads = Vec::new();
+        let mut checks = String::new();
+        for (pname, t) in &ins.args {
+            let at = format!("data + {size}");
+            let (n, read) = arg(*t, &at)
+                .ok_or_else(|| Error::at(ins.pos, format!("`{}`: an instruction's argument `{pname}` can't be a `{}`", ins.name, t.name())))?;
+            if *t == Type::Bool {
+                checks.push_str(&format!(
+                    "        if sol::load_u8({at}) > 1 {{\n            sol::log(\"{}: `{pname}` must be 0 or 1\");\n            return 101;\n        }}\n",
+                    ins.name
+                ));
+            }
+            reads.push(read);
+            size += n;
+        }
+        let call_args = if reads.is_empty() { String::new() } else { format!(", {}", reads.join(", ")) };
+        s.push_str(&format!(
+            "    if tag == {} {{
+        found = true;
+        if len != {size} {{
+            sol::log(\"{}: the instruction data must be {size} bytes\");
+            return 101;
+        }}
+{checks}        let a = {}__try_load();
+        if a < 0x1_0000_0000 {{
+            return a;
+        }}
+        r = {}({}::at(a){call_args});
+    }}
+",
+            ins.tag,
+            ins.name,
+            ins.accounts,
+            ins.name,
+            ins.accounts,
+        ));
+    }
+    s.push_str("    if !found {\n        sol::log(\"unknown instruction\");\n        sol::log_u64(tag as u64, 0, 0, 0, 0);\n        return 100;\n    }\n");
+    // An error an `#[error]` enum names is logged by name.
+    for (name, code) in errors {
+        s.push_str(&format!("    if r == {code} {{\n        sol::log(\"error: {name}\");\n    }}\n"));
+    }
+    s.push_str("    r\n}\n");
+    Ok(s)
+}

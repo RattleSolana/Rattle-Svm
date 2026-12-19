@@ -5,6 +5,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- `#[accounts]` structs and `#[instruction(N)]` functions: declare an
+  instruction's accounts (signer, writable, owner, address, data type,
+  discriminator) and the compiler writes the input parsing, the checks and
+  the dispatch, each failed check with its own error code and a log line
+  naming the account. `examples/amm_accounts.rt` is the AMM written this
+  way.
 - A struct field can hold a reference to another struct (`left: &mut Leaf`),
   read and written like any field; reading it gives a typed reference.
 - The compiler never crashes on broken input. Seeded mutation testing
