@@ -720,9 +720,35 @@ impl Gen {
         self.next_slot += words;
         self.max_slot = self.max_slot.max(self.next_slot);
         if self.max_slot * 8 > sbpf::STACK_FRAME_SIZE as usize {
-            return Err(Error::at(pos, "this function needs more than its 4 KiB stack frame"));
+            return Err(self.frame_full(pos));
         }
         Ok(slot)
+    }
+
+    /// The error for a frame past 4 KiB: in an instruction's dispatcher,
+    /// naming the padded arguments copied into it.
+    fn frame_full(&self, pos: Pos) -> Error {
+        // (order made, argument, struct, size)
+        let mut copies: Vec<(u64, String, &'static str, u64)> = Vec::new();
+        for scope in &self.scopes {
+            for (name, l) in scope {
+                if let (Some(rest), Type::Val(s, _)) = (name.strip_prefix(crate::accounts::STACKED), l.ty) {
+                    let (arg, n) = rest.rsplit_once('_').unwrap_or((rest, "0"));
+                    copies.push((n.parse().unwrap_or(0), arg.to_string(), s, self.structs.get(s).map_or(0, |l| l.size)));
+                }
+            }
+        }
+        if copies.is_empty() {
+            return Error::at(pos, "this function needs more than its 4 KiB stack frame");
+        }
+        copies.sort();
+        let total: u64 = copies.iter().map(|c| c.3).sum();
+        let list: Vec<String> = copies.iter().map(|(_, a, s, n)| format!("`{a}` (a `{s}`, {n} bytes)")).collect();
+        let mut names: Vec<String> = copies.iter().map(|c| format!("`{}`", c.2)).collect();
+        names.sort();
+        names.dedup();
+        Error::at(pos, format!("this instruction's arguments with padding are copied into its dispatcher's 4 KiB stack frame, which they fill (at least {total} bytes: {})", list.join(", ")))
+            .help(format!("mark {} `#[repr(C, packed)]`: an argument with no padding is read where it is, not copied", names.join(", ")))
     }
 
     /// Leaves in `reg` the address of slot `at`, in a function whose code

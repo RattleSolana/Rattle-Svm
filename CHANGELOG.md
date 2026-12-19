@@ -27,6 +27,15 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   pointed at reused stack. Each is now an error, as Rust's E0515 and
   E0597 are (the reference rules in docs/LANGUAGE.md). Tested failing
   first.
+- The interpreter refused list methods on a `mut` struct value parameter
+  (`fn f(mut b: Bag) { b.items.push(1); }`), which compiles; it now runs
+  them. The differential generator's value helpers now change their
+  copy's lists, and a VM test covers it.
+- An instruction whose padded struct arguments fill its dispatcher's 4 KiB
+  frame now gets an error naming them, with their sizes, and suggesting
+  `#[repr(C, packed)]`, instead of "this function needs more than its 4
+  KiB stack frame". A test also checks that a padded argument reads the
+  same after its handler calls another program.
 - Audit of 482d38e, R2: a test that the optimizer's range analysis never
   removes a local array's index check while the index can be out of bounds
   (`harness/tests/bounds.rs`: eight programs over every byte of input,

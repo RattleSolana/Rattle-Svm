@@ -1045,3 +1045,20 @@ fn a_reference_into_a_frame_cant_outlive_it() {
         rattlec::compile(&src).unwrap_or_else(|e| panic!("{body}\n---\n{}", e.render()));
     }
 }
+
+/// Audit nit: an instruction whose padded arguments fill the dispatcher's
+/// frame says which, and how to keep them out of it.
+#[test]
+fn padded_arguments_that_fill_the_frame_are_named() {
+    let args: Vec<String> = (0..16).map(|i| format!("p{i}: &Big")).collect();
+    let src = format!(
+        "use sol::*;\n#[accounts]\nstruct Nothing {{}}\n#[repr(C)]\nstruct Big {{ a: u8, b: [u64; 30] }}\n#[instruction(1)]\nfn many(a: &Nothing, {}) -> u64 {{ p0.b[0] }}\n",
+        args.join(", ")
+    );
+    let e = rattlec::compile(&src).map(|_| ()).expect_err("16 copies of 248 bytes").render();
+    assert!(e.contains("`p0` (a `Big`, 248 bytes), `p1` (a `Big`"), "{e}");
+    assert!(e.contains("mark `Big` `#[repr(C, packed)]`"), "{e}");
+    // 13 fit, as before.
+    let src = src.replace(&format!(", {}", args[13..].join(", ")), "");
+    rattlec::compile(&src).unwrap_or_else(|e| panic!("{}", e.render()));
+}

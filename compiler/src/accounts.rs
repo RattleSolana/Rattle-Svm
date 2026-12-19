@@ -941,6 +941,10 @@ pub const ARG_COPY_MAX: u64 = 1024;
 /// Writes the Rattle that decodes the instruction's arguments, Borsh-style,
 /// from `at` up to `end`, each into `v{i}`; any shortfall, malformed byte
 /// or invalid UTF-8 logs and returns 101.
+/// The start of the name of a padded argument's copy in the dispatcher's
+/// frame: `__stacked_<argument>_<n>`.
+pub const STACKED: &str = "__stacked_";
+
 struct Decoder<'a> {
     ins: &'a str,
     structs: &'a [crate::ast::StructDef],
@@ -952,6 +956,8 @@ struct Decoder<'a> {
     /// The struct values padded arguments are copied into, declared where
     /// they last until the instruction returns.
     prelude: String,
+    /// The argument being decoded, which names its copy.
+    arg: String,
     utf8: bool,
     pos: Pos,
 }
@@ -1110,7 +1116,10 @@ impl Decoder<'_> {
                     // value in the dispatcher's frame, which no address the
                     // program can write names (audit L1).
                     let layout = self.strukt(name)?.layout();
-                    let (c, r, d) = (self.fresh(), self.fresh(), self.fresh());
+                    // Named for its argument (`STACKED`), for the error a
+                    // full frame gives.
+                    let n = self.fresh();
+                    let (c, r, d) = (format!("{STACKED}{}_{n}", self.arg), self.fresh(), self.fresh());
                     self.prelude.push_str(&format!("        let mut {c}: {name} = {name}::zeroed();\n"));
                     self.out.push_str(&format!("{o}let {r}: &mut {name} = &mut {c};\n{o}let {d} = {r} as u64;\n"));
                     let mut from = 0;
@@ -1318,7 +1327,7 @@ fn entrypoint(input: u64) -> u64 {
     );
     let mut utf8 = false;
     for ins in instrs {
-        let mut d = Decoder { ins: &ins.name, structs, out: String::new(), n: 0, copy: 0, prelude: String::new(), utf8: false, pos: ins.pos };
+        let mut d = Decoder { ins: &ins.name, structs, out: String::new(), n: 0, copy: 0, prelude: String::new(), arg: String::new(), utf8: false, pos: ins.pos };
         let ind = "        ";
         d.out.push_str(&format!("{ind}let end = data + len;\n{ind}let mut at = data + 1;\n"));
         let mut reads = Vec::new();
@@ -1327,6 +1336,7 @@ fn entrypoint(input: u64) -> u64 {
             let var = format!("v{i}");
             let start = format!("p{i}");
             d.out.push_str(&format!("{ind}let {start} = at;\n"));
+            d.arg = pname.clone();
             d.value(ind, shape, *t, &var)?;
             // Where a seed finds the argument: its bytes, without a length.
             let place = match shape {

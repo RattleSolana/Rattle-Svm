@@ -1931,6 +1931,20 @@ fn value_fn(g: &mut Gen, i: usize) {
             Fld::Scalar(Ty::Ref(_)) => {}
             Fld::Scalar(t) => body.push(format!("a.f{k} = a.f{k} ^ (n as {});", t.name())),
             Fld::Embed(_) if g.rng.chance(50) => body.push(format!("a.f{k} = b.f{k};")),
+            // Its lists change too: the copy is its own.
+            Fld::List(t, _) if g.rng.chance(60) => {
+                let v = if t == Ty::Bool { "n % 2 == 0".to_string() } else { format!("n as {}", t.name()) };
+                body.push(match g.rng.below(3) {
+                    0 => format!("a.f{k}.pop();"),
+                    1 => format!("if !a.f{k}.is_empty() {{ a.f{k}[0] = {v}; }}"),
+                    _ => format!("if !a.f{k}.is_full() {{ a.f{k}.push({v}); }}"),
+                });
+            }
+            Fld::Lists(..) if g.rng.chance(60) => body.push(if g.rng.chance(50) {
+                format!("if !a.f{k}.is_full() {{ a.f{k}.push_zeroed(); }}")
+            } else {
+                format!("a.f{k}.pop();")
+            }),
             _ => {}
         }
     }
@@ -2341,6 +2355,8 @@ fn the_generator_covers_its_constructs() {
         ".pop()",
         ".get(",
         ".capacity()",
+        // A value helper's lists, in its own copy.
+        "{ a.f",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }

@@ -196,3 +196,20 @@ fn adopt(a: &Vault, lamports: u64) -> u64 {
 fn classic_only(a: &Tokens) -> u64 {
     token::require_classic(a.token as u64)
 }
+
+// A padded argument is a copy in the dispatcher's frame (audit L1): still
+// the instruction's after a call into another program.
+#[repr(C)]
+struct Padded {
+    fee: u16,
+    amount: u64,
+    open: bool,
+    tag: [u8; 3],
+}
+
+#[instruction(13)]
+fn pay_padded(a: &Pay, p: &Padded) -> u64 {
+    let r = system::transfer(a.payer as u64, a.to as u64, a.system as u64, p.amount, 0);
+    log_u64(p.fee as u64, p.amount, p.open as u64, p.tag[2] as u64, r);
+    r
+}

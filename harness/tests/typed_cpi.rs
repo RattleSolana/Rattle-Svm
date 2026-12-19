@@ -279,3 +279,18 @@ fn an_associated_token_account_made_idempotently() {
     refused_as_wrong_program(send(&mut t, 10, None, metas(me, system())), "isn't it");
     refused_as_wrong_program(send(&mut t, 10, None, metas(key(ATA), me)), "isn't it");
 }
+
+/// A padded struct argument, copied into the dispatcher's frame (audit
+/// L1), reads the same after the handler calls another program.
+#[test]
+fn a_padded_argument_survives_a_call() {
+    let mut t = setup();
+    let to = Address::new_unique();
+    let p = t.payer.pubkey();
+    let metas = vec![AccountMeta::new(p, true), AccountMeta::new(to, false), AccountMeta::new_readonly(system(), false)];
+    // Borsh: fee u16, amount u64, open bool, tag [u8; 3].
+    let arg = [&30u16.to_le_bytes()[..], &2_000_000u64.to_le_bytes(), &[1], &[7, 8, 9]].concat();
+    let logs = send(&mut t, 13, Some(arg), metas).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    assert_eq!(lamports(&t, &to), 2_000_000);
+    assert!(logs.iter().any(|l| l == "Program log: 0x1e, 0x1e8480, 0x1, 0x9, 0x0"), "{logs:#?}");
+}

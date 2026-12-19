@@ -265,3 +265,26 @@ fn entrypoint() -> u64 {
 }";
     assert_eq!(logs(src), ["0x5, 0xf, 0x10, 0x10, 0x10"]);
 }
+
+/// Audit of 76af404..17ae5b5: a `mut` value parameter's lists change, in
+/// the interpreter too (it refused list methods on one).
+#[test]
+fn lists_in_a_mut_parameter() {
+    let src = "use sol::*;
+#[repr(C)]
+struct Bag { n: u64, items: List<u64, 4> }
+fn fill(mut b: Bag, k: u64) -> u64 {
+    b.items.push(k);
+    b.items.push(k + 1);
+    let top = b.items.pop().unwrap_or(0);
+    b.items.len() * 100 + top
+}
+fn entrypoint() -> u64 {
+    let mut b: Bag = Bag::zeroed();
+    b.items.push(9);
+    log_u64(fill(b, 5), b.items.len(), b.items[0], 0, 0);
+    0
+}
+";
+    assert_eq!(logs(src), ["0xce, 0x1, 0x9, 0x0, 0x0"]);
+}

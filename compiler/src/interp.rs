@@ -1128,7 +1128,8 @@ impl<'a> Machine<'a> {
                 Type::Val(s, _) => {
                     let at = self.alloc_val(s)?;
                     self.value_into(a, s, at)?;
-                    V::Int(at as u128, Type::Val(s, false))
+                    // `mut p: S`: its own copy, which it can change.
+                    V::Int(at as u128, Type::Val(s, p.mutable))
                 }
                 // A value where a reference goes: its own bytes.
                 Type::Struct(s, m) => match self.expr(a, Some(p.ty))? {
