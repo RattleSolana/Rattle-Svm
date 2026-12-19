@@ -52,6 +52,8 @@ pub const XOR64_K: u8 = 0xa7;
 pub const XOR64_X: u8 = 0xaf;
 pub const MOV64_K: u8 = 0xb7;
 pub const MOV64_X: u8 = 0xbf;
+pub const ARSH64_K: u8 = 0xc7;
+pub const ARSH64_X: u8 = 0xcf;
 
 // Memory. `LDX` loads into dst from [src + off]; `STX` stores src into [dst + off].
 pub const LDXB: u8 = 0x71;
@@ -77,6 +79,12 @@ pub const JLT_X: u8 = 0xad;
 pub const JLE_X: u8 = 0xbd;
 pub const JGT_K: u8 = 0x25;
 pub const JGE_K: u8 = 0x35;
+pub const JSGT_X: u8 = 0x6d;
+pub const JSGE_X: u8 = 0x7d;
+pub const JSLT_X: u8 = 0xcd;
+pub const JSLE_X: u8 = 0xdd;
+pub const JSGE_K: u8 = 0x75;
+pub const JSLT_K: u8 = 0xc5;
 pub const CALL: u8 = 0x85;
 /// A call to an address in a register.
 pub const CALLX: u8 = 0x8d;

@@ -639,3 +639,43 @@ fn make(a: &Make, seed: u64, taker: Pubkey, amount: u64) -> u64 {
     let e = rattle_svm::compile(&bad).err().expect("no `seed` argument").to_string();
     assert!(e.contains("use `args.seed`, which this instruction doesn't take"), "{e}");
 }
+
+/// Signed instruction arguments: little-endian two's complement, in the IDL
+/// as `i8` .. `i128`.
+#[test]
+fn signed_instruction_arguments() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Ledger { balance: i64, wide: i128 }
+#[accounts]
+struct Apply {
+    #[writable] ledger: Account<Ledger>,
+}
+#[instruction(0)]
+fn apply(a: &Apply, delta: i64, small: i8, wide: i128) -> u64 {
+    a.ledger.balance = a.ledger.balance + delta * small as i64;
+    a.ledger.wide = wide / -2;
+    0
+}
+"#;
+    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    for t in [r#""type": "i64""#, r#""type": "i8""#, r#""type": "i128""#] {
+        assert!(json.contains(t), "{json}");
+    }
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let ledger = Address::new_unique();
+    let mut data = vec![0u8; 40];
+    data[..8].copy_from_slice(&rattle_svm::accounts::discriminator("Ledger").to_le_bytes());
+    data[8..16].copy_from_slice(&100i64.to_le_bytes());
+    s.svm.set_account(ledger, Account { lamports: 1_000_000_000, data, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    let ix = |delta: i64, small: i8, wide: i128| [vec![0u8], delta.to_le_bytes().to_vec(), vec![small as u8], wide.to_le_bytes().to_vec()].concat();
+    send(&mut s, vec![AccountMeta::new(ledger, false)], ix(-30, -3, -7)).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    let d = s.svm.get_account(&ledger).unwrap().data;
+    assert_eq!(i64::from_le_bytes(d[8..16].try_into().unwrap()), 190);
+    assert_eq!(i128::from_le_bytes(d[16..32].try_into().unwrap()), 3);
+    // An overflow aborts: i64::MIN * -1.
+    let e = send(&mut s, vec![AccountMeta::new(ledger, false)], ix(i64::MIN, -1, 0)).unwrap_err().0;
+    assert!(!e.contains("Custom("), "{e}");
+}

@@ -243,8 +243,8 @@ examples/vault.rt:12:5: unknown name `ammount`
 Suggestions cover misspelt names (the closest variable, constant,
 function, builtin, field, method or module item), builtins used without
 `use sol::..`, assigning to a variable that isn't `mut`, `=` in a
-condition, a `;` after a function's last expression, `++`, signed and
-other unsupported types, `println!`-style macros, mixed integer types, and
+condition, a `;` after a function's last expression, `++`, unsupported
+types, `println!`-style macros, mixed integer types, and
 `fn main` without an entry point. A missing `;` is shown where it goes, at
 the end of its line.
 
@@ -290,16 +290,64 @@ directory, so a program never carries where it was built.
 |---|---|---|
 | `u8`, `u16`, `u32`, `u64` | 1 | unsigned integers of that width |
 | `u128` | 2 | unsigned 128-bit integers: the low word, then the high one |
-| `usize` | 1 | another name for `u64` |
+| `i8`, `i16`, `i32`, `i64` | 1 | signed (two's complement) integers of that width |
+| `i128` | 2 | signed 128-bit integers, in two words like a `u128` |
+| `usize`, `isize` | 1 | other names for `u64` and `i64` |
 | `bool` | 1 | `true`, `false` |
 | `&str` | 2 | a UTF-8 string: an address and a length |
 | `&[u8]` | 2 | a byte slice: an address and a length |
 | `&S`, `&mut S` | 1 | a reference to a [struct](#structs) `S` in memory: its address |
 | `()` | 0 | no value |
 
-There are no signed integers, arrays (outside struct fields), tuples or
+There are no arrays (outside struct fields), tuples or
 references other than `&str`, `&[u8]` and references to structs yet. `T::MAX` and `T::MIN` give an integer type's
 limits.
+
+### Signed integers
+
+`i8` to `i128` behave as in Rust with overflow checks on: `+`, `-`, `*`
+abort when the result doesn't fit; `/` rounds toward zero and `%` takes the
+sign of the left side; `i64::MIN / -1` and `i64::MIN % -1` abort; `-x` and
+`x.abs()` abort for `MIN`. `>>` on a signed integer is arithmetic (it copies
+the sign bit), and a shift amount that is negative or at least the width
+aborts. Comparisons, `min` and `max` are signed. `x.unsigned_abs()` gives the
+magnitude in the unsigned type of the same width, so it never aborts.
+
+`as` converts as Rust does: from a narrower signed type it sign-extends,
+from a wider one it keeps the low bits, and between a signed and an
+unsigned type of one width it keeps the bits (`-1i8 as u8` is 255, `255u8 as
+i8` is -1). A negative literal is `-` before a literal: `-128i8` is allowed
+though `128i8` isn't. Fields, arrays in structs, instruction arguments (as
+little-endian two's complement in the instruction data) and `match`
+patterns, including ranges such as `-10..=-1`, can be signed.
+
+```rust
+use sol::log_u64;
+
+fn entrypoint() -> u64 {
+    let price: i64 = -250;
+    let half = price / 2;              // -125
+    let rest = -7i32 % 3;              // -1
+    let bits = -1i8 as u8;             // 255
+    let wide = (-3i32) as i128 * 1_000_000_000_000_000_000_000_000;
+    let mag = i64::MIN.unsigned_abs(); // 9223372036854775808, a u64
+    let side = match price {
+        i64::MIN..=-1 => 1,
+        0 => 0,
+        _ => 2,
+    };
+    for k in -2..=2i8 {
+        log_u64(k as u64, 0, 0, 0, 0);
+    }
+    log_u64(half as u64, rest as u64, bits as u64, (wide >> 64) as u64, mag + side);
+    0
+}
+```
+
+Values of `i8` to `i32` sit in a register sign-extended to 64 bits, so
+signed comparisons and `>>` use sBPF's signed jumps and arithmetic shift
+directly. sBPF v3 has no signed division, so `/` and `%` divide the
+magnitudes and fix the sign.
 
 A `u128` supports every integer operator, comparison, cast and method, with
 the same checks. sBPF has 64-bit registers only, so rattle-svm adds, subtracts,
@@ -592,12 +640,14 @@ type's width, as in Rust.
 `bool`. `&&` and `||` short-circuit: the right side runs only when it decides
 the result.
 
-**`!`** negates a `bool`, or flips every bit of an integer. **Unary `-`** is
-an error: every integer is unsigned. **`&expr`** is accepted and is the value
+**`!`** negates a `bool`, or flips every bit of an integer. **Unary `-`**
+negates a signed integer, aborting for `MIN`; for an unsigned one it is an
+error. **`&expr`** is accepted and is the value
 itself, since the only references are `&str` and `&[u8]`.
 
-**`as`** converts between integer widths and from `bool` to integers.
-Narrowing keeps the low bits, as in Rust.
+**`as`** converts between integer widths and signedness and from `bool` to
+integers. Narrowing keeps the low bits, as in Rust; widening a signed
+integer sign-extends it.
 
 ```rust
 use sol::log_u64;
@@ -744,13 +794,16 @@ are proof obligations, so a proved program never reaches them.
 
 | Operation | Aborts when | Logs |
 |---|---|---|
-| `a + b` | the sum exceeds the type's maximum | `panicked at L:C: attempt to add with overflow` |
-| `a - b` | `b > a` | `panicked at L:C: attempt to subtract with overflow` |
-| `a * b` | the product exceeds the type's maximum | `panicked at L:C: attempt to multiply with overflow` |
+| `a + b` | the sum is outside the type's range | `panicked at L:C: attempt to add with overflow` |
+| `a - b` | the difference is outside the type's range (for unsigned, `b > a`) | `panicked at L:C: attempt to subtract with overflow` |
+| `a * b` | the product is outside the type's range | `panicked at L:C: attempt to multiply with overflow` |
 | `a / b` | `b == 0` | `panicked at L:C: attempt to divide by zero` |
+| `a / b` | signed, `a == MIN` and `b == -1` | `panicked at L:C: attempt to divide with overflow` |
 | `a % b` | `b == 0` | `panicked at L:C: attempt to calculate the remainder with a divisor of zero` |
-| `a << b` | `b` ≥ the type's width | `panicked at L:C: attempt to shift left with overflow` |
-| `a >> b` | `b` ≥ the type's width | `panicked at L:C: attempt to shift right with overflow` |
+| `a % b` | signed, `a == MIN` and `b == -1` | `panicked at L:C: attempt to calculate the remainder with overflow` |
+| `-a`, `a.abs()` | `a == MIN` | `panicked at L:C: attempt to negate with overflow` |
+| `a << b` | `b` ≥ the type's width, or negative | `panicked at L:C: attempt to shift left with overflow` |
+| `a >> b` | `b` ≥ the type's width, or negative | `panicked at L:C: attempt to shift right with overflow` |
 | `s[i]` | `i ≥ s.len()` | `panicked at L:C: index out of bounds` |
 
 `L:C` is the line and column of the operator (or of `[`). Compound
@@ -1043,7 +1096,7 @@ Each of these is refused with an error that says so:
 | macros such as `println!` | ``macro `println!` is not supported`` |
 | references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |
 | other types | ``type `T` is not supported yet`` |
-| unary minus | `unsigned integers can't be negated` |
+| unary minus on an unsigned integer | `` `u64` is unsigned and can't be negated `` |
 | other methods | ``method `m` is not supported yet`` |
 
 ```rust,compile_fail
@@ -1056,14 +1109,15 @@ fn entrypoint() -> u64 {
 ```
 
 ```rust,compile_fail
-// error: type `i64` is not supported yet
+// error: is unsigned and can't be negated
 fn entrypoint() -> u64 {
-    let x: i64 = 1;
+    let x: u64 = 1;
+    let y = -x;
     0
 }
 ```
 
-Also not supported yet: signed integers, structs by value (a field can hold a
+Also not supported yet: structs by value (a field can hold a
 reference to one), enum variants with data, arrays outside struct fields,
 tuples, closures, traits, generics, `pub(crate)` and other restricted
 visibility, re-exports with `pub use`, and `unsafe`.

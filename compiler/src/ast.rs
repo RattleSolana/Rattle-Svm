@@ -10,6 +10,13 @@ pub enum Type {
     U64,
     /// Two words: the low 64 bits, then the high 64 bits.
     U128,
+    /// Signed integers: two's complement. In a register, an `i8` to `i64`
+    /// is sign-extended to 64 bits; an `i128` is two words like a `u128`.
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
     Bool,
     Unit,
     /// `&str`: a pointer and a length.
@@ -25,7 +32,7 @@ impl Type {
     pub fn words(self) -> usize {
         match self {
             Type::Unit => 0,
-            Type::Str | Type::Bytes | Type::U128 => 2,
+            Type::Str | Type::Bytes | Type::U128 | Type::I128 => 2,
             _ => 1,
         }
     }
@@ -42,20 +49,30 @@ impl Type {
     }
 
     pub fn is_int(self) -> bool {
-        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128)
+        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128) || self.is_signed()
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128)
+    }
+
+    /// A 128-bit integer: two words.
+    pub fn is_wide(self) -> bool {
+        matches!(self, Type::U128 | Type::I128)
     }
 
     /// The width of an integer type in bits.
     pub fn bits(self) -> u32 {
         match self {
-            Type::U8 => 8,
-            Type::U16 => 16,
-            Type::U32 => 32,
-            Type::U128 => 128,
+            Type::U8 | Type::I8 => 8,
+            Type::U16 | Type::I16 => 16,
+            Type::U32 | Type::I32 => 32,
+            Type::U128 | Type::I128 => 128,
             _ => 64,
         }
     }
 
+    /// The largest value (for a signed type, 2^(bits-1) - 1).
     pub fn max(self) -> u128 {
         match self {
             Type::U8 => u8::MAX as u128,
@@ -63,8 +80,37 @@ impl Type {
             Type::U32 => u32::MAX as u128,
             Type::U128 => u128::MAX,
             Type::Bool => 1,
+            t if t.is_signed() => (1u128 << (t.bits() - 1)) - 1,
             _ => u64::MAX as u128,
         }
+    }
+
+    /// The smallest value, as an `i128`.
+    pub fn min_value(self) -> i128 {
+        if self.is_signed() {
+            -1i128 << (self.bits() - 1)
+        } else {
+            0
+        }
+    }
+
+    /// `v` cut to this type's width: the low bits for an unsigned type,
+    /// sign-extended to 128 bits for a signed one (the form an `i8` to
+    /// `i128` value has throughout, as an `i128`'s bits).
+    pub fn wrap(self, v: u128) -> u128 {
+        let shift = 128 - self.bits();
+        if self.is_signed() {
+            (((v << shift) as i128) >> shift) as u128
+        } else if self == Type::Bool {
+            v & 1
+        } else {
+            (v << shift) >> shift
+        }
+    }
+
+    /// Whether `v`, as 128 bits of this type's form, is in range.
+    pub fn fits(self, v: u128) -> bool {
+        self.wrap(v) == v
     }
 
     pub fn name(self) -> &'static str {
@@ -74,6 +120,11 @@ impl Type {
             Type::U32 => "u32",
             Type::U64 => "u64",
             Type::U128 => "u128",
+            Type::I8 => "i8",
+            Type::I16 => "i16",
+            Type::I32 => "i32",
+            Type::I64 => "i64",
+            Type::I128 => "i128",
             Type::Bool => "bool",
             Type::Unit => "()",
             Type::Str => "&str",
@@ -90,7 +141,7 @@ impl Type {
         let ty = Type::from_name(ty).filter(|t| t.is_int())?;
         match name.as_str() {
             "MAX" => Some((ty.max(), ty)),
-            "MIN" => Some((0, ty)),
+            "MIN" => Some((ty.min_value() as u128, ty)),
             _ => None,
         }
     }
@@ -102,6 +153,11 @@ impl Type {
             "u32" => Type::U32,
             "u64" | "usize" => Type::U64,
             "u128" => Type::U128,
+            "i8" => Type::I8,
+            "i16" => Type::I16,
+            "i32" => Type::I32,
+            "i64" | "isize" => Type::I64,
+            "i128" => Type::I128,
             "bool" => Type::Bool,
             _ => return None,
         })

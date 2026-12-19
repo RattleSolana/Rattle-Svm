@@ -94,6 +94,7 @@ const OP_RSH: u8 = 0x70;
 const OP_MOD: u8 = 0x90;
 const OP_XOR: u8 = 0xa0;
 const OP_MOV: u8 = 0xb0;
+const OP_ARSH: u8 = 0xc0;
 
 const J_JA: u8 = 0x00;
 const J_CALL: u8 = 0x80;
@@ -145,6 +146,7 @@ fn alu(op: u8, a: u64, b: u64) -> Option<u64> {
         OP_RSH => a.wrapping_shr(b as u32),
         OP_XOR => a ^ b,
         OP_MOV => b,
+        OP_ARSH => (a as i64).wrapping_shr(b as u32) as u64,
         _ => return None,
     })
 }
@@ -158,6 +160,10 @@ fn taken(op: u8, a: u64, b: u64) -> Option<bool> {
         0x50 => a != b,
         0xa0 => a < b,
         0xb0 => a <= b,
+        0x60 => (a as i64) > (b as i64),
+        0x70 => (a as i64) >= (b as i64),
+        0xc0 => (a as i64) < (b as i64),
+        0xd0 => (a as i64) <= (b as i64),
         _ => return None,
     })
 }
@@ -165,7 +171,7 @@ fn taken(op: u8, a: u64, b: u64) -> Option<bool> {
 /// Whether an ALU operation with immediate `v` is valid and means the same.
 fn imm_ok(op: u8, v: u64) -> bool {
     match op {
-        OP_LSH | OP_RSH => v < 64,
+        OP_LSH | OP_RSH | OP_ARSH => v < 64,
         OP_DIV | OP_MOD => v != 0 && as_imm(v).is_some(),
         OP_ADD | OP_SUB | OP_MUL | OP_OR | OP_AND | OP_XOR | OP_MOV => as_imm(v).is_some(),
         _ => false,
@@ -1289,6 +1295,10 @@ impl Optimizer {
             0xb0 => Some(0x20),
             0x30 => Some(0xa0),
             0xa0 => Some(0x30),
+            0x60 => Some(0xd0),
+            0xd0 => Some(0x60),
+            0x70 => Some(0xc0),
+            0xc0 => Some(0x70),
             _ => None,
         };
         let mut changed = false;

@@ -29,12 +29,26 @@ fn mnemonic(i: &Insn) -> String {
         sbpf::STXDW => format!("stxdw [r{d}{off:+}], r{s}"),
         sbpf::LDDW => format!("lddw r{d}, (low {imm:#x})"),
         sbpf::JA => format!("ja {off:+}"),
-        sbpf::JEQ_K | sbpf::JEQ_X => jmp("jeq"),
-        sbpf::JNE_K | sbpf::JNE_X => jmp("jne"),
-        sbpf::JGT_K | sbpf::JGT_X => jmp("jgt"),
-        sbpf::JGE_K | sbpf::JGE_X => jmp("jge"),
-        sbpf::JLT_X => jmp("jlt"),
-        sbpf::JLE_X => jmp("jle"),
+        sbpf::ARSH64_K | sbpf::ARSH64_X => alu("arsh64"),
+        o if o & 0x07 == 0x05 && !matches!(o & 0xf0, 0x00 | 0x80 | 0x90) => {
+            const NAMES: [(u8, &str); 11] = [
+                (0x10, "jeq"),
+                (0x20, "jgt"),
+                (0x30, "jge"),
+                (0x40, "jset"),
+                (0x50, "jne"),
+                (0x60, "jsgt"),
+                (0x70, "jsge"),
+                (0xa0, "jlt"),
+                (0xb0, "jle"),
+                (0xc0, "jslt"),
+                (0xd0, "jsle"),
+            ];
+            match NAMES.iter().find(|(op, _)| *op == o & 0xf0) {
+                Some((_, name)) => jmp(name),
+                None => format!(".byte {o:#04x}"),
+            }
+        }
         sbpf::CALL if s == 1 => format!("call {imm:+}"),
         sbpf::CALL => format!("syscall {:#010x}", imm as u32),
         sbpf::EXIT => "exit".to_string(),

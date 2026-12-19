@@ -52,6 +52,16 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
   non-transferable mints); the language reference now says so.
 
 ### Compiler
+- Signed integers `i8`, `i16`, `i32`, `i64`, `i128` (and `isize`), with
+  Rust's debug semantics: `+ - *` abort on overflow, `/` truncates toward
+  zero, `MIN / -1` and `MIN % -1` abort, `>>` is arithmetic, negative or
+  too-large shift amounts abort, comparisons are signed. Negation (`-x`),
+  `abs`, `unsigned_abs`, signed `min`/`max`, casts that sign-extend or keep
+  the bits as Rust's do, negative literals and constants, signed struct
+  fields and arrays, `for` over signed ranges, negative `match` patterns
+  and ranges (bounds may be constants: `i64::MIN..=-1`), and signed
+  instruction arguments (`"i64"` in the IDL). The interpreter and the
+  differential generator cover all of it.
 - `#[seeds(..)]` can use instruction arguments, as `args.name`: an escrow
   declares `#[seeds("escrow", maker, args.seed)]` and its address is
   checked, not computed by hand. The IDL lists them as `{ "arg": .. }`.

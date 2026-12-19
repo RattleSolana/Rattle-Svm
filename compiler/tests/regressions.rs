@@ -160,7 +160,7 @@ fn errors_show_the_line_and_suggest() {
         ("fn entrypoint() -> u64 {\n    log(\"hi\");\n    0\n}", "add `use sol::log;`"),
         ("use sol::*;\nfn entrypoint() -> u64 {\n    lgo(\"hi\");\n    0\n}", "did you mean `log`?"),
         ("fn entrypoint() -> u64 {\n    let x: u64 = 1;\n    x = 2;\n    x\n}", "let mut x"),
-        ("fn entrypoint() -> u64 {\n    let x: i64 = 1;\n    0\n}", "use `u64`"),
+        ("fn entrypoint() -> u64 {\n    let x = -1;\n    0\n}", "give the literal a signed type: `-5i64`"),
         ("fn entrypoint() -> u64 {\n    let mut i: u64 = 0;\n    i++;\n    i\n}", "write `x += 1`"),
         ("fn f() -> u64 {\n    5;\n}\nfn entrypoint() -> u64 { f() }", "remove the `;`"),
         ("fn main() -> u64 { 0 }", "rename `main`"),
@@ -632,7 +632,7 @@ fn unsupported_rust_says_so() {
         ("static X: u64 = 1;", "`static` items aren't supported"),
         ("fn g() -> u64 { let x = 1u64; let y = x?; 0 }", "the `?` operator isn't supported yet"),
         ("fn g() -> u64 { unsafe { } 0 }", "`unsafe` isn't needed"),
-        ("fn g() -> u64 { let x: i64 = 1; 0 }", "signed integers aren't supported yet"),
+        ("fn g() -> u64 { let x: u8 = 1; -x }", "`u8` is unsigned and can't be negated"),
     ];
     for (src, want) in cases {
         let src = format!("{src}\nfn entrypoint() -> u64 {{ 0 }}\n");

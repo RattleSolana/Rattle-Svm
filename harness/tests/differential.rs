@@ -77,6 +77,11 @@ enum Ty {
     U32,
     U64,
     U128,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
     Bool,
     Str,
     Bytes,
@@ -92,6 +97,7 @@ enum Fld {
 }
 
 const INTS: [Ty; 5] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128];
+const SIGNED: [Ty; 5] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128];
 
 impl Ty {
     fn name(self) -> &'static str {
@@ -101,6 +107,11 @@ impl Ty {
             Ty::U32 => "u32",
             Ty::U64 => "u64",
             Ty::U128 => "u128",
+            Ty::I8 => "i8",
+            Ty::I16 => "i16",
+            Ty::I32 => "i32",
+            Ty::I64 => "i64",
+            Ty::I128 => "i128",
             Ty::Bool => "bool",
             Ty::Str => "&str",
             Ty::Bytes => "&[u8]",
@@ -110,24 +121,47 @@ impl Ty {
 
     fn bits(self) -> u32 {
         match self {
-            Ty::U8 => 8,
-            Ty::U16 => 16,
-            Ty::U32 => 32,
-            Ty::U128 => 128,
+            Ty::U8 | Ty::I8 => 8,
+            Ty::U16 | Ty::I16 => 16,
+            Ty::U32 | Ty::I32 => 32,
+            Ty::U128 | Ty::I128 => 128,
             _ => 64,
         }
     }
 
+    fn signed(self) -> bool {
+        SIGNED.contains(&self)
+    }
+
+    /// The largest value.
     fn max(self) -> u128 {
         match self.bits() {
+            b if self.signed() => (1 << (b - 1)) - 1,
             128 => u128::MAX,
             b => (1 << b) - 1,
         }
     }
 
+    /// The smallest value, in the form a signed value has here: its
+    /// `i128` bits.
+    fn min(self) -> u128 {
+        if self.signed() { (-1i128 << (self.bits() - 1)) as u128 } else { 0 }
+    }
+
+    /// `v` cut to the type: its low bits, sign-extended for a signed type.
+    fn wrap(self, v: u128) -> u128 {
+        let shift = 128 - self.bits();
+        if self.signed() { (((v << shift) as i128) >> shift) as u128 } else { (v << shift) >> shift }
+    }
+
+    /// A value as the program writes it: `-5` for a negative one.
+    fn show(self, v: u128) -> String {
+        if self.signed() { (v as i128).to_string() } else { v.to_string() }
+    }
+
     fn words(self) -> usize {
         match self {
-            Ty::Str | Ty::Bytes | Ty::U128 => 2,
+            Ty::Str | Ty::Bytes | Ty::U128 | Ty::I128 => 2,
             _ => 1,
         }
     }
@@ -175,6 +209,8 @@ struct Gen {
     /// How often, in percent, a literal takes an extreme value. Low values
     /// let most of a program run; high ones reach the overflow checks.
     danger: u64,
+    /// Whether this program uses signed integers.
+    signed: bool,
     /// The structs, each a list of fields named f0, f1, ...
     structs: Vec<Vec<Fld>>,
     /// Whether the helpers are in `mod helpers`, so `pub`.
@@ -229,7 +265,16 @@ impl Gen {
 
     // ----------------------------------------------------------- literals
 
+    /// One of `base`, or in a program with signed integers sometimes one
+    /// of those.
+    fn some_int(&mut self, base: &[Ty]) -> Ty {
+        if self.signed && self.rng.chance(40) { *self.rng.pick(&SIGNED) } else { *self.rng.pick(base) }
+    }
+
     fn int_value(&mut self, ty: Ty) -> u128 {
+        if ty.signed() {
+            return self.signed_value(ty);
+        }
         let max = ty.max();
         if !self.rng.chance(self.danger) {
             let range = if self.rng.chance(80) { 8 } else { 256 };
@@ -252,9 +297,46 @@ impl Gen {
         }
     }
 
+    /// A value of a signed type: mostly small, of either sign.
+    fn signed_value(&mut self, ty: Ty) -> u128 {
+        let v: i128 = if !self.rng.chance(self.danger) {
+            let range = if self.rng.chance(80) { 8 } else { 256 };
+            let v = self.rng.below(range) as i128;
+            if self.rng.chance(40) { -v } else { v }
+        } else {
+            let (min, max) = (ty.min() as i128, ty.max() as i128);
+            match self.rng.below(12) {
+                0 => 0,
+                1 => -1,
+                2 => max,
+                3 => min,
+                4 => min + self.rng.below(3) as i128,
+                5 => max - self.rng.below(3) as i128,
+                6 => ty.wrap(self.rng.wide()) as i128,
+                7 => -(1i128 << self.rng.below(ty.bits() as u64 - 1)),
+                8 => ty.wrap(self.rng.wide() >> self.rng.below(128)) as i128,
+                _ => self.rng.below(17) as i128 - 8,
+            }
+        };
+        ty.wrap(v as u128)
+    }
+
     /// An integer literal of `ty`. Without a suffix when `ctx` says the
     /// context gives it its type.
     fn int_lit(&mut self, ty: Ty, ctx: bool, value: u128) -> String {
+        if ty.signed() {
+            let v = value as i128;
+            if value == ty.min() && self.rng.chance(30) {
+                return format!("{}::MIN", ty.name());
+            }
+            if value == ty.max() && self.rng.chance(30) {
+                return format!("{}::MAX", ty.name());
+            }
+            let m = v.unsigned_abs();
+            let digits = if self.rng.chance(25) { format!("{m:#x}") } else { m.to_string() };
+            let lit = if ctx && self.rng.chance(50) { digits } else { format!("{digits}{}", ty.name()) };
+            return if v < 0 { format!("(-{lit})") } else { lit };
+        }
         if value == ty.max() && self.rng.chance(30) {
             return format!("{}::MAX", ty.name());
         }
@@ -413,6 +495,19 @@ impl Gen {
                 // in range so the program goes on: `l - r.min(l)`, `l / r.max(1)`.
                 let guard = !self.rng.chance(self.danger);
                 match op {
+                    // A signed result stays in range by wrapping.
+                    "+" | "-" | "*" if guard && ty.signed() => {
+                        let m = match op {
+                            "+" => "wrapping_add",
+                            "-" => "wrapping_sub",
+                            _ => "wrapping_mul",
+                        };
+                        format!("({l}).{m}({r})")
+                    }
+                    // A divisor of -1 overflows only `MIN`; any other
+                    // negative one, nothing.
+                    "/" | "%" if ty.signed() && self.rng.chance(15) => format!("({l} {op} (-1{}))", ty.name()),
+                    "/" | "%" if guard && ty.signed() && self.rng.chance(50) => format!("({l} {op} ({r}).min(-1))"),
                     "-" if guard => format!("({l} - ({r}).min({l}))"),
                     "/" | "%" if guard => format!("({l} {op} ({r}).max(1))"),
                     _ => format!("({l} {op} {r})"),
@@ -422,7 +517,7 @@ impl Gen {
                 // A shift; the amount is often near the width.
                 let op = if self.rng.chance(50) { "<<" } else { ">>" };
                 let l = self.int_expr(ty, d, ctx);
-                let sty = *self.rng.pick(&INTS);
+                let sty = self.some_int(&INTS);
                 let amount = if self.rng.chance(75) {
                     let over = if self.rng.chance(self.danger) { 3 } else { 0 };
                     let a = (self.rng.below(ty.bits() as u64 + over) as u128).min(sty.max());
@@ -433,7 +528,7 @@ impl Gen {
                 format!("({l} {op} {amount})")
             }
             6 => {
-                let from = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]);
+                let from = self.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]);
                 let inner = self.expr(from, d, false);
                 format!("({inner} as {})", ty.name())
             }
@@ -443,6 +538,18 @@ impl Gen {
                 let arg = self.int_expr(ty, d, true);
                 // A bare literal receiver needs parentheses: `(5u8).min(..)`.
                 format!("({recv}).{m}({arg})")
+            }
+            9 if ty.signed() && self.rng.chance(50) => {
+                // Negation or `abs`: of `MIN` they overflow.
+                let x = self.int_expr(ty, d, ctx);
+                let x = if self.rng.chance(self.danger) { x } else { format!("({x}).max({}::MIN + 1)", ty.name()) };
+                if self.rng.chance(50) { format!("(-({x}))") } else { format!("({x}).abs()") }
+            }
+            9 if self.signed && !ty.signed() && self.rng.chance(30) => {
+                // `unsigned_abs` of the signed type of the same width.
+                let s = SIGNED[INTS.iter().position(|t| *t == ty).unwrap()];
+                let x = self.int_expr(s, d, false);
+                format!("({x}).unsigned_abs()")
             }
             9 => format!("(!{})", self.int_expr(ty, d, ctx)),
             10 => {
@@ -558,16 +665,25 @@ impl Gen {
             let last = if self.rng.chance(30) { "_".to_string() } else { (!first).to_string() };
             return format!("(match {c} {{ {first} => {a}, {last} => {b} }})");
         }
-        let sty = *self.rng.pick(&INTS);
+        let sty = self.some_int(&INTS);
         scrutinee = self.int_expr(sty, d, false);
         for _ in 0..1 + self.rng.below(3) {
             let pat = match self.rng.below(5) {
-                0 | 1 => format!("{}", self.int_value(sty)),
-                2 => format!("{} | {}", self.int_value(sty), self.int_value(sty)),
+                0 | 1 => {
+                    let v = self.int_value(sty);
+                    sty.show(v)
+                }
+                2 => {
+                    let (a, b) = (self.int_value(sty), self.int_value(sty));
+                    format!("{} | {}", sty.show(a), sty.show(b))
+                }
                 3 => {
                     let (a, b) = (self.int_value(sty), self.int_value(sty));
-                    let (lo, hi) = (a.min(b), a.max(b));
-                    if lo < hi && self.rng.chance(50) { format!("{lo}..{hi}") } else { format!("{lo}..={hi}") }
+                    // In the type's order: a signed value's form is an `i128`.
+                    let le = if sty.signed() { a as i128 <= b as i128 } else { a <= b };
+                    let (lo, hi) = if le { (a, b) } else { (b, a) };
+                    let (l, h) = (sty.show(lo), sty.show(hi));
+                    if lo != hi && self.rng.chance(50) { format!("{l}..{h}") } else { format!("{l}..={h}") }
                 }
                 _ => {
                     // A binding with a guard: both can use it.
@@ -614,7 +730,7 @@ impl Gen {
         match self.rng.below(9) {
             0..=3 => {
                 let op = *self.rng.pick(&["==", "!=", "<", "<=", ">", ">="]);
-                let ty = *self.rng.pick(&INTS);
+                let ty = self.some_int(&INTS);
                 let l = self.int_expr(ty, d, false);
                 let r = self.int_expr(ty, d, true);
                 format!("({l} {op} {r})")
@@ -690,7 +806,7 @@ impl Gen {
         }
         match self.rng.below(20) {
             0..=4 => {
-                let ty = *self.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::U128, Ty::Bool]);
+                let ty = self.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U64, Ty::U128, Ty::Bool]);
                 let shadow = self.vars_of(ty).first().map(|v| v.name.clone()).filter(|_| self.rng.chance(15));
                 let name = shadow.unwrap_or_else(|| self.fresh("v"));
                 let m = if self.rng.chance(60) { "mut " } else { "" };
@@ -846,17 +962,32 @@ impl Gen {
         if self.rng.chance(35) {
             // `for` over a range of a few values of some type, perhaps
             // ending at its largest value.
-            let ty = *self.rng.pick(&INTS);
+            let ty = self.some_int(&INTS);
             let span = self.rng.below(5) as u128;
-            let lo = if self.rng.chance(30) { ty.max().saturating_sub(span) } else { self.rng.below(4) as u128 };
-            let hi = (lo + span).min(ty.max());
-            let inclusive = hi == ty.max() || self.rng.chance(40);
+            let (lo, hi, inclusive) = if ty.signed() {
+                // From below zero, or from the smallest value, or up to the largest.
+                let (min, max) = (ty.min() as i128, ty.max() as i128);
+                let lo = match self.rng.below(10) {
+                    0..=2 => max - span as i128,
+                    3 => min,
+                    4..=6 => -(self.rng.below(4) as i128),
+                    _ => self.rng.below(4) as i128,
+                };
+                let hi = (lo + span as i128).min(max);
+                (lo as u128, hi as u128, hi == max || self.rng.chance(40))
+            } else {
+                let lo = if self.rng.chance(30) { ty.max().saturating_sub(span) } else { self.rng.below(4) as u128 };
+                let hi = (lo + span).min(ty.max());
+                (lo, hi, hi == ty.max() || self.rng.chance(40))
+            };
             let range = if inclusive { "..=" } else { ".." };
             let n = ty.name();
+            let (lo, hi) = (ty.show(lo), ty.show(hi));
+            let typed = |s: &str| if s.starts_with('-') { format!("({s}{n})") } else { format!("{s}{n}") };
             let (lo, hi) = match self.rng.below(3) {
-                0 if ty == Ty::U64 => (format!("{lo}"), format!("{hi}")),
-                0 | 1 => (format!("{lo}{n}"), format!("{hi}")),
-                _ => (format!("{lo}"), format!("({hi}{n})")),
+                0 if ty == Ty::U64 => (lo, hi),
+                0 | 1 => (typed(&lo), hi),
+                _ => (lo, format!("({})", typed(&hi))),
             };
             let var = if self.rng.chance(20) { "_".to_string() } else { self.fresh("k") };
             self.line(&format!("for {var} in {lo}{range}{hi} {{"));
@@ -957,7 +1088,7 @@ impl Gen {
 /// A constant: a literal, a cast of one (which keeps the low bits), or an
 /// earlier constant combined with a literal.
 fn constant(g: &mut Gen) {
-    let ty = *g.rng.pick(&INTS);
+    let ty = g.some_int(&INTS);
     let lit = |g: &mut Gen, ty: Ty| {
         let v = g.int_value(ty);
         (g.int_lit(ty, true, v), v)
@@ -968,10 +1099,12 @@ fn constant(g: &mut Gen) {
             let from = *g.rng.pick(&INTS);
             let (_, v) = lit(g, from);
             let v = v | (g.rng.wide() & from.max());
-            (format!("({v:#x} as {})", ty.name()), v & ty.max())
+            (format!("({v:#x} as {})", ty.name()), ty.wrap(v))
         }
         _ => {
-            let earlier: Vec<(Var, u128)> = g.consts.clone();
+            // An earlier constant of the same kind: a signed one of the same type.
+            let earlier: Vec<(Var, u128)> =
+                g.consts.iter().filter(|(c, _)| c.ty.signed() == ty.signed() && (!ty.signed() || c.ty == ty)).cloned().collect();
             let (l, lv) = match earlier.is_empty() {
                 true => lit(g, ty),
                 false => {
@@ -981,15 +1114,27 @@ fn constant(g: &mut Gen) {
             };
             let (r, rv) = lit(g, ty);
             let op = *g.rng.pick(&["+", "*", "|", "&", "^", "/"]);
-            let v = match op {
+            let (sl, sr) = (lv as i128, rv as i128);
+            let v = if ty.signed() {
+                match op {
+                    "+" => sl.checked_add(sr),
+                    "*" => sl.checked_mul(sr),
+                    "|" => Some(sl | sr),
+                    "&" => Some(sl & sr),
+                    "^" => Some(sl ^ sr),
+                    _ => sl.checked_div(sr),
+                }
+                .map(|v| v as u128)
+                .filter(|v| ty.wrap(*v) == *v)
+            } else { match op {
                 "+" => lv.checked_add(rv),
                 "*" => lv.checked_mul(rv),
                 "|" => Some(lv | rv),
                 "&" => Some(lv & rv),
                 "^" => Some(lv ^ rv),
                 _ => lv.checked_div(rv),
-            };
-            match v.filter(|v| *v <= ty.max()) {
+            }.filter(|v| *v <= ty.max()) };
+            match v {
                 Some(v) => (format!("{l} {op} {r}"), v),
                 None => lit(g, ty),
             }
@@ -1042,6 +1187,7 @@ fn generate(seed: u64) -> String {
         consts: Vec::new(),
         max_depth: 3,
         danger: 0,
+        signed: false,
         structs: Vec::new(),
         in_module: false,
         call_prefix: "",
@@ -1050,6 +1196,7 @@ fn generate(seed: u64) -> String {
     let _ = writeln!(g.out, "// differential case {seed}");
     g.qualified = g.rng.chance(30);
     g.danger = *g.rng.pick(&[3, 10, 25, 60]);
+    g.signed = g.rng.chance(50);
     g.max_depth = *g.rng.pick(&[2, 3, 3, 4, 5]);
     for _ in 0..g.rng.below(4) {
         constant(&mut g);
@@ -1081,9 +1228,10 @@ fn generate(seed: u64) -> String {
                 Fld::Scalar(Ty::Ref(g.rng.below(i) as usize))
             } else if g.rng.chance(20) {
                 let t = if g.rng.chance(50) { Ty::U8 } else { *g.rng.pick(&[Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]) };
+                let t = if g.rng.chance(20) { g.some_int(&[Ty::U8]) } else { t };
                 Fld::Array(t, 1 + g.rng.below(12))
             } else {
-                Fld::Scalar(*g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]))
+                Fld::Scalar(g.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]))
             };
             let ty = match f {
                 Fld::Scalar(t) => t.name().to_string(),
@@ -1115,7 +1263,7 @@ fn generate(seed: u64) -> String {
         let mut params = Vec::new();
         let mut words = 0;
         for _ in 0..g.rng.below(9) {
-            let mut p = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool, Ty::Str, Ty::Bytes]);
+            let mut p = g.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool, Ty::Str, Ty::Bytes]);
             if !g.structs.is_empty() && g.rng.chance(15) {
                 p = Ty::Ref(g.rng.below(g.structs.len() as u64) as usize);
             }
@@ -1125,7 +1273,7 @@ fn generate(seed: u64) -> String {
                 words += w;
             }
         }
-        let ret = *g.rng.pick(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]);
+        let ret = g.some_int(&[Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Bool]);
         let name = format!("f{i}");
         let fuel = 1 + g.rng.below(6) as usize;
         g.function(&name, &params, ret, fuel);
@@ -1256,9 +1404,20 @@ fn the_generator_is_deterministic() {
 /// few hundred programs, each of these appears.
 #[test]
 fn the_generator_covers_its_constructs() {
-    let programs: Vec<String> = (0..300).map(generate).collect();
+    let programs: Vec<String> = (0..500).map(generate).collect();
     for needle in [
         "u128",
+        "i128",
+        ": i8 = ",
+        "i16::MIN",
+        "(-",
+        ".abs()",
+        ".unsigned_abs()",
+        "(-1i",
+        ".min(-1)",
+        ": [i",
+        "-> i32",
+        "for k",
         "::MAX",
         "#[repr(C)]",
         "#[repr(C, packed)]",
@@ -1297,6 +1456,7 @@ fn the_generator_covers_its_constructs() {
         ") % ",
         "for _ in",
         "..=255 {",
+        "..=127 {",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }
@@ -1365,4 +1525,22 @@ fn compiled_programs_agree_with_the_interpreter() {
         panic!("{} of {cases} cases differ; the first:\n\n{report}", failures.len());
     }
     assert!(out_of_cu * 20 <= cases, "too many cases ran out of compute units: {out_of_cu}");
+}
+
+/// One file, as `RATTLE_DIFF_FILE=path cargo test --test differential
+/// one_file`: to reproduce a case, or to try a program by hand.
+#[test]
+fn one_file() {
+    let Ok(path) = std::env::var("RATTLE_DIFF_FILE") else { return };
+    let src = std::fs::read_to_string(&path).unwrap();
+    if let Ok(program) = rattle_svm::compile(&src) {
+        for line in run_vm(&program).logs {
+            println!("  {line}");
+        }
+    }
+    match check(&src) {
+        Verdict::Same(_, cause) => println!("{path}: the same ({})", cause.unwrap_or_else(|| "returned".into())),
+        Verdict::OutOfCompute => println!("{path}: out of compute"),
+        Verdict::Differ(why) => panic!("{path}: {why}"),
+    }
 }

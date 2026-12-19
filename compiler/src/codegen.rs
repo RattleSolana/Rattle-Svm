@@ -98,6 +98,11 @@ fn builtin(name: &str) -> Option<Builtin> {
     })
 }
 
+/// The unsigned type of a signed one's width: `u8` for an `i8`.
+pub fn unsigned_of(t: Type) -> Type {
+    width_type(t.bits())
+}
+
 fn width_type(bits: u32) -> Type {
     match bits {
         8 => Type::U8,
@@ -606,7 +611,7 @@ impl Gen {
         if words > MAX_ARG_WORDS {
             return Err(Error::at(f.pos, format!("a function can take at most {MAX_ARG_WORDS} words of arguments")));
         }
-        if f.ret.words() > 1 && f.ret != Type::U128 {
+        if f.ret.words() > 1 && !f.ret.is_wide() {
             return Err(Error::at(f.pos, format!("returning `{}` is not supported yet", f.ret.name())));
         }
         // Spill the arguments from r1..r5 into their slots. Past five words,
@@ -730,6 +735,7 @@ impl Gen {
             }
             ExprKind::MethodCall(recv, name, _) => match name.as_str() {
                 "len" | "as_ptr" => Some(Type::U64),
+                "unsigned_abs" => self.type_of(recv).map(unsigned_of),
                 _ => self.type_of(recv),
             },
             ExprKind::Index(base, _) => Some(self.array_field(base).map_or(Type::U8, |a| a.0)),
@@ -802,7 +808,7 @@ impl Gen {
             ExprKind::Index(base, idx) if self.array_field(base).is_some() => {
                 let (t, slot) = self.element_address(base, idx, pos)?;
                 match t {
-                    Type::U128 => {
+                    t if t.is_wide() => {
                         self.emit(sbpf::LDXDW, R1, R0, 8, 0);
                         self.emit(sbpf::LDXDW, R0, R0, 0, 0);
                     }
@@ -811,7 +817,10 @@ impl Gen {
                         self.emit(sbpf::JEQ_K, R0, 0, 1, 0);
                         self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
                     }
-                    t => self.emit(load_opc(t.bits()), R0, R0, 0, 0),
+                    t => {
+                        self.emit(load_opc(t.bits()), R0, R0, 0, 0);
+                        self.sign_extend(R0, t);
+                    }
                 }
                 self.next_slot = slot;
                 Ok(t)
@@ -842,12 +851,25 @@ impl Gen {
                 if !to.is_int() || !int_or_bool(from) {
                     return Err(Error::at(pos, format!("can't cast `{}` to `{}`", from.name(), to.name())));
                 }
-                if to.bits() < from.bits() && from != Type::Bool {
-                    // From a u128, the low word: r0.
-                    self.truncate(R0, *to);
-                }
-                if *to == Type::U128 && from != Type::U128 {
-                    self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
+                if to.is_wide() {
+                    // The high word: the sign's copies, or zeros.
+                    if from.is_signed() && !from.is_wide() {
+                        self.emit(sbpf::MOV64_X, R1, R0, 0, 0);
+                        self.emit(sbpf::ARSH64_K, R1, 0, 0, 63);
+                    } else if !from.is_wide() {
+                        self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
+                    }
+                } else if to.bits() < 64 {
+                    // From a 128-bit integer, the low word: r0. Then the
+                    // target's width: sign-extended or cut.
+                    let from_bits = if from == Type::Bool { 1 } else { from.bits() };
+                    if to.is_signed() {
+                        if from_bits >= to.bits() && from != *to {
+                            self.sign_extend(R0, *to);
+                        }
+                    } else if from_bits > to.bits() || from.is_signed() {
+                        self.truncate(R0, *to);
+                    }
                 }
                 Ok(*to)
             }
@@ -945,21 +967,91 @@ impl Gen {
     }
 
     fn unary(&mut self, op: UnOp, x: &Expr, expected: Option<Type>, pos: Pos) -> Result<Type, Error> {
+        // A negative literal: `-128i8` fits where `128i8` doesn't.
+        if let (UnOp::Neg, ExprKind::Int(v, suffix)) = (op, &x.kind) {
+            let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(Type::U64);
+            if ty.is_signed() {
+                if *v > ty.max() + 1 {
+                    return Err(Error::at(pos, format!("`-{v}` doesn't fit `{}`", ty.name())));
+                }
+                self.load_int((*v as i128).wrapping_neg() as u128, ty);
+                return Ok(ty);
+            }
+        }
         let ty = self.expr(x, expected)?;
         match (op, ty) {
             (UnOp::Not, Type::Bool) => self.emit(sbpf::XOR64_K, R0, 0, 0, 1),
-            (UnOp::Not, Type::U128) => {
+            (UnOp::Not, t) if t.is_wide() => {
                 self.emit(sbpf::XOR64_K, R0, 0, 0, -1);
                 self.emit(sbpf::XOR64_K, R1, 0, 0, -1);
             }
             (UnOp::Not, t) if t.is_int() => {
                 self.emit(sbpf::XOR64_K, R0, 0, 0, -1);
-                self.truncate(R0, t);
+                if !t.is_signed() {
+                    self.truncate(R0, t);
+                }
             }
-            (UnOp::Neg, _) => return Err(Error::at(pos, "unsigned integers can't be negated")),
+            (UnOp::Neg, Type::I128) => {
+                // -i128::MIN overflows: the high word 2^63, the low one 0.
+                let ok = self.new_label();
+                self.jump(sbpf::JNE_K, R0, 0, 0, ok);
+                self.load_imm(R3, 1 << 63);
+                self.check(sbpf::JNE_X, R1, R3, 0, pos, "attempt to negate with overflow");
+                self.place(ok);
+                self.neg128(R0, R1);
+            }
+            (UnOp::Neg, t) if t.is_signed() => {
+                self.load_imm(R3, t.min_value() as u64);
+                self.check(sbpf::JNE_X, R0, R3, 0, pos, "attempt to negate with overflow");
+                self.emit(sbpf::MUL64_K, R0, 0, 0, -1);
+            }
+            (UnOp::Neg, t) => {
+                let e = Error::at(pos, format!("`{}` is unsigned and can't be negated", t.name()));
+                return Err(if matches!(x.kind, ExprKind::Int(_, None)) { e.help("give the literal a signed type: `-5i64`") } else { e });
+            }
             _ => return Err(Error::at(pos, format!("`!` doesn't apply to `{}`", ty.name()))),
         }
         Ok(ty)
+    }
+
+    /// Sign-extends a register's low `ty.bits()` bits, for an `i8` to `i32`;
+    /// nothing for any other type.
+    fn sign_extend(&mut self, reg: Reg, ty: Type) {
+        let shift = 64 - ty.bits() as i32;
+        if ty.is_signed() && shift > 0 {
+            self.emit(sbpf::LSH64_K, reg, 0, 0, shift);
+            self.emit(sbpf::ARSH64_K, reg, 0, 0, shift);
+        }
+    }
+
+    /// A register's value cut to a type's width: sign-extended for a
+    /// signed type, its low bits for an unsigned one.
+    fn normalize(&mut self, reg: Reg, ty: Type) {
+        if ty.is_signed() {
+            self.sign_extend(reg, ty);
+        } else {
+            self.truncate(reg, ty);
+        }
+    }
+
+    /// `reg = -reg` for a register pair holding a 128-bit integer.
+    fn neg128(&mut self, lo: Reg, hi: Reg) {
+        self.emit(sbpf::MUL64_K, lo, 0, 0, -1);
+        self.emit(sbpf::XOR64_K, hi, 0, 0, -1);
+        self.emit(sbpf::JNE_K, lo, 0, 1, 0);
+        self.emit(sbpf::ADD64_K, hi, 0, 0, 1);
+    }
+
+    /// `reg = |reg|` for a 64-bit signed value, as an unsigned one.
+    fn abs64(&mut self, reg: Reg) {
+        self.emit(sbpf::JSGE_K, reg, 0, 1, 0);
+        self.emit(sbpf::MUL64_K, reg, 0, 0, -1);
+    }
+
+    /// `reg = |reg|` for a 128-bit signed value, as an unsigned one.
+    fn abs128(&mut self, lo: Reg, hi: Reg) {
+        self.emit(sbpf::JSGE_K, hi, 0, 4, 0);
+        self.neg128(lo, hi);
     }
 
     /// Keeps the low `ty.bits()` bits of a register.
@@ -992,15 +1084,15 @@ impl Gen {
         }
         .unwrap_or(Type::U64);
         let lt = self.expr(l, Some(operand))?;
-        if lt == Type::U128 {
-            return self.binary128(op, r, pos);
+        if lt.is_wide() {
+            return self.binary128(op, lt, r, pos);
         }
         let slot = self.alloc(1, pos)?;
         self.store(slot, R0);
         let rhs_ty = if matches!(op, BinOp::Shl | BinOp::Shr) { None } else { Some(lt) };
         let rt = self.expr(r, rhs_ty.or(Some(Type::U32)))?;
-        if rt == Type::U128 && matches!(op, BinOp::Shl | BinOp::Shr) {
-            // A u128 shift amount: its high word must be zero.
+        if rt.is_wide() && matches!(op, BinOp::Shl | BinOp::Shr) {
+            // A 128-bit shift amount: its high word must be zero.
             let what = if op == BinOp::Shl { "attempt to shift left with overflow" } else { "attempt to shift right with overflow" };
             self.check(sbpf::JEQ_K, R1, 0, 0, pos, what);
         }
@@ -1012,9 +1104,14 @@ impl Gen {
             if lt != rt || !(lt.is_int() || lt == Type::Bool) {
                 return Err(Error::at(pos, format!("can't compare `{}` with `{}`", lt.name(), rt.name())));
             }
+            let s = lt.is_signed();
             let opc = match op {
                 BinOp::Eq => sbpf::JEQ_X,
                 BinOp::Ne => sbpf::JNE_X,
+                BinOp::Lt if s => sbpf::JSLT_X,
+                BinOp::Le if s => sbpf::JSLE_X,
+                BinOp::Gt if s => sbpf::JSGT_X,
+                _ if s => sbpf::JSGE_X,
                 BinOp::Lt => sbpf::JLT_X,
                 BinOp::Le => sbpf::JLE_X,
                 BinOp::Gt => sbpf::JGT_X,
@@ -1034,9 +1131,133 @@ impl Gen {
             return Err(Error::at(pos, format!("can't apply `{op:?}` to `{}` and `{}`", lt.name(), rt.name()))
                 .help(format!("convert one side with `as`, such as `x as {}`", if lt.bits() >= rt.bits() { lt.name() } else { rt.name() })));
         }
-        self.arith(op, lt, pos);
+        if lt.is_signed() {
+            self.arith_signed(op, lt, pos);
+        } else {
+            self.arith(op, lt, pos);
+        }
         self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
         Ok(lt)
+    }
+
+    /// Panics unless r1, a sign-extended result, fits a narrow signed type.
+    fn check_fits_signed(&mut self, ty: Type, pos: Pos, what: &str) {
+        self.emit(sbpf::MOV64_X, R3, R1, 0, 0);
+        self.sign_extend(R3, ty);
+        self.check(sbpf::JEQ_X, R3, R1, 0, pos, what);
+    }
+
+    /// `r1 = r1 op r2` for a signed `ty` up to 64 bits, sign-extended, with
+    /// Rust's checks. May use r0, r3, r4 and r5. sBPF v3 has no signed
+    /// division or high multiplication, so those work on magnitudes.
+    fn arith_signed(&mut self, op: BinOp, ty: Type, pos: Pos) {
+        let narrow = ty.bits() < 64;
+        let min = ty.min_value() as u64;
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul if narrow => {
+                // Exact in 64 bits: the operands are below 2^31 in size.
+                let (opc, what) = match op {
+                    BinOp::Add => (sbpf::ADD64_X, "attempt to add with overflow"),
+                    BinOp::Sub => (sbpf::SUB64_X, "attempt to subtract with overflow"),
+                    _ => (sbpf::MUL64_X, "attempt to multiply with overflow"),
+                };
+                self.emit(opc, R1, R2, 0, 0);
+                self.check_fits_signed(ty, pos, what);
+            }
+            BinOp::Add => {
+                // Overflow: both operands' signs differ from the sum's.
+                self.emit(sbpf::MOV64_X, R3, R1, 0, 0);
+                self.emit(sbpf::ADD64_X, R1, R2, 0, 0);
+                self.emit(sbpf::MOV64_X, R4, R3, 0, 0);
+                self.emit(sbpf::XOR64_X, R4, R1, 0, 0);
+                self.emit(sbpf::MOV64_X, R3, R2, 0, 0);
+                self.emit(sbpf::XOR64_X, R3, R1, 0, 0);
+                self.emit(sbpf::AND64_X, R3, R4, 0, 0);
+                self.check(sbpf::JSGE_K, R3, 0, 0, pos, "attempt to add with overflow");
+            }
+            BinOp::Sub => {
+                // Overflow: the operands' signs differ, and the result's
+                // differs from the left one's.
+                self.emit(sbpf::MOV64_X, R3, R1, 0, 0);
+                self.emit(sbpf::XOR64_X, R3, R2, 0, 0);
+                self.emit(sbpf::MOV64_X, R4, R1, 0, 0);
+                self.emit(sbpf::SUB64_X, R1, R2, 0, 0);
+                self.emit(sbpf::XOR64_X, R4, R1, 0, 0);
+                self.emit(sbpf::AND64_X, R3, R4, 0, 0);
+                self.check(sbpf::JSGE_K, R3, 0, 0, pos, "attempt to subtract with overflow");
+            }
+            BinOp::Mul => {
+                let what = "attempt to multiply with overflow";
+                self.emit(sbpf::MOV64_X, R5, R1, 0, 0);
+                self.emit(sbpf::XOR64_X, R5, R2, 0, 0);
+                self.abs64(R1);
+                self.abs64(R2);
+                // The magnitudes' product, checked as for a u64.
+                self.emit(sbpf::MOV64_X, R3, R1, 0, 0);
+                self.emit(sbpf::MUL64_X, R3, R2, 0, 0);
+                self.emit(sbpf::JEQ_K, R1, 0, 7, 0);
+                self.emit(sbpf::MOV64_X, R4, R3, 0, 0);
+                self.emit(sbpf::DIV64_X, R4, R1, 0, 0);
+                self.check(sbpf::JEQ_X, R4, R2, 0, pos, what);
+                // At most 2^63 - 1, or 2^63 when negative.
+                let (neg, done) = (self.new_label(), self.new_label());
+                self.load_imm(R4, 1 << 63);
+                self.emit(sbpf::MOV64_X, R1, R3, 0, 0);
+                self.jump(sbpf::JSLT_K, R5, 0, 0, neg);
+                self.check(sbpf::JLT_X, R1, R4, 0, pos, what);
+                self.jump(sbpf::JA, 0, 0, 0, done);
+                self.place(neg);
+                self.check(sbpf::JLE_X, R1, R4, 0, pos, what);
+                self.emit(sbpf::MUL64_K, R1, 0, 0, -1);
+                self.place(done);
+            }
+            BinOp::Div | BinOp::Rem => {
+                let (zero, over) = if op == BinOp::Div {
+                    ("attempt to divide by zero", "attempt to divide with overflow")
+                } else {
+                    ("attempt to calculate the remainder with a divisor of zero", "attempt to calculate the remainder with overflow")
+                };
+                self.check(sbpf::JNE_K, R2, 0, 0, pos, zero);
+                // MIN / -1 overflows.
+                let ok = self.new_label();
+                self.jump(sbpf::JNE_K, R2, 0, -1, ok);
+                self.load_imm(R3, min);
+                self.check(sbpf::JNE_X, R1, R3, 0, pos, over);
+                self.place(ok);
+                // The quotient's sign is the operands' signs combined; the
+                // remainder's, the dividend's.
+                self.emit(sbpf::MOV64_X, R5, R1, 0, 0);
+                if op == BinOp::Div {
+                    self.emit(sbpf::XOR64_X, R5, R2, 0, 0);
+                }
+                self.abs64(R1);
+                self.abs64(R2);
+                self.emit(if op == BinOp::Div { sbpf::DIV64_X } else { sbpf::MOD64_X }, R1, R2, 0, 0);
+                self.abs64_sign(R1, R5);
+            }
+            BinOp::BitAnd => self.emit(sbpf::AND64_X, R1, R2, 0, 0),
+            BinOp::BitOr => self.emit(sbpf::OR64_X, R1, R2, 0, 0),
+            BinOp::BitXor => self.emit(sbpf::XOR64_X, R1, R2, 0, 0),
+            BinOp::Shl | BinOp::Shr => {
+                let what = if op == BinOp::Shl { "attempt to shift left with overflow" } else { "attempt to shift right with overflow" };
+                // A negative amount is a large one, as unsigned.
+                self.load_imm(R3, ty.bits() as u64);
+                self.check(sbpf::JLT_X, R2, R3, 0, pos, what);
+                if op == BinOp::Shl {
+                    self.emit(sbpf::LSH64_X, R1, R2, 0, 0);
+                    self.sign_extend(R1, ty);
+                } else {
+                    self.emit(sbpf::ARSH64_X, R1, R2, 0, 0);
+                }
+            }
+            _ => unreachable!("comparisons and logic are handled by the caller"),
+        }
+    }
+
+    /// `reg = -reg` when `sign` is negative.
+    fn abs64_sign(&mut self, reg: Reg, sign: Reg) {
+        self.emit(sbpf::JSGE_K, sign, 0, 1, 0);
+        self.emit(sbpf::MUL64_K, reg, 0, 0, -1);
     }
 
     /// `r1 = r1 op r2` for a `ty`, with Rattle's checks. May use r3 and r4.
@@ -1105,7 +1326,7 @@ impl Gen {
             _ => sbpf::MUL64_X,
         };
         self.emit(opc, R1, R2, 0, 0);
-        self.truncate(R1, ty);
+        self.normalize(R1, ty);
     }
 
     fn assign(&mut self, place: &Expr, op: Option<BinOp>, value: &Expr, pos: Pos) -> Result<Type, Error> {
@@ -1396,6 +1617,32 @@ impl Gen {
 
     fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>, pos: Pos) -> Result<Type, Error> {
         match name {
+            "abs" | "unsigned_abs" if args.is_empty() => {
+                let want = self.type_of(recv).or(expected.filter(|_| name == "abs"));
+                let t = self.expr(recv, want)?;
+                if !t.is_signed() {
+                    return Err(Error::at(pos, format!("`{name}` is for signed integers, and this is a `{}`", t.name())));
+                }
+                if name == "abs" {
+                    // |MIN| doesn't fit.
+                    if t.is_wide() {
+                        let ok = self.new_label();
+                        self.jump(sbpf::JNE_K, R0, 0, 0, ok);
+                        self.load_imm(R3, 1 << 63);
+                        self.check(sbpf::JNE_X, R1, R3, 0, pos, "attempt to negate with overflow");
+                        self.place(ok);
+                    } else {
+                        self.load_imm(R3, t.min_value() as u64);
+                        self.check(sbpf::JNE_X, R0, R3, 0, pos, "attempt to negate with overflow");
+                    }
+                }
+                if t.is_wide() {
+                    self.abs128(R0, R1);
+                } else {
+                    self.abs64(R0);
+                }
+                Ok(if name == "abs" { t } else { unsigned_of(t) })
+            }
             "as_ptr" if args.is_empty() => {
                 // The address of a string's or slice's first byte.
                 let t = self.expr(recv, None)?;
@@ -1420,8 +1667,8 @@ impl Gen {
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" if args.len() == 1 => {
                 let ty = self.type_of(recv).or_else(|| self.type_of(&args[0])).or(expected).unwrap_or(Type::U64);
                 let t = self.expr(recv, Some(ty))?;
-                if t == Type::U128 {
-                    return self.method128(name, &args[0], pos);
+                if t.is_wide() {
+                    return self.method128(name, t, &args[0], pos);
                 }
                 let slot = self.alloc(1, pos)?;
                 self.store(slot, R0);
@@ -1437,11 +1684,11 @@ impl Gen {
                     "wrapping_sub" => self.wrapping(BinOp::Sub, t),
                     "wrapping_mul" => self.wrapping(BinOp::Mul, t),
                     "min" => {
-                        self.emit(sbpf::JLE_X, R1, R2, 1, 0);
+                        self.emit(if t.is_signed() { sbpf::JSLE_X } else { sbpf::JLE_X }, R1, R2, 1, 0);
                         self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
                     }
                     _ => {
-                        self.emit(sbpf::JGE_X, R1, R2, 1, 0);
+                        self.emit(if t.is_signed() { sbpf::JSGE_X } else { sbpf::JGE_X }, R1, R2, 1, 0);
                         self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
                     }
                 }
@@ -1450,7 +1697,7 @@ impl Gen {
             }
             _ => Err(Error::at(pos, format!("method `{name}` is not supported yet")).maybe_help(crate::error::did_you_mean(
                 name,
-                ["len", "as_ptr", "wrapping_add", "wrapping_sub", "wrapping_mul", "min", "max"],
+                ["len", "as_ptr", "wrapping_add", "wrapping_sub", "wrapping_mul", "min", "max", "abs", "unsigned_abs"],
             ))),
         }
     }
@@ -1511,7 +1758,7 @@ impl Gen {
         let (off, ft) = self.field_of(bt, name, pos)?;
         let off = off as i16;
         match ft {
-            FieldTy::Scalar(Type::U128) => {
+            FieldTy::Scalar(t) if t.is_wide() => {
                 self.emit(sbpf::LDXDW, R1, R0, off + 8, 0);
                 self.emit(sbpf::LDXDW, R0, R0, off, 0);
             }
@@ -1521,7 +1768,10 @@ impl Gen {
                 self.emit(sbpf::JEQ_K, R0, 0, 1, 0);
                 self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
             }
-            FieldTy::Scalar(t) => self.emit(load_opc(t.bits()), R0, R0, off, 0),
+            FieldTy::Scalar(t) => {
+                self.emit(load_opc(t.bits()), R0, R0, off, 0);
+                self.sign_extend(R0, t);
+            }
             FieldTy::Bytes(n) => {
                 self.emit(sbpf::ADD64_K, R0, 0, 0, off as i32);
                 self.load_imm(R1, n);
@@ -1602,7 +1852,7 @@ impl Gen {
         self.element_address(array, idx, pos)?;
         self.load(R3, slot);
         match vt {
-            Type::U128 => {
+            t if t.is_wide() => {
                 self.load(R4, slot + 1);
                 self.emit(sbpf::STXDW, R0, R3, 0, 0);
                 self.emit(sbpf::STXDW, R0, R4, 8, 0);
@@ -1649,7 +1899,7 @@ impl Gen {
         self.load(R3, slot);
         let off = off as i16;
         match vt {
-            Type::U128 => {
+            t if t.is_wide() => {
                 self.load(R4, slot + 1);
                 self.emit(sbpf::STXDW, R2, R3, off, 0);
                 self.emit(sbpf::STXDW, R2, R4, off + 8, 0);
@@ -1719,7 +1969,7 @@ impl Gen {
     /// Loads an integer constant of `ty` into r0 (and r1 for a u128).
     fn load_int(&mut self, v: u128, ty: Type) {
         self.load_imm(R0, v as u64);
-        if ty == Type::U128 {
+        if ty.is_wide() {
             self.load_imm(R1, (v >> 64) as u64);
         }
     }
@@ -1737,16 +1987,21 @@ impl Gen {
         self.emit(sbpf::CALL, 0, 1, 0, 0);
     }
 
-    /// `left op right` where the left operand, a u128, is in r0 and r1.
-    fn binary128(&mut self, op: BinOp, r: &Expr, pos: Pos) -> Result<Type, Error> {
+    /// `left op right` where the left operand, a u128 or an i128 (`ty`), is
+    /// in r0 and r1.
+    fn binary128(&mut self, op: BinOp, ty: Type, r: &Expr, pos: Pos) -> Result<Type, Error> {
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let slot = self.alloc(2, pos)?;
-        self.store_value(slot, Type::U128);
-        let rt = self.expr(r, Some(if shift { Type::U32 } else { Type::U128 }))?;
+        self.store_value(slot, ty);
+        let rt = self.expr(r, Some(if shift { Type::U32 } else { ty }))?;
         // a = (r1, r2), b = (r3, r4)
         self.emit(sbpf::MOV64_X, R3, R0, 0, 0);
-        if rt == Type::U128 {
+        if rt.is_wide() {
             self.emit(sbpf::MOV64_X, R4, R1, 0, 0);
+        } else if rt.is_signed() {
+            // A negative shift amount: a large one.
+            self.emit(sbpf::MOV64_X, R4, R0, 0, 0);
+            self.emit(sbpf::ARSH64_K, R4, 0, 0, 63);
         } else {
             self.emit(sbpf::MOV64_K, R4, 0, 0, 0);
         }
@@ -1757,13 +2012,17 @@ impl Gen {
             if !rt.is_int() {
                 return Err(Error::at(pos, "shifts need integers"));
             }
-        } else if rt != Type::U128 {
+        } else if rt != ty {
             let what = if op.is_comparison() { "compare" } else { "combine" };
-            return Err(Error::at(pos, format!("can't {what} `u128` with `{}`", rt.name())));
+            return Err(Error::at(pos, format!("can't {what} `{}` with `{}`", ty.name(), rt.name())));
         }
         if op.is_comparison() {
-            self.cmp128(op);
+            self.cmp128(op, ty.is_signed());
             return Ok(Type::Bool);
+        }
+        if ty.is_signed() && !matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl) {
+            self.signed128(op, pos)?;
+            return Ok(ty);
         }
         match op {
             BinOp::Add => {
@@ -1828,11 +2087,112 @@ impl Gen {
                 self.check(sbpf::JEQ_K, R4, 0, 0, pos, what);
                 self.load_imm(R5, 128);
                 self.check(sbpf::JLT_X, R3, R5, 0, pos, what);
-                self.shift128(op == BinOp::Shl);
+                self.shift128(op == BinOp::Shl, false);
             }
             _ => unreachable!("logic is handled by the caller"),
         }
-        Ok(Type::U128)
+        Ok(ty)
+    }
+
+    /// `(r0, r1) = (r1, r2) op (r3, r4)` for an i128 and an arithmetic
+    /// operator or `>>`, with Rust's checks. Multiplication and division go
+    /// through the unsigned helpers on magnitudes, the sign kept in a slot.
+    fn signed128(&mut self, op: BinOp, pos: Pos) -> Result<(), Error> {
+        match op {
+            BinOp::Add => {
+                self.emit(sbpf::MOV64_X, R5, R2, 0, 0);
+                self.add128_into_r0_r1();
+                // Overflow: both operands' signs differ from the sum's.
+                self.emit(sbpf::XOR64_X, R5, R1, 0, 0);
+                self.emit(sbpf::XOR64_X, R4, R1, 0, 0);
+                self.emit(sbpf::AND64_X, R5, R4, 0, 0);
+                self.check(sbpf::JSGE_K, R5, 0, 0, pos, "attempt to add with overflow");
+            }
+            BinOp::Sub => {
+                self.emit(sbpf::MOV64_X, R5, R2, 0, 0);
+                self.emit(sbpf::XOR64_X, R5, R4, 0, 0);
+                self.sub128_into_r0_r1();
+                // The left operand's high word is r5 ^ r4; overflow when the
+                // signs differed and the result's differs from the left's.
+                self.emit(sbpf::MOV64_X, R3, R5, 0, 0);
+                self.emit(sbpf::XOR64_X, R3, R4, 0, 0);
+                self.emit(sbpf::XOR64_X, R3, R1, 0, 0);
+                self.emit(sbpf::AND64_X, R3, R5, 0, 0);
+                self.check(sbpf::JSGE_K, R3, 0, 0, pos, "attempt to subtract with overflow");
+            }
+            BinOp::Mul => {
+                let what = "attempt to multiply with overflow";
+                let sign = self.alloc(1, pos)?;
+                self.emit(sbpf::MOV64_X, R5, R2, 0, 0);
+                self.emit(sbpf::XOR64_X, R5, R4, 0, 0);
+                self.store(sign, R5);
+                self.abs128(R1, R2);
+                self.abs128(R3, R4);
+                self.call_helper(Helper::Mul);
+                self.check(sbpf::JEQ_K, R2, 0, 0, pos, what);
+                // At most 2^127 - 1, or 2^127 when negative.
+                let (neg, ok, done) = (self.new_label(), self.new_label(), self.new_label());
+                self.load(R5, sign);
+                self.jump(sbpf::JSLT_K, R5, 0, 0, neg);
+                self.check(sbpf::JSGE_K, R1, 0, 0, pos, what);
+                self.jump(sbpf::JA, 0, 0, 0, done);
+                self.place(neg);
+                self.jump(sbpf::JSGE_K, R1, 0, 0, ok);
+                self.check(sbpf::JEQ_K, R0, 0, 0, pos, what);
+                self.load_imm(R3, 1 << 63);
+                self.check(sbpf::JEQ_X, R1, R3, 0, pos, what);
+                self.place(ok);
+                self.neg128(R0, R1);
+                self.place(done);
+                self.next_slot = sign;
+            }
+            BinOp::Div | BinOp::Rem => {
+                let (zero, over) = if op == BinOp::Div {
+                    ("attempt to divide by zero", "attempt to divide with overflow")
+                } else {
+                    ("attempt to calculate the remainder with a divisor of zero", "attempt to calculate the remainder with overflow")
+                };
+                self.emit(sbpf::MOV64_X, R5, R3, 0, 0);
+                self.emit(sbpf::OR64_X, R5, R4, 0, 0);
+                self.check(sbpf::JNE_K, R5, 0, 0, pos, zero);
+                // i128::MIN / -1 overflows.
+                let ok = self.new_label();
+                self.jump(sbpf::JNE_K, R3, 0, -1, ok);
+                self.jump(sbpf::JNE_K, R4, 0, -1, ok);
+                self.jump(sbpf::JNE_K, R1, 0, 0, ok);
+                self.load_imm(R5, 1 << 63);
+                self.check(sbpf::JNE_X, R2, R5, 0, pos, over);
+                self.place(ok);
+                let sign = self.alloc(1, pos)?;
+                self.emit(sbpf::MOV64_X, R5, R2, 0, 0);
+                if op == BinOp::Div {
+                    self.emit(sbpf::XOR64_X, R5, R4, 0, 0);
+                }
+                self.store(sign, R5);
+                self.abs128(R1, R2);
+                self.abs128(R3, R4);
+                self.call_helper(Helper::DivRem);
+                if op == BinOp::Rem {
+                    self.emit(sbpf::MOV64_X, R0, R2, 0, 0);
+                    self.emit(sbpf::MOV64_X, R1, R3, 0, 0);
+                }
+                let done = self.new_label();
+                self.load(R5, sign);
+                self.jump(sbpf::JSGE_K, R5, 0, 0, done);
+                self.neg128(R0, R1);
+                self.place(done);
+                self.next_slot = sign;
+            }
+            BinOp::Shr => {
+                let what = "attempt to shift right with overflow";
+                self.check(sbpf::JEQ_K, R4, 0, 0, pos, what);
+                self.load_imm(R5, 128);
+                self.check(sbpf::JLT_X, R3, R5, 0, pos, what);
+                self.shift128(false, true);
+            }
+            _ => unreachable!("bitwise operators and `<<` are the unsigned ones"),
+        }
+        Ok(())
     }
 
     /// (r0, r1) = (r1, r2) - (r3, r4), wrapping.
@@ -1855,8 +2215,10 @@ impl Gen {
         self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
     }
 
-    /// (r0, r1) = (r1, r2) shifted by r3, which is below 128.
-    fn shift128(&mut self, left: bool) {
+    /// (r0, r1) = (r1, r2) shifted by r3, which is below 128; to the right,
+    /// copying the sign when `arith`.
+    fn shift128(&mut self, left: bool, arith: bool) {
+        let rsh_hi = if arith { sbpf::ARSH64_X } else { sbpf::RSH64_X };
         let (done, big) = (self.new_label(), self.new_label());
         self.jump(sbpf::JEQ_K, R3, 0, 0, done);
         self.jump(sbpf::JGE_K, R3, 0, 64, big);
@@ -1874,7 +2236,7 @@ impl Gen {
             self.emit(sbpf::LSH64_X, R0, R5, 0, 0);
             self.emit(sbpf::RSH64_X, R1, R3, 0, 0);
             self.emit(sbpf::OR64_X, R1, R0, 0, 0);
-            self.emit(sbpf::RSH64_X, R2, R3, 0, 0);
+            self.emit(rsh_hi, R2, R3, 0, 0);
         }
         self.jump(sbpf::JA, 0, 0, 0, done);
         // s >= 64: one word moves into the other.
@@ -1886,16 +2248,21 @@ impl Gen {
             self.emit(sbpf::MOV64_K, R1, 0, 0, 0);
         } else {
             self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
-            self.emit(sbpf::RSH64_X, R1, R3, 0, 0);
-            self.emit(sbpf::MOV64_K, R2, 0, 0, 0);
+            self.emit(rsh_hi, R1, R3, 0, 0);
+            if arith {
+                self.emit(sbpf::ARSH64_K, R2, 0, 0, 63);
+            } else {
+                self.emit(sbpf::MOV64_K, R2, 0, 0, 0);
+            }
         }
         self.place(done);
         self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
         self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
     }
 
-    /// r0 = (r1, r2) op (r3, r4) for a comparison; keeps r1..r4.
-    fn cmp128(&mut self, op: BinOp) {
+    /// r0 = (r1, r2) op (r3, r4) for a comparison, the high words compared
+    /// as signed when `signed`; keeps r1..r4.
+    fn cmp128(&mut self, op: BinOp, signed: bool) {
         let (no, end) = (self.new_label(), self.new_label());
         match op {
             BinOp::Eq | BinOp::Ne => {
@@ -1913,6 +2280,11 @@ impl Gen {
                     BinOp::Gt => (sbpf::JGT_X, sbpf::JGT_X),
                     _ => (sbpf::JGT_X, sbpf::JGE_X),
                 };
+                let hi = match (signed, hi) {
+                    (true, sbpf::JLT_X) => sbpf::JSLT_X,
+                    (true, _) => sbpf::JSGT_X,
+                    _ => hi,
+                };
                 self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
                 self.jump(hi, R2, R4, 0, end);
                 self.jump(sbpf::JNE_X, R2, R4, 0, no);
@@ -1924,12 +2296,12 @@ impl Gen {
         self.place(end);
     }
 
-    /// `wrapping_*`, `min` and `max` on a u128 receiver, now in r0 and r1.
-    fn method128(&mut self, name: &str, arg: &Expr, pos: Pos) -> Result<Type, Error> {
+    /// `wrapping_*`, `min` and `max` on a 128-bit receiver, now in r0 and r1.
+    fn method128(&mut self, name: &str, ty: Type, arg: &Expr, pos: Pos) -> Result<Type, Error> {
         let slot = self.alloc(2, pos)?;
-        self.store_value(slot, Type::U128);
-        let u = self.expr(arg, Some(Type::U128))?;
-        if u != Type::U128 {
+        self.store_value(slot, ty);
+        let u = self.expr(arg, Some(ty))?;
+        if u != ty {
             return Err(Error::at(pos, format!("`{name}` needs two integers of the same type")));
         }
         self.emit(sbpf::MOV64_X, R3, R0, 0, 0);
@@ -1942,7 +2314,7 @@ impl Gen {
             "wrapping_sub" => self.sub128_into_r0_r1(),
             "wrapping_mul" => self.call_helper(Helper::Mul),
             _ => {
-                self.cmp128(if name == "min" { BinOp::Le } else { BinOp::Ge });
+                self.cmp128(if name == "min" { BinOp::Le } else { BinOp::Ge }, ty.is_signed());
                 // Keep a when the comparison holds, else take b.
                 self.emit(sbpf::JNE_K, R0, 0, 2, 0);
                 self.emit(sbpf::MOV64_X, R1, R3, 0, 0);
@@ -1951,7 +2323,7 @@ impl Gen {
                 self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
             }
         }
-        Ok(Type::U128)
+        Ok(ty)
     }
 
     /// `reg = reg & 0xffff_ffff`.
@@ -2322,8 +2694,9 @@ fn eval_consts(program: &Program) -> Result<HashMap<String, (u128, Type)>, Error
             }
         }
         stack.pop();
-        let v = const_eval(&c.value, done)?;
-        if v > c.ty.max() || !c.ty.is_int() {
+        let v = const_eval(&c.value, done, c.ty)?;
+        let fits = if c.ty.is_signed() { c.ty.fits(v) } else { v <= c.ty.max() };
+        if !fits || !c.ty.is_int() {
             return Err(Error::at(c.pos, format!("constant `{}` doesn't fit `{}`", c.name, c.ty.name())));
         }
         done.insert(c.name.clone(), (v, c.ty));
@@ -2351,17 +2724,68 @@ fn const_names(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
-/// Evaluates a constant's integer expression at compile time.
-fn const_eval(e: &Expr, consts: &HashMap<String, (u128, Type)>) -> Result<u128, Error> {
+/// The type a constant expression has of its own: from a suffix, a
+/// constant, a cast or an operand.
+fn const_ty(e: &Expr, consts: &HashMap<String, (u128, Type)>) -> Option<Type> {
+    match &e.kind {
+        ExprKind::Int(_, t) => *t,
+        ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0]).map(|c| c.1),
+        ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
+        ExprKind::Cast(_, to) => Some(*to),
+        ExprKind::Unary(_, x) => const_ty(x, consts),
+        ExprKind::Binary(BinOp::Shl | BinOp::Shr, l, _) => const_ty(l, consts),
+        ExprKind::Binary(_, l, r) => const_ty(l, consts).or_else(|| const_ty(r, consts)),
+        _ => None,
+    }
+}
+
+/// Evaluates a constant's integer expression at compile time, as a `ty`
+/// where nothing in it says otherwise: a value in a type's form (see
+/// `Type::wrap`). Unsigned arithmetic is checked in 128 bits, the result
+/// against the constant's type; signed arithmetic as `i128`, each result
+/// against its type.
+pub fn const_eval(e: &Expr, consts: &HashMap<String, (u128, Type)>, ty: Type) -> Result<u128, Error> {
     let err = |m: &str| Error::at(e.pos, m.to_string());
+    let t = const_ty(e, consts).unwrap_or(ty);
+    let overflow = || err("constant expression overflows or isn't supported");
     Ok(match &e.kind {
+        ExprKind::Int(v, _) if t.is_signed() && *v > t.max() => return Err(err(&format!("`{v}` doesn't fit `{}`", t.name()))),
         ExprKind::Int(v, _) => *v,
         ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0]).map(|c| c.0).ok_or_else(|| err("unknown constant"))?,
         ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.0).ok_or_else(|| err("unknown constant"))?,
-        // A cast keeps the low bits, as at run time: `0x1ff as u8` is 255.
-        ExprKind::Cast(x, to) if to.is_int() => const_eval(x, consts)? & to.max(),
+        // A cast keeps the low bits, as at run time: `0x1ff as u8` is 255,
+        // `255u8 as i8` is -1.
+        ExprKind::Cast(x, to) if to.is_int() => to.wrap(const_eval(x, consts, const_ty(x, consts).unwrap_or(Type::U128))?),
+        // `-128i8`: the literal may be one past the largest value.
+        ExprKind::Unary(UnOp::Neg, x) if t.is_signed() => match &x.kind {
+            ExprKind::Int(v, _) if *v <= t.max() + 1 => (*v as i128).wrapping_neg() as u128,
+            _ => {
+                let v = (const_eval(x, consts, t)? as i128).checked_neg().ok_or_else(overflow)?;
+                Some(v as u128).filter(|v| t.fits(*v)).ok_or_else(overflow)?
+            }
+        },
+        ExprKind::Unary(UnOp::Not, x) if t.is_int() => t.wrap(!const_eval(x, consts, t)?),
+        ExprKind::Binary(op, l, r) if t.is_signed() => {
+            let a = const_eval(l, consts, t)? as i128;
+            let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+            let b = const_eval(r, consts, if shift { const_ty(r, consts).unwrap_or(Type::U32) } else { t })?;
+            let v = match op {
+                BinOp::Add => a.checked_add(b as i128),
+                BinOp::Sub => a.checked_sub(b as i128),
+                BinOp::Mul => a.checked_mul(b as i128),
+                BinOp::Div => a.checked_div(b as i128),
+                BinOp::Rem => a.checked_rem(b as i128),
+                BinOp::BitAnd => Some(a & b as i128),
+                BinOp::BitOr => Some(a | b as i128),
+                BinOp::BitXor => Some(a ^ b as i128),
+                BinOp::Shl => u32::try_from(b).ok().filter(|s| *s < t.bits()).map(|s| t.wrap((a << s) as u128) as i128),
+                BinOp::Shr => u32::try_from(b).ok().filter(|s| *s < t.bits()).map(|s| a >> s),
+                _ => None,
+            };
+            Some(v.ok_or_else(overflow)? as u128).filter(|v| t.fits(*v)).ok_or_else(overflow)?
+        }
         ExprKind::Binary(op, l, r) => {
-            let (a, b) = (const_eval(l, consts)?, const_eval(r, consts)?);
+            let (a, b) = (const_eval(l, consts, t)?, const_eval(r, consts, const_ty(r, consts).unwrap_or(t))?);
             let v = match op {
                 BinOp::Add => a.checked_add(b),
                 BinOp::Sub => a.checked_sub(b),
@@ -2375,7 +2799,7 @@ fn const_eval(e: &Expr, consts: &HashMap<String, (u128, Type)>) -> Result<u128, 
                 BinOp::Shr => u32::try_from(b).ok().and_then(|s| a.checked_shr(s)),
                 _ => None,
             };
-            v.ok_or_else(|| err("constant expression overflows or isn't supported"))?
+            v.ok_or_else(overflow)?
         }
         _ => return Err(err("a constant must be an integer expression")),
     })

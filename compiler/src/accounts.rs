@@ -508,6 +508,11 @@ fn arg(t: Type, at: &str) -> Option<(u64, String)> {
         Type::U64 => (8, format!("sol::load_u64({at})")),
         Type::U128 => (16, format!("sol::load_u128({at})")),
         Type::Bool => (1, format!("sol::load_u8({at}) == 1")),
+        Type::I8 => (1, format!("sol::load_u8({at}) as i8")),
+        Type::I16 => (2, format!("sol::load_u16({at}) as i16")),
+        Type::I32 => (4, format!("sol::load_u32({at}) as i32")),
+        Type::I64 => (8, format!("sol::load_u64({at}) as i64")),
+        Type::I128 => (16, format!("sol::load_u128({at}) as i128")),
         // A `Pubkey`: the 32 bytes in the instruction data, as a `&[u8]`.
         Type::Bytes => (32, format!("__RattleKey::at({at}).key")),
         _ => return None,

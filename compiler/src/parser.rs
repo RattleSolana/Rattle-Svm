@@ -861,7 +861,6 @@ impl Parser {
             let e = Error::at(pos, format!("type `{name}` is not supported yet"));
             match name.as_str() {
                 "usize" | "isize" => e.help("use `u64`, the machine word"),
-                "i8" | "i16" | "i32" | "i64" | "i128" => e.help(format!("signed integers aren't supported yet; use `u{}`", &name[1..])),
                 "String" => e.help("use `&str`"),
                 "Result" | "Option" => e.help("return a `u64`: 0 for success, or an error code"),
                 "Vec" | "Pubkey" => e.help("use `&[u8]`, or an address as a `u64`"),
@@ -1391,7 +1390,11 @@ impl Parser {
         let let_ = |name: &str, mutable, init| Stmt::Let { name: name.to_string(), mutable, ty: None, init, pos };
         let assign = |name: &str, op, value| Stmt::Expr(Expr { kind: ExprKind::Assign(Box::new(path(name)), op, Box::new(value)), pos });
         let one = || Expr { kind: ExprKind::Int(1, None), pos };
-        let bare = |x: &Expr| matches!(x.kind, ExprKind::Int(_, None));
+        let bare = |x: &Expr| match &x.kind {
+            ExprKind::Int(_, None) => true,
+            ExprKind::Unary(UnOp::Neg, x) => matches!(x.kind, ExprKind::Int(_, None)),
+            _ => false,
+        };
         // The counter and the end, evaluated `a` then `b`; a bare number
         // is assigned after, so that it takes its type from the other.
         let mut stmts = if bare(&lo) && !bare(&hi) {
@@ -1432,6 +1435,7 @@ impl Parser {
             self.bump();
             return Ok((None, true, None, None));
         }
+        let mut lo = None;
         if let Tok::Ident(w) = self.peek().clone() {
             if w == "true" || w == "false" {
                 self.bump();
@@ -1448,14 +1452,30 @@ impl Parser {
             if lower && !KEYWORDS.contains(&path[0].as_str()) {
                 return Ok((None, true, Some(path[0].clone()), None));
             }
-            let variant = if path.len() >= 2 { Some((path[path.len() - 2].clone(), path[path.len() - 1].clone())) } else { None };
-            return Ok((eq(BinOp::Eq, Expr { kind: ExprKind::Path(path), pos }), false, None, variant));
+            // `i64::MIN..=-1`: a constant starting a range.
+            if !(self.is_punct("..=") || self.is_punct("..")) {
+                let variant = if path.len() >= 2 { Some((path[path.len() - 2].clone(), path[path.len() - 1].clone())) } else { None };
+                return Ok((eq(BinOp::Eq, Expr { kind: ExprKind::Path(path), pos }), false, None, variant));
+            }
+            lo = Some(Expr { kind: ExprKind::Path(path), pos });
         }
-        let lo = self.pattern_number()?;
+        let lo = match lo {
+            Some(lo) => lo,
+            None => self.pattern_number()?,
+        };
         let inclusive = self.eat_punct("..=");
         if inclusive || self.eat_punct("..") {
             let hi = self.pattern_number()?;
-            if let (ExprKind::Int(l, _), ExprKind::Int(h, _)) = (&lo.kind, &hi.kind) {
+            // A bound's value: a literal, perhaps negated.
+            let value = |e: &Expr| match &e.kind {
+                ExprKind::Int(v, _) => i128::try_from(*v).ok(),
+                ExprKind::Unary(UnOp::Neg, x) => match &x.kind {
+                    ExprKind::Int(v, _) => i128::try_from(*v).ok().map(|v| -v),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(l), Some(h)) = (value(&lo), value(&hi)) {
                 if l > h || (!inclusive && l == h) {
                     return Err(Error::at(pos, "this range matches nothing: its start must be below its end"));
                 }
@@ -1468,8 +1488,23 @@ impl Parser {
     }
 
     fn pattern_number(&mut self) -> Result<Expr, Error> {
+        if self.is_punct("-") && matches!(self.peek_at(1), Tok::Int(..)) {
+            let pos = self.pos();
+            self.bump();
+            let e = self.primary()?;
+            return Ok(Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(e)), pos });
+        }
         match self.peek().clone() {
             Tok::Int(..) => self.primary(),
+            // A constant ending a range: `0..=u8::MAX`.
+            Tok::Ident(_) => {
+                let pos = self.pos();
+                let mut path = vec![self.ident()?];
+                while self.eat_punct("::") {
+                    path.push(self.ident()?);
+                }
+                Ok(Expr { kind: ExprKind::Path(path), pos })
+            }
             _ => Err(self.unexpected("a pattern: a number, `true`, `false`, a constant, a range, `_` or a name")),
         }
     }

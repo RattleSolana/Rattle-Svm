@@ -111,7 +111,8 @@ pub fn run(program: &Program, config: Config) -> Outcome {
         program.items.iter().filter_map(|i| if let Item::Const(c) = i { Some(c) } else { None }).collect();
     while !pending.is_empty() {
         let before = pending.len();
-        pending.retain(|c| match const_eval(&c.value, &m.consts) {
+        // The code generator's evaluation: constants are compile-time.
+        pending.retain(|c| match crate::codegen::const_eval(&c.value, &m.consts, c.ty).ok() {
             Some(v) => {
                 m.consts.insert(c.name.clone(), (v, c.ty));
                 false
@@ -197,9 +198,6 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, Flow> {
     stop(Stop::Unsupported(what.into()))
 }
 
-fn mask(ty: Type) -> u128 {
-    ty.max()
-}
 
 struct Machine<'a> {
     files: &'a [String],
@@ -356,6 +354,7 @@ impl<'a> Machine<'a> {
             }
             ExprKind::MethodCall(recv, name, _) => match name.as_str() {
                 "len" | "as_ptr" => Some(Type::U64),
+                "unsigned_abs" => self.type_in(recv, locals).map(crate::codegen::unsigned_of),
                 _ => self.type_in(recv, locals),
             },
             ExprKind::Index(base, _) => match &base.kind {
@@ -407,10 +406,24 @@ impl<'a> Machine<'a> {
                 unsupported(format!("unknown name `{}`", path.join("::")))
             }
             ExprKind::Unary(op, x) => {
+                // A negative literal: `-128i8` fits where `128i8` doesn't.
+                if let (UnOp::Neg, ExprKind::Int(v, suffix)) = (op, &x.kind) {
+                    let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(Type::U64);
+                    if ty.is_signed() {
+                        if *v > ty.max() + 1 {
+                            return unsupported("a literal that doesn't fit its type");
+                        }
+                        return Ok(V::Int((*v as i128).wrapping_neg() as u128, ty));
+                    }
+                }
                 let v = self.expr(x, expected)?;
                 match (op, v) {
                     (UnOp::Not, V::Bool(b)) => Ok(V::Bool(!b)),
-                    (UnOp::Not, V::Int(a, t)) => Ok(V::Int(!a & mask(t), t)),
+                    (UnOp::Not, V::Int(a, t)) => Ok(V::Int(t.wrap(!a), t)),
+                    (UnOp::Neg, V::Int(a, t)) if t.is_signed() => match (a as i128).checked_neg().map(|n| n as u128).filter(|n| t.fits(*n)) {
+                        Some(n) => Ok(V::Int(n, t)),
+                        None => Err(self.panic(pos, "attempt to negate with overflow")),
+                    },
                     _ => unsupported("negation"),
                 }
             }
@@ -426,7 +439,7 @@ impl<'a> Machine<'a> {
                     FieldTy::Scalar(t) => {
                         let bytes = self.read(at, t.bits() as u64 / 8)?;
                         let v = bytes.iter().rev().fold(0u128, |acc, b| acc << 8 | *b as u128);
-                        Ok(V::Int(v, t))
+                        Ok(V::Int(t.wrap(v), t))
                     }
                 }
             }
@@ -484,7 +497,7 @@ impl<'a> Machine<'a> {
                 Ok(V::Unit)
             }
             ExprKind::Call(path, args) => self.call(path, args, pos),
-            ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected),
+            ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
             ExprKind::Index(base, idx) if self.array_field(base).is_some() => {
                 let (at, t) = self.element_address(base, idx, pos)?;
                 self.load_value(at, t)
@@ -506,7 +519,7 @@ impl<'a> Machine<'a> {
             }
             ExprKind::Cast(x, to) => {
                 let v = self.expr(x, None)?;
-                Ok(V::Int(v.int() & mask(*to), *to))
+                Ok(V::Int(to.wrap(v.int()), *to))
             }
             ExprKind::If(cond, then, els) => {
                 if self.condition(cond)? {
@@ -583,6 +596,17 @@ impl<'a> Machine<'a> {
         let rv = self.expr(r, if shift { Some(Type::U32) } else { Some(lt) })?;
         let (a, b) = (lv.int(), rv.int());
 
+        if op.is_comparison() && lt.is_signed() {
+            let (a, b) = (a as i128, b as i128);
+            return Ok(V::Bool(match op {
+                BinOp::Eq => a == b,
+                BinOp::Ne => a != b,
+                BinOp::Lt => a < b,
+                BinOp::Le => a <= b,
+                BinOp::Gt => a > b,
+                _ => a >= b,
+            }));
+        }
         if op.is_comparison() {
             return Ok(V::Bool(match op {
                 BinOp::Eq => a == b,
@@ -600,6 +624,9 @@ impl<'a> Machine<'a> {
                 BinOp::BitXor => a ^ b,
                 _ => return unsupported("arithmetic on bools"),
             } != 0));
+        }
+        if lt.is_signed() {
+            return self.signed(op, lt, a, b, pos);
         }
         let max = lt.max();
         let v = match op {
@@ -625,7 +652,7 @@ impl<'a> Machine<'a> {
             BinOp::BitOr => a | b,
             BinOp::BitXor => a ^ b,
             BinOp::Shl if b >= lt.bits() as u128 => return Err(self.panic(pos, "attempt to shift left with overflow")),
-            BinOp::Shl => (a << b) & mask(lt),
+            BinOp::Shl => lt.wrap(a << b),
             BinOp::Shr if b >= lt.bits() as u128 => return Err(self.panic(pos, "attempt to shift right with overflow")),
             BinOp::Shr => a >> b,
             _ => unreachable!("handled above"),
@@ -633,8 +660,52 @@ impl<'a> Machine<'a> {
         Ok(V::Int(v, lt))
     }
 
-    fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>) -> R {
+    /// `a op b` for a signed type, both in its form (sign-extended to 128
+    /// bits), with Rust's checks.
+    fn signed(&mut self, op: BinOp, t: Type, a: u128, b: u128, pos: crate::error::Pos) -> R {
+        let (x, y) = (a as i128, b as i128);
+        let fit = |v: Option<i128>| v.map(|v| v as u128).filter(|v| t.fits(*v));
+        let v = match op {
+            BinOp::Add => fit(x.checked_add(y)).ok_or("attempt to add with overflow"),
+            BinOp::Sub => fit(x.checked_sub(y)).ok_or("attempt to subtract with overflow"),
+            BinOp::Mul => fit(x.checked_mul(y)).ok_or("attempt to multiply with overflow"),
+            BinOp::Div if y == 0 => Err("attempt to divide by zero"),
+            BinOp::Div => fit(x.checked_div(y)).ok_or("attempt to divide with overflow"),
+            BinOp::Rem if y == 0 => Err("attempt to calculate the remainder with a divisor of zero"),
+            BinOp::Rem => fit(x.checked_rem(y)).filter(|_| !(y == -1 && x as u128 == t.min_value() as u128)).ok_or("attempt to calculate the remainder with overflow"),
+            BinOp::BitAnd => Ok(a & b),
+            BinOp::BitOr => Ok(a | b),
+            BinOp::BitXor => Ok(a ^ b),
+            // The amount as unsigned: a negative one is too large.
+            BinOp::Shl if b >= t.bits() as u128 => Err("attempt to shift left with overflow"),
+            BinOp::Shl => Ok(t.wrap(a << b)),
+            BinOp::Shr if b >= t.bits() as u128 => Err("attempt to shift right with overflow"),
+            BinOp::Shr => Ok((x >> b) as u128),
+            _ => unreachable!("handled by the caller"),
+        };
+        match v {
+            Ok(v) => Ok(V::Int(v, t)),
+            Err(what) => Err(self.panic(pos, what)),
+        }
+    }
+
+    fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>, pos: crate::error::Pos) -> R {
         match name {
+            "abs" | "unsigned_abs" if args.is_empty() => {
+                let want = self.type_of(recv).or(expected.filter(|_| name == "abs"));
+                let V::Int(a, t) = self.expr(recv, want)? else { return unsupported("abs of a non-integer") };
+                if !t.is_signed() {
+                    return unsupported("abs of an unsigned integer");
+                }
+                let x = a as i128;
+                if name == "unsigned_abs" {
+                    return Ok(V::Int(x.unsigned_abs(), crate::codegen::unsigned_of(t)));
+                }
+                match x.checked_abs().map(|v| v as u128).filter(|v| t.fits(*v)) {
+                    Some(v) => Ok(V::Int(v, t)),
+                    None => Err(self.panic(pos, "attempt to negate with overflow")),
+                }
+            }
             "len" if self.array_field(recv).is_some() => Ok(V::Int(self.array_field(recv).unwrap().1 as u128, Type::U64)),
             "len" => match self.expr(recv, None)? {
                 V::Bytes(b, _) => Ok(V::Int(b.len() as u128, Type::U64)),
@@ -655,10 +726,12 @@ impl<'a> Machine<'a> {
                     "wrapping_add" => a.wrapping_add(b),
                     "wrapping_sub" => a.wrapping_sub(b),
                     "wrapping_mul" => a.wrapping_mul(b),
+                    "min" if t.is_signed() => (a as i128).min(b as i128) as u128,
+                    "max" if t.is_signed() => (a as i128).max(b as i128) as u128,
                     "min" => a.min(b),
                     _ => a.max(b),
                 };
-                Ok(V::Int(v & mask(t), t))
+                Ok(V::Int(t.wrap(v), t))
             }
             _ => unsupported(format!("method `{name}`")),
         }
@@ -807,7 +880,7 @@ impl<'a> Machine<'a> {
             return Ok(V::Bool(self.read(at, 1)?[0] != 0));
         }
         let bytes = self.read(at, t.bits() as u64 / 8)?;
-        Ok(V::Int(bytes.iter().rev().fold(0u128, |acc, b| acc << 8 | *b as u128), t))
+        Ok(V::Int(t.wrap(bytes.iter().rev().fold(0u128, |acc, b| acc << 8 | *b as u128)), t))
     }
 
     fn field(&self, t: Type, name: &str) -> Option<(u64, FieldTy)> {
@@ -848,33 +921,6 @@ impl<'a> Machine<'a> {
     }
 }
 
-/// A constant's value, as the code generator computes it.
-fn const_eval(e: &Expr, consts: &HashMap<String, (u128, Type)>) -> Option<u128> {
-    Some(match &e.kind {
-        ExprKind::Int(v, _) => *v,
-        ExprKind::Path(p) if p.len() == 1 => consts.get(&p[0])?.0,
-        ExprKind::Path(p) => Type::assoc_const(p)?.0,
-        // A cast keeps the low bits, as at run time.
-        ExprKind::Cast(x, to) => const_eval(x, consts)? & mask(*to),
-        ExprKind::Binary(op, l, r) => {
-            let (a, b) = (const_eval(l, consts)?, const_eval(r, consts)?);
-            match op {
-                BinOp::Add => a.checked_add(b)?,
-                BinOp::Sub => a.checked_sub(b)?,
-                BinOp::Mul => a.checked_mul(b)?,
-                BinOp::Div => a.checked_div(b)?,
-                BinOp::Rem => a.checked_rem(b)?,
-                BinOp::BitAnd => a & b,
-                BinOp::BitOr => a | b,
-                BinOp::BitXor => a ^ b,
-                BinOp::Shl => a.checked_shl(u32::try_from(b).ok()?)?,
-                BinOp::Shr => a.checked_shr(u32::try_from(b).ok()?)?,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    })
-}
 
 #[cfg(test)]
 mod tests {
