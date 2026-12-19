@@ -1,4 +1,4 @@
-//! `rattle-svm annotate`: a program's log, explained in terms of its source.
+//! `rattlec annotate`: a program's log, explained in terms of its source.
 //!
 //! Each line of the log is kept; after a line this can say more about, it
 //! adds lines that start with `   = `:

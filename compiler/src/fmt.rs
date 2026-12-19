@@ -1,4 +1,4 @@
-//! `rattle-svm fmt`: Rattle source in one canonical layout.
+//! `rattlec fmt`: Rattle source in one canonical layout.
 //!
 //! The formatter keeps the program's tokens, comments and line breaks; it
 //! sets each line's indentation (four spaces for each bracket still open

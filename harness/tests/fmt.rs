@@ -1,14 +1,14 @@
-//! `rattle-svm fmt`: every program in the repository is formatted, and
+//! `rattlec fmt`: every program in the repository is formatted, and
 //! formatting never changes what a program compiles to.
 
-use rattle_svm::fmt::{format, same_tokens};
+use rattlec::fmt::{format, same_tokens};
 
 fn compiled(path: &str, src: &str) -> Vec<u8> {
-    rattle_svm::codegen::mask_positions(true);
+    rattlec::codegen::mask_positions(true);
     let dir = std::path::Path::new(path).parent().unwrap().to_path_buf();
     let mut read = |name: &str| std::fs::read_to_string(dir.join(name)).or_else(|_| std::fs::read_to_string(name)).ok();
-    let out = rattle_svm::compile_files(path, src, &mut read, rattle_svm::Options::default()).unwrap_or_else(|e| panic!("{path}: {e}"));
-    rattle_svm::elf::write(&out)
+    let out = rattlec::compile_files(path, src, &mut read, rattlec::Options::default()).unwrap_or_else(|e| panic!("{path}: {e}"));
+    rattlec::elf::write(&out)
 }
 
 /// The same program laid out badly: tokens kept, spaces doubled, blank
@@ -67,7 +67,7 @@ fn every_program_here_is_formatted_and_keeps_its_bytes() {
     assert!(files.len() >= 11);
     for path in &files {
         let src = std::fs::read_to_string(path).unwrap();
-        assert_eq!(format(&src).as_deref(), Some(src.as_str()), "{path} isn't formatted: run `rattle-svm fmt {path}`");
+        assert_eq!(format(&src).as_deref(), Some(src.as_str()), "{path} isn't formatted: run `rattlec fmt {path}`");
         check(path, &src);
     }
 }
@@ -91,9 +91,9 @@ fn the_tests_programs_keep_their_bytes() {
             let f = format(src).unwrap_or_else(|| panic!("{name}: not formatted"));
             assert_eq!(format(&f).as_deref(), Some(f.as_str()), "{name}: not idempotent\n{src}");
             assert!(same_tokens(src, &f), "{name}: formatting changed its tokens\n{src}");
-            rattle_svm::codegen::mask_positions(true);
-            if let Ok(a) = rattle_svm::compile(src) {
-                let b = rattle_svm::compile(&f).unwrap_or_else(|e| panic!("{name}: formatted, doesn't compile: {e}\n{f}"));
+            rattlec::codegen::mask_positions(true);
+            if let Ok(a) = rattlec::compile(src) {
+                let b = rattlec::compile(&f).unwrap_or_else(|e| panic!("{name}: formatted, doesn't compile: {e}\n{f}"));
                 assert_eq!(a, b, "{name}: compiles to other bytes once formatted\n{src}");
                 seen += 1;
             }

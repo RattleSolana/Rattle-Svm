@@ -2,10 +2,10 @@
 //! and its types describe the bytes the program reads and writes.
 //! (scripts/anchor-idl-check runs Codama and Anchor's own coder on it.)
 
-use rattle_svm::json::Json;
+use rattlec::json::Json;
 
 fn idl(src: &str) -> Json {
-    let text = rattle_svm::anchor_idl_files("p.rt", src, &mut |_| None, "p", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin").unwrap();
+    let text = rattlec::anchor_idl_files("p.rt", src, &mut |_| None, "p", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin").unwrap();
     Json::parse(&text).expect("JSON")
 }
 
@@ -58,7 +58,7 @@ fn the_shape_of_anchors_idl() {
     let vault = &ix.get("accounts").arr()[1];
     assert_eq!(vault.get("pda").get("seeds").text(), r#"[{"kind":"const","value":[118,97,117,108,116]},{"kind":"account","path":"authority"}]"#);
     assert_eq!(ix.get("accounts").arr()[0].get("relations").text(), r#"["vault"]"#);
-    // Arguments: the bytes after the tag, as rattle-svm reads them.
+    // Arguments: the bytes after the tag, as rattlec reads them.
     let args: u64 = ix.get("args").arr().iter().map(|a| type_size(a.get("type"), types)).sum();
     assert_eq!(args, 8 + 1);
 
@@ -67,7 +67,7 @@ fn the_shape_of_anchors_idl() {
     let acc = &v.get("accounts").arr()[0];
     assert_eq!(acc.get("name").str(), Some("Vault"));
     let disc: Vec<u8> = acc.get("discriminator").arr().iter().map(|x| x.num().unwrap() as u8).collect();
-    assert_eq!(u64::from_le_bytes(disc.try_into().unwrap()), rattle_svm::accounts::discriminator("Vault"));
+    assert_eq!(u64::from_le_bytes(disc.try_into().unwrap()), rattlec::accounts::discriminator("Vault"));
     let vault_t = types.iter().find(|t| t.get("name").str() == Some("Vault")).unwrap();
     assert_eq!(vault_t.get("serialization").str(), Some("bytemuck"));
     assert_eq!(vault_t.get("repr").get("kind").str(), Some("c"));
@@ -99,7 +99,7 @@ fn a_program_without_instructions_has_an_empty_one() {
 #[test]
 fn argument_types() {
     let src = include_str!("programs/anchor_args.rt");
-    let text = rattle_svm::anchor_idl_files("p.rt", src, &mut |_| None, "p", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin").unwrap();
+    let text = rattlec::anchor_idl_files("p.rt", src, &mut |_| None, "p", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin").unwrap();
     Json::parse(&text).expect("JSON");
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     for want in [

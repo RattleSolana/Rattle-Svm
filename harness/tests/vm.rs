@@ -1,4 +1,4 @@
-//! Compiles the examples with rattle-svm and runs them in Solana's VM
+//! Compiles the examples with rattlec and runs them in Solana's VM
 //! (litesvm, with mainnet's features, so sBPF v3 is on).
 
 use litesvm::LiteSVM;
@@ -11,7 +11,7 @@ use solana_transaction::Transaction;
 
 fn example(name: &str) -> Vec<u8> {
     let path = format!("{}/../examples/{name}.rt", env!("CARGO_MANIFEST_DIR"));
-    rattle_svm::compile_file(&path).unwrap_or_else(|e| panic!("{path}:{e}"))
+    rattlec::compile_file(&path).unwrap_or_else(|e| panic!("{path}:{e}"))
 }
 
 struct Run {
@@ -344,8 +344,8 @@ fn entrypoint() -> u64 {
     o.other.a - 42
 }";
     for optimize in [true, false] {
-        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap();
-        let r = run(&rattle_svm::elf::write(&out), &[]);
+        let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap();
+        let r = run(&rattlec::elf::write(&out), &[]);
         assert!(r.ok, "{}", r.err);
         assert!(r.logs.iter().any(|l| l == "Program log: 0x2a, 0x2a, 0x18, 0x0, 0x0"), "{:?}", r.logs);
     }
@@ -413,8 +413,8 @@ fn entrypoint(input: u64) -> u64 {
 }
 "#;
     for optimize in [true, false] {
-        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
-        let r = run(&rattle_svm::elf::write(&out), &[]);
+        let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattlec::elf::write(&out), &[]);
         assert!(r.err.contains("Custom(6011)"), "{}", r.err);
         let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
         assert_eq!(logs, ["0x0, 0x4, 0x5, 0x3, 0x4", "0x64, 0xc8, 0x12c, 0x190, 0x58", "0x1, 0x1770, 0x177a, 0x177b, 0x0", "0x7, 0x0, 0x0, 0x0, 0x0"], "optimize: {optimize}");
@@ -467,8 +467,8 @@ fn entrypoint() -> u64 {
 }
 "#;
     for optimize in [true, false] {
-        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
-        let r = run(&rattle_svm::elf::write(&out), &[]);
+        let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattlec::elf::write(&out), &[]);
         assert!(r.ok, "{}", r.err);
         let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
         assert_eq!(logs, ["0x2d, 0x6, 0xff, 0x19, 0x1", "0x0, 0xb, 0x21, 0x0, 0x0"], "optimize: {optimize}");
@@ -527,8 +527,8 @@ fn entrypoint() -> u64 {
 }
 "#;
     for optimize in [true, false] {
-        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
-        let r = run(&rattle_svm::elf::write(&out), &[]);
+        let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattlec::elf::write(&out), &[]);
         assert!(!r.ok);
         let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
         assert_eq!(logs[..3], ["0x3ed, 0x15, 0xffff, 0x0, 0x1", "0x2, 0x1000000000, 0xab, 0x1, 0x1", "0x68, 0x3, 0x4, 0x0, 0x0"], "optimize: {optimize}");
@@ -545,16 +545,16 @@ fn annotate_explains_a_real_log() {
     let lib = "pub fn halve(x: u64) -> u64 {\n    10 / x\n}\n";
     let mut read = |name: &str| (name == "/abs/dir/lib.rt").then(|| lib.to_string());
     for optimize in [true, false] {
-        let out = rattle_svm::compile_files("/abs/dir/main.rt", root, &mut read, rattle_svm::Options { optimize }).unwrap();
-        let so = rattle_svm::elf::write(&out);
+        let out = rattlec::compile_files("/abs/dir/main.rt", root, &mut read, rattlec::Options { optimize }).unwrap();
+        let so = rattlec::elf::write(&out);
         assert!(!so.windows(5).any(|w| w == b"/abs/"), "a full path in the program");
         let r = run(&so, &[]);
         let log = r.logs.join("\n") + "\n" + &r.err;
         assert!(log.contains("panicked at lib.rt:2:"), "{log}");
-        let text = rattle_svm::annotate_files("/abs/dir/main.rt", root, &mut read, &log).unwrap();
+        let text = rattlec::annotate_files("/abs/dir/main.rt", root, &mut read, &log).unwrap();
         assert!(text.contains(", in `lib::halve`") && text.contains("|     10 / x"), "{text}");
     }
-    let text = rattle_svm::annotate_files("/abs/dir/main.rt", root, &mut read, "Program X failed: custom program error: 0x1770\nProgram X failed: Access violation reading 8 bytes at address 0x400000010 (in input region)\n").unwrap();
+    let text = rattlec::annotate_files("/abs/dir/main.rt", root, &mut read, "Program X failed: custom program error: 0x1770\nProgram X failed: Access violation reading 8 bytes at address 0x400000010 (in input region)\n").unwrap();
     assert!(text.contains("error 6000: Broke"), "{text}");
     assert!(text.contains("is in the input"), "{text}");
 }
@@ -571,8 +571,8 @@ fn rent_minimum_matches_the_runtime() {
     src += "    0\n}\n";
     let svm = LiteSVM::new().with_mainnet_features();
     for optimize in [true, false] {
-        let out = rattle_svm::compile_with(&src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
-        let r = run(&rattle_svm::elf::write(&out), &[]);
+        let out = rattlec::compile_with(&src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattlec::elf::write(&out), &[]);
         assert!(r.ok, "{}", r.err);
         let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
         println!("{}", logs[0]);
@@ -609,20 +609,20 @@ fn entrypoint() -> u64 {
         .iter()
         .enumerate()
         .map(|(k, d)| {
-            let h = rattle_svm::sha256::digest(d);
+            let h = rattlec::sha256::digest(d);
             let w = |i: usize| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().unwrap());
             format!("{:#x}, {:#x}, {:#x}, {:#x}, {k:#x}", w(0), w(1), w(2), w(3))
         })
         .collect();
     for optimize in [true, false] {
-        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
-        let r = run(&rattle_svm::elf::write(&out), &[]);
+        let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&rattlec::elf::write(&out), &[]);
         assert!(r.ok, "{}", r.err);
         let logs: Vec<&str> = r.logs.iter().filter_map(|l| l.strip_prefix("Program log: ")).collect();
         assert_eq!(logs, want, "optimize: {optimize}");
     }
-    let program = rattle_svm::parse_program(src).unwrap();
-    let o = rattle_svm::interp::run(&program, rattle_svm::interp::Config::default());
+    let program = rattlec::parse_program(src).unwrap();
+    let o = rattlec::interp::run(&program, rattlec::interp::Config::default());
     assert_eq!(o.logs, want);
 }
 
@@ -659,7 +659,7 @@ fn entrypoint(input: u64) -> u64 {
     0
 }
 "#;
-    let elf = rattle_svm::compile(src).unwrap();
+    let elf = rattlec::compile(src).unwrap();
     let r = run(&elf, &[]);
     assert!(r.ok, "{}", r.err);
     let logs: Vec<&str> = r.logs.iter().map(|s| s.as_str()).filter(|l| l.starts_with("Program log: 0x")).collect();

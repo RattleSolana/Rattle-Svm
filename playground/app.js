@@ -1,7 +1,7 @@
-// The playground page. The compiler is rattle_svm.wasm, run in this page.
+// The playground page. The compiler is rattlec.wasm, run in this page.
 
 import { Connection, PublicKey } from "@solana/web3.js";
-import { loadCompiler } from "./rattle_svm.js";
+import { loadCompiler } from "./rattlec.js";
 import { deploy } from "./deploy.js";
 import { fetchProgramBytes, sameProgram } from "./verify.js";
 
@@ -177,7 +177,7 @@ document.querySelectorAll("[data-verify]").forEach((b) => (b.onclick = async () 
   verify();
 }));
 
-compiler = await loadCompiler(await (await fetch("rattle_svm.wasm")).arrayBuffer());
+compiler = await loadCompiler(await (await fetch("rattlec.wasm")).arrayBuffer());
 const params = new URLSearchParams(location.search);
 if (params.get("example")) $("example").value = params.get("example");
 await loadExample($("example").value);

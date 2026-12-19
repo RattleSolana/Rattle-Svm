@@ -214,7 +214,7 @@ fn negated(op: u8) -> Option<u8> {
     PAIRS.iter().find_map(|&(a, b)| if op == a { Some(b) } else if op == b { Some(a) } else { None })
 }
 
-/// The registers a syscall reads: its arguments, for the ones rattle-svm
+/// The registers a syscall reads: its arguments, for the ones rattlec
 /// emits; r1..r5 for any other.
 fn syscall_args(id: i32) -> u16 {
     const KNOWN: [(&str, u16); 11] = [

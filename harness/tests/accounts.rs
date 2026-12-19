@@ -15,8 +15,8 @@ use solana_transaction::Transaction;
 fn program(optimize: bool) -> Vec<u8> {
     let path = format!("{}/../examples/amm_accounts.rt", env!("CARGO_MANIFEST_DIR"));
     let src = std::fs::read_to_string(&path).unwrap();
-    let out = rattle_svm::compile_with(&src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{path}:{e}"));
-    rattle_svm::elf::write(&out)
+    let out = rattlec::compile_with(&src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{path}:{e}"));
+    rattlec::elf::write(&out)
 }
 
 /// The reference: the same formula in 128-bit Rust.
@@ -78,7 +78,7 @@ fn init_accounts(s: &Setup) -> Vec<AccountMeta> {
 fn reserves(s: &Setup) -> (u64, u64, u64) {
     let d = s.svm.get_account(&s.pool).unwrap().data;
     let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
-    assert_eq!(word(0), rattle_svm::accounts::discriminator("Pool"));
+    assert_eq!(word(0), rattlec::accounts::discriminator("Pool"));
     (word(8), word(16), word(24))
 }
 
@@ -205,10 +205,10 @@ fn entrypoint(input: u64) -> u64 {
 }"#;
     let token_program = Address::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
     for optimize in [true, false] {
-        let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
+        let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap_or_else(|e| panic!("{e}"));
         let mut svm = LiteSVM::new().with_mainnet_features();
         let id = Address::new_unique();
-        svm.add_program(id, &rattle_svm::elf::write(&out)).unwrap();
+        svm.add_program(id, &rattlec::elf::write(&out)).unwrap();
         let payer = Keypair::new();
         svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
         let token = Address::new_unique();
@@ -253,7 +253,7 @@ fn entrypoint(input: u64) -> u64 {
 fn a_client_built_from_the_idl_works() {
     let path = format!("{}/../examples/amm_accounts.rt", env!("CARGO_MANIFEST_DIR"));
     let src = std::fs::read_to_string(&path).unwrap();
-    let json = rattle_svm::idl_files("amm_accounts.rt", &src, &mut |_| None, "amm_accounts").unwrap();
+    let json = rattlec::idl_files("amm_accounts.rt", &src, &mut |_| None, "amm_accounts").unwrap();
     let idl: serde_json::Value = serde_json::from_str(&json).expect("the IDL is JSON");
     assert_eq!(idl["idl"], "rattle/0.1");
     let pool_size = idl["accounts"][0]["size"].as_u64().unwrap() as usize;
@@ -287,7 +287,7 @@ fn a_client_built_from_the_idl_works() {
     let (err, _) = call(&mut s, "init", &[1, 1]).unwrap_err();
     assert!(err.contains("Custom(2014)"), "{err}");
     let disc: Vec<u8> = idl["accounts"][0]["discriminator"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
-    assert_eq!(disc, rattle_svm::accounts::discriminator("Pool").to_le_bytes());
+    assert_eq!(disc, rattlec::accounts::discriminator("Pool").to_le_bytes());
     let names: Vec<_> = idl["errors"].as_array().unwrap().iter().map(|e| (e["code"].as_u64().unwrap(), e["name"].as_str().unwrap().to_string())).collect();
     assert!(names.contains(&(2003, "NotWritable".to_string())));
     assert!(names.contains(&(2014, "DiscriminatorAlreadySet".to_string())));
@@ -315,13 +315,13 @@ fn set_owner(a: &SetOwner, owner: Pubkey, amount: u64) -> u64 {
     0
 }
 "#;
-    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#"{ "name": "owner", "type": "pubkey" }"#), "{json}");
     assert!(json.contains(r#"{ "name": "owner", "type": "pubkey", "offset": 8 }"#), "{json}");
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
-    let mut vault = rattle_svm::accounts::discriminator("Vault").to_le_bytes().to_vec();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
+    let mut vault = rattlec::accounts::discriminator("Vault").to_le_bytes().to_vec();
     vault.extend_from_slice(&[0; 40]);
     s.svm.set_account(s.pool, Account { lamports: 1_000_000_000, data: vault, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
     let key = Address::new_unique();
@@ -353,20 +353,20 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
     0
 }
 "#;
-    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#""seeds": [{ "const": "vault" }, { "account": "user" }]"#), "{json}");
     assert!(json.contains(r#""token": { "mint": "mint", "authority": "user" }"#), "{json}");
     assert!(json.contains(r#""mint": true"#), "{json}");
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let token_program: Address = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
     let (vault, bump) = Address::find_program_address(&[b"vault", s.user.pubkey().as_ref()], &s.id);
     let wrong_vault = Address::find_program_address(&[b"vault", Address::new_unique().as_ref()], &s.id).0;
     let (mint, other_mint, from) = (Address::new_unique(), Address::new_unique(), Address::new_unique());
     let account = |data: Vec<u8>, owner: Address| Account { lamports: 1_000_000_000, data, owner, executable: false, rent_epoch: 0 };
     for v in [vault, wrong_vault] {
-        let mut d = rattle_svm::accounts::discriminator("Vault").to_le_bytes().to_vec();
+        let mut d = rattlec::accounts::discriminator("Vault").to_le_bytes().to_vec();
         d.extend_from_slice(&[0; 8]);
         s.svm.set_account(v, account(d, s.id)).unwrap();
     }
@@ -415,7 +415,7 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
         (r#"#[sedes("x")] t: Account"#, "seeds"),
     ] {
         let src = format!("use sol::*;\n#[repr(C)]\nstruct Vault {{ amount: u64 }}\n#[accounts]\nstruct S {{ {bad} }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n");
-        let e = rattle_svm::compile(&src).err().unwrap_or_else(|| panic!("{bad} compiled"));
+        let e = rattlec::compile(&src).err().unwrap_or_else(|| panic!("{bad} compiled"));
         let e = format!("{e} {:?}", e.help);
         assert!(e.contains(want), "{bad}: {e}");
     }
@@ -424,9 +424,9 @@ fn deposit(a: &Deposit, amount: u64) -> u64 {
 /// Runs instruction 0 of `src` with these accounts (the user signing first)
 /// and returns the custom error code, or 0.
 fn run_with(src: &str, accounts: &[(Address, Account, bool)]) -> u64 {
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let mut metas = vec![AccountMeta::new(s.user.pubkey(), true)];
     for (key, account, writable) in accounts {
         s.svm.set_account(*key, account.clone()).unwrap();
@@ -520,9 +520,9 @@ fn a_token_account_must_be_a_live_token_account() {
 fn a_discriminator_is_never_read_past_the_data() {
     let src = "use sol::*;\n#[repr(C)]\nstruct Tiny { a: u8 }\n#[accounts]\nstruct S { #[signer] user: Account, #[discriminator(5)] t: Account<Tiny> }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
     let key = Address::new_unique();
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap();
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap();
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     s.svm.set_account(key, Account { lamports: 1_000_000_000, data: vec![5], owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
     let metas = vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new_readonly(key, false)];
     let e = send(&mut s, metas, vec![0]).unwrap_err().0;
@@ -534,8 +534,8 @@ fn seeds_leave_room_for_the_bump() {
     let seeds = |n: usize| (0..n).map(|i| format!("\"s{i}\"")).collect::<Vec<_>>().join(", ");
     let src = |n: usize| format!("use sol::*;\n#[accounts]\nstruct S {{ #[signer] user: Account, #[seeds({})] p: Account }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n", seeds(n));
     // 15 seeds and the bump: the runtime's limit of 16.
-    assert!(rattle_svm::compile(&src(15)).is_ok());
-    let e = rattle_svm::compile(&src(16)).err().expect("16 seeds leave no room for the bump");
+    assert!(rattlec::compile(&src(15)).is_ok());
+    let e = rattlec::compile(&src(16)).err().expect("16 seeds leave no room for the bump");
     assert!(e.to_string().contains("1 to 15 seeds"), "{e}");
 }
 
@@ -544,12 +544,12 @@ fn error_codes_stay_clear_of_the_generated_ones() {
     let src = |code: u64| {
         format!("use sol::*;\n#[error]\nenum E {{ Fake = {code} }}\n#[accounts]\nstruct S {{ #[signer] user: Account }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ E::Fake }}\n")
     };
-    assert!(rattle_svm::compile(&src(6000)).is_ok());
-    assert!(rattle_svm::compile(&src(99)).is_ok());
+    assert!(rattlec::compile(&src(6000)).is_ok());
+    assert!(rattlec::compile(&src(99)).is_ok());
     // A program error that reads as `WrongOwner` or `UnknownInstruction`,
     // success, or one of the runtime's own errors (above 2^32 - 1).
     for code in [2004, 100, 2999, 0, 1 << 32] {
-        let e = rattle_svm::compile(&src(code)).err().unwrap_or_else(|| panic!("{code} compiled"));
+        let e = rattlec::compile(&src(code)).err().unwrap_or_else(|| panic!("{code} compiled"));
         assert!(e.to_string().contains("reserved") || e.to_string().contains("1 to"), "{code}: {e}");
     }
 }
@@ -567,12 +567,12 @@ struct S { #[signer] user: Account, config: Account<Config> }
 #[instruction(0)]
 fn f(a: &S) -> u64 { if a.config.admin == 7 { 0 } else { 9 } }
 "#;
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let account = |data: Vec<u8>| Account { lamports: 1_000_000_000, data, owner: s.id, executable: false, rent_epoch: 0 };
     let with_disc = |name: &str, body: &[u64]| {
-        let mut d = rattle_svm::accounts::discriminator(name).to_le_bytes().to_vec();
+        let mut d = rattlec::accounts::discriminator(name).to_le_bytes().to_vec();
         for w in body {
             d.extend_from_slice(&w.to_le_bytes());
         }
@@ -622,11 +622,11 @@ fn make(a: &Make, seed: u64, taker: Pubkey, amount: u64) -> u64 {
     0
 }
 "#;
-    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#""seeds": [{ "const": "escrow" }, { "account": "maker" }, { "arg": "seed" }, { "arg": "taker" }]"#), "{json}");
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let maker = s.user.pubkey();
     let taker = Address::new_unique();
     let seed = 0x1234_5678_9abc_def0u64;
@@ -647,7 +647,7 @@ fn make(a: &Make, seed: u64, taker: Pubkey, amount: u64) -> u64 {
 
     // An instruction without the argument doesn't compile.
     let bad = src.replace("seed: u64, taker", "taker");
-    let e = rattle_svm::compile(&bad).err().expect("no `seed` argument").to_string();
+    let e = rattlec::compile(&bad).err().expect("no `seed` argument").to_string();
     assert!(e.contains("use `args.seed`, which this instruction doesn't take"), "{e}");
 }
 
@@ -669,15 +669,15 @@ fn make(a: &Make, name: &str, salt: [u8; 4], amount: u64) -> u64 {
     0
 }
 "#;
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let user = s.user.pubkey();
     let (k, _) = Address::find_program_address(&[b"profile", user.as_ref(), b"alice", &[1, 2, 3, 4]], &s.id);
     let (other, _) = Address::find_program_address(&[b"profile", user.as_ref(), b"alicf", &[1, 2, 3, 4]], &s.id);
     for x in [k, other] {
         let mut data = vec![0u8; 16];
-        data[..8].copy_from_slice(&rattle_svm::accounts::discriminator("Profile").to_le_bytes());
+        data[..8].copy_from_slice(&rattlec::accounts::discriminator("Profile").to_le_bytes());
         s.svm.set_account(x, Account { lamports: 1_000_000_000, data, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
     }
     let data = [vec![0u8], 5u32.to_le_bytes().to_vec(), b"alice".to_vec(), vec![1, 2, 3, 4], 9u64.to_le_bytes().to_vec()].concat();
@@ -688,7 +688,7 @@ fn make(a: &Make, name: &str, salt: [u8; 4], amount: u64) -> u64 {
     assert_eq!(s.svm.get_account(&k).unwrap().data[8], 9);
     // An `Option` can't be a seed.
     let bad = src.replace("name: &str", "name: Option<u64>");
-    let e = rattle_svm::compile(&bad).err().expect("an Option seed").to_string();
+    let e = rattlec::compile(&bad).err().expect("an Option seed").to_string();
     assert!(e.contains("which can't be a seed"), "{e}");
 }
 
@@ -710,16 +710,16 @@ fn apply(a: &Apply, delta: i64, small: i8, wide: i128) -> u64 {
     0
 }
 "#;
-    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
     for t in [r#""type": "i64""#, r#""type": "i8""#, r#""type": "i128""#] {
         assert!(json.contains(t), "{json}");
     }
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let ledger = Address::new_unique();
     let mut data = vec![0u8; 40];
-    data[..8].copy_from_slice(&rattle_svm::accounts::discriminator("Ledger").to_le_bytes());
+    data[..8].copy_from_slice(&rattlec::accounts::discriminator("Ledger").to_le_bytes());
     data[8..16].copy_from_slice(&100i64.to_le_bytes());
     s.svm.set_account(ledger, Account { lamports: 1_000_000_000, data, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
     let ix = |delta: i64, small: i8, wide: i128| [vec![0u8], delta.to_le_bytes().to_vec(), vec![small as u8], wide.to_le_bytes().to_vec()].concat();
@@ -756,9 +756,9 @@ fn take(x: &b::Ctx, seed: u64) -> u64 { 0 }
 #[instruction(1)]
 fn other(x: &a::Ctx) -> u64 { 0 }
 "#;
-    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(src, rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let user = s.user.pubkey();
     let seed = 77u64;
     let (right, _) = Address::find_program_address(&[b"vault", user.as_ref(), &seed.to_le_bytes()], &s.id);
@@ -771,7 +771,7 @@ fn other(x: &a::Ctx) -> u64 { 0 }
     let e = send(&mut s, vec![AccountMeta::new(user, true), AccountMeta::new(empty, false)], data.clone()).unwrap_err().0;
     assert!(e.contains("Custom(2008)"), "{e}");
     send(&mut s, vec![AccountMeta::new(user, true), AccountMeta::new(right, false)], data).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
-    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
     let take = &json[json.find("\"take\"").unwrap()..json.find("\"other\"").unwrap()];
     assert!(take.contains("\"vault\"") && take.contains(r#"{ "arg": "seed" }"#), "{json}");
 }
@@ -823,13 +823,13 @@ fn discriminators_are_never_zero_or_shared() {
         )
     };
     let fails = |src: &str, want: &str| {
-        let e = rattle_svm::compile(src).err().unwrap_or_else(|| panic!("compiles:\n{src}")).to_string();
+        let e = rattlec::compile(src).err().unwrap_or_else(|| panic!("compiles:\n{src}")).to_string();
         assert!(e.contains(want), "{e}");
     };
     fails(&program("#[discriminator(0)]"), "a discriminator can't be 0");
-    let note = rattle_svm::accounts::discriminator("Note");
+    let note = rattlec::accounts::discriminator("Note");
     fails(&program(&format!("#[discriminator({note})]")), "`Config` and `Note` would share the discriminator");
-    rattle_svm::compile(&program("#[discriminator(7)]")).unwrap_or_else(|e| panic!("{e}"));
+    rattlec::compile(&program("#[discriminator(7)]")).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Two structs of one name in different modules would share the
@@ -842,10 +842,10 @@ fn account_types_of_one_name_need_their_own_discriminators() {
             "use sol::*;\nmod treasury {{\n    #[repr(C)]\n    pub struct State {{ pub owner: u64 }}\n}}\nmod notes {{\n    #[repr(C)]\n    pub struct State {{ pub text: u64 }}\n}}\n#[accounts]\nstruct S {{ #[signer] user: Account, {attrs} t: Account<treasury::State>, n: Account<notes::State> }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n"
         )
     };
-    let e = rattle_svm::compile(&src("")).err().expect("two `State`s share a discriminator").to_string();
+    let e = rattlec::compile(&src("")).err().expect("two `State`s share a discriminator").to_string();
     assert!(e.contains("more than one struct is named `State`"), "{e}");
     let ok = src("#[discriminator(1)]").replace("n: Account<notes::State>", "#[discriminator(2)] n: Account<notes::State>");
-    rattle_svm::compile(&ok).unwrap_or_else(|e| panic!("{e}"));
+    rattlec::compile(&ok).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// `#[init]` binds the new account to someone: it signs (a new keypair
@@ -856,11 +856,11 @@ fn init_needs_a_signer_or_seeds_and_zeroed_data() {
     let src = |attrs: &str| {
         format!("use sol::*;\n#[repr(C)]\nstruct Config {{ admin: u64 }}\n#[accounts]\nstruct S {{ #[signer] user: Account, {attrs} #[init] #[writable] config: Account<Config> }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ a.config.admin = 7; 0 }}\n")
     };
-    let e = rattle_svm::compile(&src("")).err().expect("`#[init]` with nothing binding it").to_string();
+    let e = rattlec::compile(&src("")).err().expect("`#[init]` with nothing binding it").to_string();
     assert!(e.contains("`#[init]` needs `#[signer]` or `#[seeds(..)]`"), "{e}");
-    let out = rattle_svm::compile_with(&src("#[signer]"), rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let out = rattlec::compile_with(&src("#[signer]"), rattlec::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
     let mut s = setup(true);
-    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
     let config = s.pool;
     let metas = vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new(config, true)];
     // Its discriminator's bytes zero, but not the rest.
@@ -884,7 +884,7 @@ fn error_codes_are_unique_across_modules() {
         "b.rt" => Some("#[error]\npub enum F {\n    /// Not allowed\n    Denied = 6000,\n}\n".to_string()),
         _ => None,
     };
-    let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("6000 twice").to_string();
+    let e = rattlec::compile_files("main.rt", root, &mut read, rattlec::Options::default()).err().expect("6000 twice").to_string();
     assert!(e.contains("error code 6000 is both `Broke` and `Denied`"), "{e}");
 }
 
@@ -896,8 +896,8 @@ fn a_seed_argument_has_one_type() {
     let src = |t: &str| {
         format!("use sol::*;\n#[accounts]\nstruct S {{ #[signer] user: Account, #[seeds(\"v\", args.x)] v: Account }}\n#[instruction(0)]\nfn f(a: &S, x: u64) -> u64 {{ 0 }}\n#[instruction(1)]\nfn g(a: &S, x: {t}) -> u64 {{ 0 }}\n")
     };
-    rattle_svm::compile(&src("u64")).unwrap_or_else(|e| panic!("{e}"));
-    let e = rattle_svm::compile(&src("u32")).err().expect("`x` a u64 and a u32").to_string();
+    rattlec::compile(&src("u64")).unwrap_or_else(|e| panic!("{e}"));
+    let e = rattlec::compile(&src("u32")).err().expect("`x` a u64 and a u32").to_string();
     assert!(e.contains("is a `u32` here and a `u64` in another instruction"), "{e}");
 }
 
@@ -913,14 +913,14 @@ fn account_types_are_compared_by_what_they_resolve_to() {
     let src = |da: &str, db: &str| {
         format!("use sol::*;\n{}{}#[instruction(0)]\nfn f(x: &a::Ctx) -> u64 {{ 0 }}\n#[instruction(1)]\nfn g(x: &b::Ctx) -> u64 {{ 0 }}\n", module("a", da), module("b", db))
     };
-    let e = rattle_svm::compile(&src("#[discriminator(5)]", "#[discriminator(5)]")).err().expect("one discriminator for two types").to_string();
+    let e = rattlec::compile(&src("#[discriminator(5)]", "#[discriminator(5)]")).err().expect("one discriminator for two types").to_string();
     assert!(e.contains("`a::State` and `b::State` would share the discriminator"), "{e}");
-    rattle_svm::compile(&src("#[discriminator(5)]", "#[discriminator(6)]")).unwrap_or_else(|e| panic!("{e}"));
+    rattlec::compile(&src("#[discriminator(5)]", "#[discriminator(6)]")).unwrap_or_else(|e| panic!("{e}"));
     // One type written two ways is one type.
     let same = "use sol::*;\nmod a {\n    #[repr(C)]\n    pub struct State { pub v: u64 }\n}\nuse a::State;\n#[accounts]\nstruct S { #[signer] user: Account, s: Account<State>, t: Account<a::State> }\n#[instruction(0)]\nfn f(x: &S) -> u64 { 0 }\n";
-    rattle_svm::compile(same).unwrap_or_else(|e| panic!("{e}"));
+    rattlec::compile(same).unwrap_or_else(|e| panic!("{e}"));
     // The IDL gives each type the discriminator its accounts are checked for.
-    let json = rattle_svm::idl_files("p.rt", &src("#[discriminator(5)]", "#[discriminator(6)]"), &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", &src("#[discriminator(5)]", "#[discriminator(6)]"), &mut |_| None, "p").unwrap();
     let five = 5u64.to_le_bytes().map(|b| b.to_string()).join(", ");
     let six = 6u64.to_le_bytes().map(|b| b.to_string()).join(", ");
     assert!(json.contains(&format!("\"discriminator\": [{five}]")) && json.contains(&format!("\"discriminator\": [{six}]")), "{json}");
@@ -934,7 +934,7 @@ fn account_types_are_compared_by_what_they_resolve_to() {
 #[test]
 fn loading_by_hand_and_cpi_helpers_with_instructions() {
     let src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, v: Account }\nfn again(input: u64) -> u64 { let s = S::load(input); 0 }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
-    let e = rattle_svm::compile(src).err().expect("S::load beside instructions").to_string();
+    let e = rattlec::compile(src).err().expect("S::load beside instructions").to_string();
     assert!(e.contains("`S::load` would load the accounts again"), "{e}");
 
     let src = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, v: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { a.v.original_data_len as u64 }\n";
@@ -955,14 +955,14 @@ fn loading_has_one_way_in() {
         ("fn g(input: u64) -> u64 { __rattle_walk(input) }", "`__rattle_walk` is the instructions' own loading"),
         ("fn g(input: u64) -> u64 { let s = S::at(input); 0 }", "`S::at`: an `#[accounts]` struct comes only from loading"),
     ] {
-        let e = rattle_svm::compile(&format!("{base}{body}\n")).err().unwrap_or_else(|| panic!("{body} compiled")).to_string();
+        let e = rattlec::compile(&format!("{base}{body}\n")).err().unwrap_or_else(|| panic!("{body} compiled")).to_string();
         assert!(e.contains(want), "{body}: {e}");
     }
     let held = "use sol::*;\n#[repr(C)]\nstruct Inner { x: u64 }\n#[repr(C)]\nstruct Holder { inner: &mut Inner, n: u64 }\n#[accounts]\nstruct S { #[signer] user: Account, #[writable] h: Account<Holder> }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
-    let e = rattle_svm::compile(held).err().expect("a reference in account data").to_string();
+    let e = rattlec::compile(held).err().expect("a reference in account data").to_string();
     assert!(e.contains("`Account<Holder>`'s field `inner` is a reference"), "{e}");
     let nested = "use sol::*;\n#[accounts]\nstruct T { #[signer] user: Account }\n#[accounts]\nstruct S { #[signer] user: Account, #[writable] h: Account<T> }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
-    let e = rattle_svm::compile(nested).err().expect("an #[accounts] struct as data").to_string();
+    let e = rattlec::compile(nested).err().expect("an #[accounts] struct as data").to_string();
     assert!(e.contains("holds an `#[accounts]` struct"), "{e}");
 }
 
@@ -972,7 +972,7 @@ fn loading_has_one_way_in() {
 /// writes each account's starting data length at its header + 4.
 #[test]
 fn the_walk_is_a_stable_interface() {
-    assert_eq!(rattle_svm::accounts::WALK_TABLE, 0x3_0000_7df0);
+    assert_eq!(rattlec::accounts::WALK_TABLE, 0x3_0000_7df0);
     let src = r#"use sol::*;
 #[accounts]
 struct A { #[signer] user: Account, data: Account }

@@ -22,7 +22,7 @@ fn every_example_compiles() {
     let examples = blocks("rust");
     assert!(examples.len() >= 10, "found only {} examples", examples.len());
     for (line, src) in examples {
-        if let Err(e) = rattle_svm::compile(&src) {
+        if let Err(e) = rattlec::compile(&src) {
             panic!("docs/LANGUAGE.md:{line}: the example doesn't compile: {e}\n{src}");
         }
     }
@@ -38,7 +38,7 @@ fn every_counterexample_fails_as_documented() {
             .next()
             .and_then(|l| l.strip_prefix("// error: "))
             .unwrap_or_else(|| panic!("docs/LANGUAGE.md:{line}: a compile_fail block starts with `// error: ...`"));
-        match rattle_svm::compile(&src) {
+        match rattlec::compile(&src) {
             Ok(_) => panic!("docs/LANGUAGE.md:{line}: this should fail to compile:\n{src}"),
             Err(e) => assert!(e.message.contains(want), "docs/LANGUAGE.md:{line}: expected an error containing {want:?}, got {:?}", e.message),
         }

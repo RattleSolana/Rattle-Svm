@@ -100,14 +100,14 @@ struct T {
 }
 
 fn setup() -> T {
-    let elf = rattle_svm::compile(SRC).unwrap_or_else(|e| panic!("{e}"));
+    let elf = rattlec::compile(SRC).unwrap_or_else(|e| panic!("{e}"));
     let mut svm = LiteSVM::new().with_mainnet_features();
     let id = Address::new_unique();
     svm.add_program(id, &elf).unwrap();
     let payer = Keypair::new();
     svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
     let vault = Address::new_unique();
-    let mut data = rattle_svm::accounts::discriminator("Vault").to_le_bytes().to_vec();
+    let mut data = rattlec::accounts::discriminator("Vault").to_le_bytes().to_vec();
     data.extend(41u64.to_le_bytes());
     let lamports = svm.minimum_balance_for_rent_exemption(16);
     svm.set_account(vault, Account { lamports, data, owner: id, executable: false, rent_epoch: 0 }).unwrap();
@@ -152,7 +152,7 @@ fn realloc_refuses_what_it_should() {
     // More than 10,240 bytes of growth; less than the type doesn't compile.
     let e = send(&mut t, 2).unwrap_err();
     assert!(e.contains("Custom(2019)"), "{e}");
-    let e = rattle_svm::compile(&SRC.replace("space = 16,", "space = 8,")).err().expect("smaller than the type").to_string();
+    let e = rattlec::compile(&SRC.replace("space = 16,", "space = 8,")).err().expect("smaller than the type").to_string();
     assert!(e.contains("`vault`: `space` is 8, not at least 16"), "{e}");
     // Another program's account, or an account of another type.
     let theirs = Address::new_unique();
@@ -168,14 +168,14 @@ fn realloc_refuses_what_it_should() {
     let e = send(&mut t, 0).unwrap_err();
     assert!(e.contains("Custom(2007)"), "{e}");
     // Checked when compiled.
-    let e = rattle_svm::compile(&SRC.replace("#[realloc(space = 16, payer = payer)]", "#[realloc(space = 16)]")).err().expect("no payer").to_string();
+    let e = rattlec::compile(&SRC.replace("#[realloc(space = 16, payer = payer)]", "#[realloc(space = 16)]")).err().expect("no payer").to_string();
     assert!(e.contains("needs `space = bytes` and `payer = account`"), "{e}");
-    let e = rattle_svm::compile(&SRC.replacen("    #[signer]\n    #[writable]\n    payer: Account,\n    #[writable]\n    #[realloc(space = 300", "    #[signer]\n    payer: Account,\n    #[writable]\n    #[realloc(space = 300", 1))
+    let e = rattlec::compile(&SRC.replacen("    #[signer]\n    #[writable]\n    payer: Account,\n    #[writable]\n    #[realloc(space = 300", "    #[signer]\n    payer: Account,\n    #[writable]\n    #[realloc(space = 300", 1))
         .err()
         .expect("read-only payer")
         .to_string();
     assert!(e.contains("its payer another `#[signer]` `#[writable]` account"), "{e}");
-    let json = rattle_svm::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#""realloc": { "payer": "payer", "space": 300, "zero": true }"#), "{json}");
 }
 
@@ -194,7 +194,7 @@ fn shrinking_refunds_the_rent_difference_after_the_instruction() {
     t.svm.set_account(t.vault, Account { lamports: rent300 + 5_000_000_000, data, owner: id, executable: false, rent_epoch: 0 }).unwrap();
     // And another, 16 bytes, to grow in the same instruction.
     let other = Address::new_unique();
-    let mut d = rattle_svm::accounts::discriminator("Vault").to_le_bytes().to_vec();
+    let mut d = rattlec::accounts::discriminator("Vault").to_le_bytes().to_vec();
     d.extend(0u64.to_le_bytes());
     t.svm.set_account(other, Account { lamports: rent16, data: d, owner: id, executable: false, rent_epoch: 0 }).unwrap();
     let p0 = lamports(&t, &payer);

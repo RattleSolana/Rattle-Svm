@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use litesvm::LiteSVM;
-use rattle_svm::interp::{self, Stop};
+use rattlec::interp::{self, Stop};
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
@@ -25,8 +25,8 @@ pub enum Ending {
 
 /// The program's logs and ending, which the VM and the interpreter agree on.
 pub fn run(src: &str, data: &[u8]) -> (Vec<String>, Ending) {
-    let program = rattle_svm::compile(src).unwrap_or_else(|e| panic!("doesn't compile: {e}"));
-    let ast = rattle_svm::parse_program(src).unwrap();
+    let program = rattlec::compile(src).unwrap_or_else(|e| panic!("doesn't compile: {e}"));
+    let ast = rattlec::parse_program(src).unwrap();
     let mut input = vec![0u8; 8];
     input.extend_from_slice(&(data.len() as u64).to_le_bytes());
     input.extend_from_slice(data);

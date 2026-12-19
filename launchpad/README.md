@@ -2,7 +2,7 @@
 
 A launchpad for tokens on a bonding curve, on Solana devnet. The curve is
 [`examples/bonding_curve.rt`](../examples/bonding_curve.rt): a Solana program
-written in Rattle and compiled to sBPF by rattle-svm.
+written in Rattle and compiled to sBPF by rattlec.
 
 * Launch a token with a name; 793.1M tokens go on sale.
 * Price follows x · y = k over virtual reserves (30 SOL, 1.073B tokens).
@@ -32,7 +32,7 @@ python3 -m http.server 8080
 
 ## How a buy works
 
-rattle-svm can't make cross-program calls yet, so a buy is two instructions
+rattlec can't make cross-program calls yet, so a buy is two instructions
 in one transaction: a system transfer of SOL into the curve, then the
 curve's `buy`, which credits exactly the SOL that arrived. Transactions are
 atomic, so nothing can run between the two.

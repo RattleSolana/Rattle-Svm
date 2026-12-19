@@ -1,4 +1,4 @@
-// Loads the rattle-svm compiler, built as WebAssembly, and compiles Rattle
+// Loads the rattlec compiler, built as WebAssembly, and compiles Rattle
 // source to a Solana program, in the browser or in Node.
 //
 //   const compiler = await loadCompiler(wasmBytes);

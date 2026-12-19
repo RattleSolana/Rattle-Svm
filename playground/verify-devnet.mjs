@@ -3,7 +3,7 @@
 // node playground/verify-devnet.mjs
 import { readFileSync } from "node:fs";
 import { Connection, PublicKey } from "@solana/web3.js";
-import { loadCompiler } from "./rattle_svm.js";
+import { loadCompiler } from "./rattlec.js";
 import { fetchProgramBytes, sameProgram } from "./verify.js";
 
 const root = new URL("..", import.meta.url).pathname;

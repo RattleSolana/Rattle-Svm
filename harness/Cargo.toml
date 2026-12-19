@@ -1,12 +1,12 @@
 [package]
-name = "rattle-svm-harness"
+name = "rattlec-harness"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Runs programs compiled by rattle-svm in Solana's VM"
+description = "Runs programs compiled by rattlec in Solana's VM"
 
 [dependencies]
-rattle-svm = { path = "../compiler" }
+rattlec = { path = "../compiler" }
 litesvm = { version = "0.18.4", features = ["register-tracing"] }
 solana-keypair = "3"
 solana-message = "4"

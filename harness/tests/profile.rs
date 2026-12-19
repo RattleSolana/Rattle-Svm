@@ -1,4 +1,4 @@
-//! `rattle-svm profile`: a profile of a run in Solana's VM adds up to the
+//! `rattlec profile`: a profile of a run in Solana's VM adds up to the
 //! compute units the VM reported, from the trace alone.
 
 use litesvm::LiteSVM;
@@ -17,7 +17,7 @@ struct Run {
     dir: std::path::PathBuf,
     root: String,
     src: String,
-    out: rattle_svm::codegen::Output,
+    out: rattlec::codegen::Output,
 }
 
 impl Run {
@@ -26,10 +26,10 @@ impl Run {
         let src = std::fs::read_to_string(&root).unwrap();
         let base = std::path::Path::new(&root).parent().unwrap().to_path_buf();
         let mut read = |n: &str| std::fs::read_to_string(base.join(n)).or_else(|_| std::fs::read_to_string(n)).ok();
-        let out = rattle_svm::compile_files(&root, &src, &mut read, rattle_svm::Options::default()).unwrap();
+        let out = rattlec::compile_files(&root, &src, &mut read, rattlec::Options::default()).unwrap();
         let mut svm = LiteSVM::new_debuggable(true).with_mainnet_features();
         let id = Address::new_unique();
-        svm.add_program(id, &rattle_svm::elf::write(&out)).unwrap();
+        svm.add_program(id, &rattlec::elf::write(&out)).unwrap();
         let payer = Keypair::new();
         svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
         Run { svm, id, payer, dir: dir.to_path_buf(), root, src, out }
@@ -62,15 +62,15 @@ impl Run {
             .filter(|p| p.extension().is_some_and(|x| x == "regs"))
             .collect();
         assert_eq!(regs.len(), 1, "one invocation, one trace");
-        let trace = rattle_svm::profile::parse_regs(&std::fs::read(&regs[0]).unwrap()).unwrap();
+        let trace = rattlec::profile::parse_regs(&std::fs::read(&regs[0]).unwrap()).unwrap();
         // From the trace alone: the cost model is exact for these programs.
-        let p = rattle_svm::profile::profile(&self.out, &trace, None).unwrap();
+        let p = rattlec::profile::profile(&self.out, &trace, None).unwrap();
         assert_eq!(p.total, cu, "{}: the profile's total from the trace alone", self.root);
         assert!(!p.estimated);
         let base = std::path::Path::new(&self.root).parent().unwrap().to_path_buf();
         let mut read = |n: &str| std::fs::read_to_string(base.join(n)).or_else(|_| std::fs::read_to_string(n)).ok();
         let (text, total) =
-            rattle_svm::profile_files(&self.root, &self.src, &mut read, rattle_svm::Options::default(), &trace, Some(cu), 10, std::env::var("RATTLE_PROFILE_ASM").is_ok()).unwrap();
+            rattlec::profile_files(&self.root, &self.src, &mut read, rattlec::Options::default(), &trace, Some(cu), 10, std::env::var("RATTLE_PROFILE_ASM").is_ok()).unwrap();
         if std::env::var("RATTLE_PROFILE_ASM").is_ok() {
             std::fs::write(std::env::temp_dir().join(format!("rattle-{cu}.profile")), &text).unwrap();
         }

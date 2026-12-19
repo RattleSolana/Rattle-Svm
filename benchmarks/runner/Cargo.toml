@@ -1,12 +1,12 @@
 [package]
-name = "rattle-svm-benchmarks"
+name = "rattlec-benchmarks"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Measures programs built by rattle-svm, Anchor and Rust in Solana's VM"
+description = "Measures programs built by rattlec, Anchor and Rust in Solana's VM"
 
 [dependencies]
-rattle-svm = { path = "../../compiler" }
+rattlec = { path = "../../compiler" }
 litesvm = "0.18.4"
 solana-keypair = "3"
 solana-message = "4"

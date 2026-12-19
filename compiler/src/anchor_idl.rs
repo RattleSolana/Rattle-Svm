@@ -2,7 +2,7 @@
 //! IDL (spec 0.1.0, Anchor 0.30 and later), which Codama and Anchor's own
 //! client generators read.
 //!
-//! It is made from rattle-svm's own IDL (docs/IDL.md):
+//! It is made from rattlec's own IDL (docs/IDL.md):
 //!
 //! - an instruction's discriminator is its one tag byte (`[N]`, as
 //!   Anchor's custom discriminators allow), and its arguments, packed and
@@ -18,11 +18,11 @@
 //!   and `#[has_one(f)]` on account `a` makes `f` list `a` in `relations`.
 //!
 //! What Anchor's format has no place for (owner checks, token and mint
-//! checks, `init`, `close`, `realloc`) stays in rattle-svm's own IDL.
+//! checks, `init`, `close`, `realloc`) stays in rattlec's own IDL.
 
 use crate::json::{n, obj, s, Json};
 
-/// The size of a type in rattle-svm's IDL.
+/// The size of a type in rattlec's IDL.
 fn size_of(t: &Json) -> u64 {
     match t {
         Json::Str(name) => match name.as_str() {
@@ -75,10 +75,10 @@ fn padding(k: usize, bytes: u64) -> Json {
     obj(vec![("name", s(format!("_padding{k}"))), ("type", obj(vec![("array", Json::Arr(vec![s("u8"), n(bytes as f64)]))]))])
 }
 
-/// Anchor's IDL for the program, from rattle-svm's IDL `own` (JSON text),
+/// Anchor's IDL for the program, from rattlec's IDL `own` (JSON text),
 /// at program address `address` (base58).
 pub fn from_idl(own: &str, address: &str, version: &str) -> Result<String, String> {
-    let own = Json::parse(own).ok_or("rattle-svm's IDL isn't JSON")?;
+    let own = Json::parse(own).ok_or("rattlec's IDL isn't JSON")?;
     let name = own.get("name").str().unwrap_or("program").to_string();
     let mut types = Vec::new();
 
@@ -227,7 +227,7 @@ pub fn from_idl(own: &str, address: &str, version: &str) -> Result<String, Strin
                 ("name", s(&name)),
                 ("version", s(version)),
                 ("spec", s("0.1.0")),
-                ("description", s("Compiled by rattle-svm")),
+                ("description", s("Compiled by rattlec")),
             ]),
         ),
         ("instructions", Json::Arr(instructions)),

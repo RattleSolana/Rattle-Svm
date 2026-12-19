@@ -28,7 +28,7 @@ impl Kind {
     const ALL: [Kind; 4] = [Kind::Rattle, Kind::Anchor, Kind::Native, Kind::Minimal];
     fn name(self) -> &'static str {
         match self {
-            Kind::Rattle => "Rattle (rattle-svm)",
+            Kind::Rattle => "Rattle (rattlec)",
             Kind::Anchor => "Anchor",
             Kind::Native => "Rust (solana-program)",
             Kind::Minimal => "Rust (pinocchio, no_std)",
@@ -62,7 +62,7 @@ fn load(root: &str, kind: Kind, program: &str) -> Vec<u8> {
     match kind {
         Kind::Rattle => {
             let src = std::fs::read_to_string(format!("{root}/../examples/{program}.rt")).unwrap();
-            rattle_svm::compile(&src).unwrap()
+            rattlec::compile(&src).unwrap()
         }
         _ => std::fs::read(format!("{root}/programs/target/deploy/{}_{program}.so", kind.key())).unwrap_or_else(|e| {
             panic!("{}_{program}.so: {e}; build the Rust programs first (run.sh does)", kind.key())

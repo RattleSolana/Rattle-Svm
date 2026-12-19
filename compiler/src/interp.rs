@@ -1,7 +1,7 @@
 //! A reference interpreter for the syntax tree.
 //!
 //! It runs a program directly, without compiling it, with the semantics
-//! rattle-svm promises: the same typing of literals from their context, the
+//! rattlec promises: the same typing of literals from their context, the
 //! same left-to-right evaluation, the same checked arithmetic and the same
 //! panic messages. Differential tests run programs here and in Solana's VM
 //! and require the same logs and the same outcome, so a code-generation bug

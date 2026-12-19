@@ -1,4 +1,4 @@
-//! Cross-program invocation in Solana's VM: rattle-svm programs calling the
+//! Cross-program invocation in Solana's VM: rattlec programs calling the
 //! system program, signing for program addresses, and driving SPL Token.
 
 use litesvm::LiteSVM;
@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 fn compile(name: &str) -> Vec<u8> {
     let path = format!("{}/../examples/{name}.rt", env!("CARGO_MANIFEST_DIR"));
-    rattle_svm::compile_file(&path).unwrap_or_else(|e| panic!("{path}:{e}"))
+    rattlec::compile_file(&path).unwrap_or_else(|e| panic!("{path}:{e}"))
 }
 
 pub fn system() -> Address {
@@ -45,7 +45,7 @@ fn the_examples_import_the_library() {
         let path = format!("{}/../examples/{name}.rt", env!("CARGO_MANIFEST_DIR"));
         let src = std::fs::read_to_string(&path).unwrap();
         assert!(src.contains("#[path = \"../lib/cpi.rt\"]\nmod cpi;"), "{path} doesn't import lib/cpi.rt");
-        assert!(!src.contains("Cross-program invocation helpers for rattle-svm programs."), "{path} has a copy of lib/cpi.rt");
+        assert!(!src.contains("Cross-program invocation helpers for rattlec programs."), "{path} has a copy of lib/cpi.rt");
     }
 }
 
@@ -262,8 +262,8 @@ fn step(s: &S) -> u64 {
 "#;
     let lib = std::fs::read_to_string(format!("{}/../lib/cpi.rt", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let mut read = |name: &str| name.ends_with("cpi.rt").then(|| lib.clone());
-    let elf = rattle_svm::compile_files("examples/dup.rt", root, &mut read, rattle_svm::Options::default()).unwrap_or_else(|e| panic!("{e}"));
-    let elf = rattle_svm::elf::write(&elf);
+    let elf = rattlec::compile_files("examples/dup.rt", root, &mut read, rattlec::Options::default()).unwrap_or_else(|e| panic!("{e}"));
+    let elf = rattlec::elf::write(&elf);
     let mut svm = LiteSVM::new().with_mainnet_features();
     let id = Address::new_unique();
     svm.add_program(id, &elf).unwrap();

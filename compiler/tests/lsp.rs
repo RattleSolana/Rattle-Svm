@@ -1,7 +1,7 @@
-//! `rattle-svm lsp`, driven over standard input and output as an editor
+//! `rattlec lsp`, driven over standard input and output as an editor
 //! drives it.
 
-use rattle_svm::lsp::Json;
+use rattlec::lsp::Json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -14,7 +14,7 @@ struct Client {
 
 impl Client {
     fn start() -> Client {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rattle-svm"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rattlec"))
             .arg("lsp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -205,7 +205,7 @@ fn a_session() {
 #[test]
 fn every_place_in_the_examples() {
     let root = format!("{}/../examples", env!("CARGO_MANIFEST_DIR"));
-    let mut server = rattle_svm::lsp::Server::default();
+    let mut server = rattlec::lsp::Server::default();
     let mut answered = 0;
     for e in std::fs::read_dir(&root).unwrap() {
         let path = e.unwrap().path();

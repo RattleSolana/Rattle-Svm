@@ -18,7 +18,7 @@ const SOL: u64 = 1_000_000_000;
 
 fn program() -> Vec<u8> {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/bonding_curve.rt")).unwrap();
-    rattle_svm::compile(&src).unwrap()
+    rattlec::compile(&src).unwrap()
 }
 
 fn fee_on(a: u64) -> u64 {

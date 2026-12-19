@@ -3,13 +3,13 @@
 //! reference interpreter and checks it compiles; the harness checks that
 //! the compiled program agrees with the interpreter in Solana's VM.
 
-use rattle_svm::interp::{self, Config};
+use rattlec::interp::{self, Config};
 
 fn compile_and_interpret(src: &str) -> interp::Outcome {
-    if let Err(e) = rattle_svm::compile(src) {
+    if let Err(e) = rattlec::compile(src) {
         panic!("doesn't compile: {e}\n{src}");
     }
-    let program = rattle_svm::parse_program(src).unwrap();
+    let program = rattlec::parse_program(src).unwrap();
     interp::run(&program, Config::default())
 }
 
@@ -45,9 +45,9 @@ fn constants_may_use_later_constants() {
          fn entrypoint() -> u64 { if AT == 0x3_0000_0800 { 0 } else { 1 } }",
     );
     assert_eq!(o.result, Ok(0));
-    let e = rattle_svm::compile("const A: u64 = B + 1;\nconst B: u64 = A;\nfn entrypoint() -> u64 { A }").unwrap_err();
+    let e = rattlec::compile("const A: u64 = B + 1;\nconst B: u64 = A;\nfn entrypoint() -> u64 { A }").unwrap_err();
     assert!(e.to_string().contains("depends on itself: A -> B -> A"), "{e}");
-    let e = rattle_svm::compile("const A: u64 = 1;\nconst A: u64 = 2;\nfn entrypoint() -> u64 { A }").unwrap_err();
+    let e = rattlec::compile("const A: u64 = 1;\nconst A: u64 = 2;\nfn entrypoint() -> u64 { A }").unwrap_err();
     assert!(e.to_string().contains("defined twice"), "{e}");
 }
 
@@ -96,10 +96,10 @@ fn struct_layouts() {
     assert_eq!(o.result, Ok(0), "{:?}", o.logs);
 }
 
-fn compile_tree(root: &str, files: &[(&str, &str)]) -> Result<Vec<u8>, rattle_svm::Error> {
+fn compile_tree(root: &str, files: &[(&str, &str)]) -> Result<Vec<u8>, rattlec::Error> {
     let mut read = |name: &str| files.iter().find(|f| f.0 == name).map(|f| f.1.to_string());
     let src = files.iter().find(|f| f.0 == root).unwrap().1;
-    rattle_svm::compile_files(root, src, &mut read, rattle_svm::Options::default()).map(|o| rattle_svm::elf::write(&o))
+    rattlec::compile_files(root, src, &mut read, rattlec::Options::default()).map(|o| rattlec::elf::write(&o))
 }
 
 /// Modules: files found next to the declaring file or by `#[path]`, inline
@@ -153,7 +153,7 @@ fn modules_resolve_like_rust() {
 /// Errors show their line with a caret, and suggest a fix where they can.
 #[test]
 fn errors_show_the_line_and_suggest() {
-    let render = |src: &str| rattle_svm::compile(src).unwrap_err().render();
+    let render = |src: &str| rattlec::compile(src).unwrap_err().render();
     let e = render("fn entrypoint() -> u64 {\n    let amount: u64 = 5;\n    ammount + 1\n}");
     assert_eq!(e, "3:5: unknown name `ammount`\n  |\n3 |     ammount + 1\n  |     ^^^^^^^ did you mean `amount`?");
     let cases = [
@@ -197,7 +197,7 @@ fn deep_nesting() {
         format!("{}{} fn entrypoint() -> u64 {{ 0 }}", rep("mod m { ", 100_000), rep("}", 100_000)),
     ];
     for src in &deep {
-        let e = rattle_svm::compile(src).unwrap_err().to_string();
+        let e = rattlec::compile(src).unwrap_err().to_string();
         assert!(e.contains("nested too deeply"), "{e}");
     }
     // Deep but within the limit still compiles.
@@ -206,7 +206,7 @@ fn deep_nesting() {
         format!("fn entrypoint() -> u64 {{ {}1 }}", rep("1 + ", 200)),
         format!("fn entrypoint() -> u64 {{ {}1{} }}", rep("if true { ", 60), rep(" } else { 0 }", 60)),
     ] {
-        rattle_svm::compile(&src).unwrap();
+        rattlec::compile(&src).unwrap();
     }
 }
 
@@ -233,9 +233,9 @@ fn entrypoint() -> u64 {
     let o = compile_and_interpret(src);
     assert_eq!(o.result, Ok(0));
     assert_eq!(o.logs, vec!["0x2a, 0x2a, 0x18, 0x0, 0x0".to_string()]);
-    let e = rattle_svm::compile("struct I { a: u64 }\nstruct O { x: &I }\nfn entrypoint() -> u64 { let o = O::at(0x300000000); o.x.a = 1; 0 }").unwrap_err();
+    let e = rattlec::compile("struct I { a: u64 }\nstruct O { x: &I }\nfn entrypoint() -> u64 { let o = O::at(0x300000000); o.x.a = 1; 0 }").unwrap_err();
     assert!(e.to_string().contains("needs a `&mut I`"), "{e}");
-    let e = rattle_svm::compile("struct O { x: &Nope }\nfn entrypoint() -> u64 { 0 }").unwrap_err();
+    let e = rattlec::compile("struct O { x: &Nope }\nfn entrypoint() -> u64 { 0 }").unwrap_err();
     assert!(e.to_string().contains("unknown struct `Nope`"), "{e}");
 }
 
@@ -245,8 +245,8 @@ fn entrypoint() -> u64 {
 #[test]
 fn accounts_and_instructions() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/amm_accounts.rt")).unwrap();
-    rattle_svm::compile(&src).unwrap();
-    let program = rattle_svm::parse_program(&src).unwrap();
+    rattlec::compile(&src).unwrap();
+    let program = rattlec::parse_program(&src).unwrap();
     let run = |input: Vec<u8>| interp::run(&program, Config { input, ..Config::default() });
     let id = [7u8; 32];
     // No accounts, no data.
@@ -283,7 +283,7 @@ fn accounts_and_instructions() {
     ];
     for (src, want) in cases {
         let src = format!("{pool}{src}");
-        let e = rattle_svm::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).unwrap_err().render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -332,7 +332,7 @@ struct Use {
 #[instruction(5)]
 fn go(a: &Use, x: u8, flag: bool, big: u128) -> u64 { 0 }
 "#;
-    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
     for want in [
         r#""name": "p""#,
         r#""discriminator": 5"#,
@@ -435,7 +435,7 @@ fn entrypoint(input: u64) -> u64 {
     ];
     for (src, want) in cases {
         let src = format!("{src}\nfn entrypoint() -> u64 {{ 0 }}");
-        let e = rattle_svm::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).unwrap_err().render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -494,7 +494,7 @@ fn entrypoint() -> u64 {
         ("fn entrypoint() -> u64 { for i in 0..3 { i = 2; } 0 }", "`i`"),
     ];
     for (src, want) in cases {
-        let e = rattle_svm::compile(src).unwrap_err().render();
+        let e = rattlec::compile(src).unwrap_err().render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -562,14 +562,14 @@ fn entrypoint() -> u64 {
     ];
     for (src, want) in cases {
         let src = format!("{s}{src}");
-        let e = rattle_svm::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).unwrap_err().render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
     for (src, want) in [
         ("#[repr(C)]\nstruct S { a: [S; 4] }\nfn entrypoint() -> u64 { 0 }", "an array holds integers or `bool`s"),
         ("#[repr(C)]\nstruct S { a: [u64; 1281] }\nfn entrypoint() -> u64 { 0 }", "1 to 10,240 bytes"),
     ] {
-        let e = rattle_svm::compile(src).unwrap_err().render();
+        let e = rattlec::compile(src).unwrap_err().render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -578,7 +578,7 @@ fn entrypoint() -> u64 {
 #[test]
 fn the_idl_writes_arrays() {
     let src = "#[repr(C)]\nstruct Book { prices: [u64; 4], tag: [u8; 3] }\n#[accounts]\nstruct A { #[writable] book: Account<Book> }\n#[instruction(0)]\nfn f(a: &A) -> u64 { a.book.prices[0] = 1; 0 }\n";
-    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#"{ "name": "prices", "type": { "array": ["u64", 4] }, "offset": 0 }"#), "{json}");
     assert!(json.contains(r#"{ "name": "tag", "type": { "bytes": 3 }, "offset": 32 }"#), "{json}");
     assert!(json.contains(r#""size": 40"#), "{json}");
@@ -589,13 +589,13 @@ fn the_idl_writes_arrays() {
 #[test]
 fn several_errors_per_run() {
     let parse_errors = "fn c() -> u64 {\n    let y = (1 +;\n    y\n}\n\nfn entrypoint() -> u64 {\n    let z = 1\n    z\n}\n\nfn d() -> u64 {\n    )\n}\n";
-    let e = rattle_svm::compile(parse_errors).unwrap_err();
+    let e = rattlec::compile(parse_errors).unwrap_err();
     assert_eq!(e.more.len(), 2, "{}", e.render());
     assert_eq!((e.pos.line, e.more[0].pos.line, e.more[0].pos.col, e.more[1].pos.line), (2, 7, 14, 12));
     assert!(e.render().ends_with("3 errors"));
 
     let type_errors = "fn a(x: u64) -> u64 {\n    x + ammount\n}\n\nfn b(x: u64) -> u32 {\n    x\n}\n\nfn entrypoint() -> u64 {\n    let q: bool = 5;\n    nope(1)\n}\n";
-    let e = rattle_svm::compile(type_errors).unwrap_err();
+    let e = rattlec::compile(type_errors).unwrap_err();
     let lines: Vec<u32> = std::iter::once(&e).chain(&e.more).map(|e| e.pos.line).collect();
     assert_eq!(lines, [2, 5, 10]);
     let text = e.render();
@@ -603,10 +603,10 @@ fn several_errors_per_run() {
 
     // At most ten.
     let many: String = (0..30).map(|i| format!("fn f{i}() -> u64 {{ true }}\n")).collect::<String>() + "fn entrypoint() -> u64 { 0 }\n";
-    let e = rattle_svm::compile(&many).unwrap_err();
+    let e = rattlec::compile(&many).unwrap_err();
     assert_eq!(e.more.len() + 1, 10);
     // A missing `;` points after the line's last token.
-    let e = rattle_svm::compile("fn entrypoint() -> u64 {\n    let y = \"ab\"\n    0\n}\n").unwrap_err();
+    let e = rattlec::compile("fn entrypoint() -> u64 {\n    let y = \"ab\"\n    0\n}\n").unwrap_err();
     assert_eq!((e.pos.line, e.pos.col), (2, 17));
     assert!(e.render().contains("add a `;` here"));
 }
@@ -646,7 +646,7 @@ fn unsupported_rust_says_so() {
     ];
     for (src, want) in cases {
         let src = format!("{src}\nfn entrypoint() -> u64 {{ 0 }}\n");
-        let e = rattle_svm::compile(&src).unwrap_err().render();
+        let e = rattlec::compile(&src).unwrap_err().render();
         assert!(e.contains(want), "{src}\n---\n{e}");
     }
 }
@@ -656,7 +656,7 @@ fn unsupported_rust_says_so() {
 fn panics_in_module_files_name_the_file() {
     let root = "mod lib;\nfn entrypoint() -> u64 {\n    lib::halve(0)\n}\n";
     let mut read = |name: &str| (name == "src/lib.rt").then(|| "pub fn halve(x: u64) -> u64 {\n    10 / x\n}\n".to_string());
-    let (program, _) = rattle_svm::modules::load("src/main.rt", root, &mut read);
+    let (program, _) = rattlec::modules::load("src/main.rt", root, &mut read);
     let o = interp::run(&program.unwrap(), Config::default());
     assert_eq!(o.logs, ["panicked at lib.rt:2:8: attempt to divide by zero"]);
 }
@@ -666,8 +666,8 @@ fn panics_in_module_files_name_the_file() {
 #[test]
 fn rent_minimum_in_the_interpreter() {
     let src = "use sol::*;\nfn entrypoint() -> u64 {\n    log_u64(rent_minimum(0), rent_minimum(165), rent_lamports_per_byte_year(), 0, 0);\n    0\n}\n";
-    let program = rattle_svm::parse_program(src).unwrap();
-    rattle_svm::compile(src).unwrap();
+    let program = rattlec::parse_program(src).unwrap();
+    rattlec::compile(src).unwrap();
     for (rent, want) in [((3480, 2.0), (890_880u64, 2_039_280u64)), ((2575, 1.0), (329_600, 754_475)), ((1000, 1.5), (192_000, 439_500))] {
         let o = interp::run(&program, Config { rent, ..Config::default() });
         assert_eq!(o.logs, [format!("{:#x}, {:#x}, {:#x}, 0x0, 0x0", want.0, want.1, rent.0)]);
@@ -680,6 +680,6 @@ fn rent_minimum_in_the_interpreter() {
 fn loops_left_only_by_return_diverge() {
     let src = "fn f(n: u64) -> u64 {\n    let mut i = 0u64;\n    loop {\n        i += 1;\n        if i > n { return i; }\n        while i > 100 { break; }\n    }\n}\nfn g(n: u64) -> u64 {\n    if n == 0 { return 1; } else { loop { return 2; } }\n}\nfn entrypoint() -> u64 {\n    f(3) + g(0)\n}\n";
     assert_eq!(compile_and_interpret(src).result, Ok(5));
-    let e = rattle_svm::compile("fn f(n: u64) -> u64 {\n    loop {\n        if n > 2 { break; }\n    }\n}\nfn entrypoint() -> u64 { f(3) }\n").unwrap_err();
+    let e = rattlec::compile("fn f(n: u64) -> u64 {\n    loop {\n        if n > 2 { break; }\n    }\n}\nfn entrypoint() -> u64 { f(3) }\n").unwrap_err();
     assert!(e.render().contains("`f` must return a `u64`"), "{}", e.render());
 }

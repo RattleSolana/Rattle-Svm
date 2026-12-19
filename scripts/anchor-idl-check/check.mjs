@@ -1,6 +1,6 @@
-// Reads an Anchor-format IDL from rattle-svm (`--idl-format anchor`) with
+// Reads an Anchor-format IDL from rattlec (`--idl-format anchor`) with
 // Codama (converts it and renders a JS client) and with Anchor's own
-// TypeScript coder, and checks its encodings against rattle-svm's, for
+// TypeScript coder, and checks its encodings against rattlec's, for
 // compiler/tests/programs/anchor_idl.rt. See run.sh.
 import fs from "node:fs";
 import { rootNodeFromAnchor } from "@codama/nodes-from-anchor";

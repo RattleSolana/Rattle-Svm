@@ -127,7 +127,7 @@ fn width_type(bits: u32) -> Type {
 /// registers; past five, the fifth register points at the rest.
 const MAX_ARG_WORDS: usize = 32;
 
-/// The module that holds rattle-svm's builtins, as `sol::log`.
+/// The module that holds rattlec's builtins, as `sol::log`.
 const BUILTIN_MODULE: &str = "sol";
 
 #[derive(Clone, Copy)]
@@ -222,7 +222,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
     for item in &program.items {
         match item {
             Item::Mod(m) => {
-                return Err(Error::at(m.pos, "modules must be resolved first (rattle_svm::modules::load)"));
+                return Err(Error::at(m.pos, "modules must be resolved first (rattlec::modules::load)"));
             }
             Item::Fn(f) => {
                 if g.fns.contains_key(&f.name) {

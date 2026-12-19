@@ -1899,15 +1899,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "rattle-svm"
+name = "rattlec"
 version = "0.3.0"
 
 [[package]]
-name = "rattle-svm-benchmarks"
+name = "rattlec-benchmarks"
 version = "0.0.0"
 dependencies = [
  "litesvm",
- "rattle-svm",
+ "rattlec",
  "sha2 0.10.9",
  "solana-account",
  "solana-address 2.8.0",

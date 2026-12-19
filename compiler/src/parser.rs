@@ -1,7 +1,7 @@
 //! Parses the Rattle subset into a syntax tree.
 //!
 //! Rattle's proof-only syntax is accepted and set aside, so one `.rt` file can
-//! go both to Rattle's prover and to rattle-svm:
+//! go both to Rattle's prover and to rattlec:
 //!
 //! * inner attributes such as `#![dialect(Rust)]` and `#![targets(..)]`;
 //! * outer attributes such as `#[total]` and `#[never_panics]` (their names

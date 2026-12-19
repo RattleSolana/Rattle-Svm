@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the compiler as WebAssembly for the playground:
-#   scripts/build-wasm.sh  ->  playground/rattle_svm.wasm
+#   scripts/build-wasm.sh  ->  playground/rattlec.wasm
 #
 # Paths compiled into the binary are remapped, so it holds no local paths.
 set -eu
@@ -13,8 +13,8 @@ RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(pwd)=. -C link-arg=
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_LTO=true \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort \
 CARGO_PROFILE_RELEASE_STRIP=true CARGO_TARGET_DIR=target/wasm-size \
-  cargo rustc -q --release --lib -p rattle-svm --target wasm32-unknown-unknown --crate-type cdylib
-out=target/wasm-size/wasm32-unknown-unknown/release/rattle_svm.wasm
+  cargo rustc -q --release --lib -p rattlec --target wasm32-unknown-unknown --crate-type cdylib
+out=target/wasm-size/wasm32-unknown-unknown/release/rattlec.wasm
 # Binaryen's optimizer takes off another ~12%. Required, so every build of
 # the published file is the same.
 if ! command -v wasm-opt >/dev/null; then
@@ -28,5 +28,5 @@ if strings "$out" | grep -q "$HOME"; then
   echo "build-wasm: the binary still contains a local path; not copying it" >&2
   exit 1
 fi
-cp "$out" playground/rattle_svm.wasm
-ls -l playground/rattle_svm.wasm | awk '{print "playground/rattle_svm.wasm: " $5 " bytes"}'
+cp "$out" playground/rattlec.wasm
+ls -l playground/rattlec.wasm | awk '{print "playground/rattlec.wasm: " $5 " bytes"}'

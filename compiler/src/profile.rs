@@ -1,4 +1,4 @@
-//! `rattle-svm profile`: where a run of a program spent its compute units,
+//! `rattlec profile`: where a run of a program spent its compute units,
 //! by source line.
 //!
 //! The run is a register trace, as Solana's VM records one (litesvm writes

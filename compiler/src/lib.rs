@@ -1,4 +1,4 @@
-//! rattle-svm: a compiler from Rattle to Solana sBPF v3 programs.
+//! rattlec: a compiler from Rattle to Solana sBPF v3 programs.
 //!
 //! `compile` runs the whole pipeline: lex, parse, generate code, write ELF.
 

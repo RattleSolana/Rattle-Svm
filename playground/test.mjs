@@ -1,4 +1,4 @@
-// Compiles every example with the WebAssembly build of rattle-svm and checks
+// Compiles every example with the WebAssembly build of rattlec and checks
 // that the program is byte-for-byte what the native compiler produces.
 //
 //   node playground/test.mjs
@@ -7,11 +7,11 @@ import { readFileSync, readdirSync, mkdtempSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadCompiler } from "./rattle_svm.js";
+import { loadCompiler } from "./rattlec.js";
 
 const root = new URL("..", import.meta.url).pathname;
-const compiler = await loadCompiler(readFileSync(join(root, "playground/rattle_svm.wasm")));
-const out = mkdtempSync(join(tmpdir(), "rattle-svm-"));
+const compiler = await loadCompiler(readFileSync(join(root, "playground/rattlec.wasm")));
+const out = mkdtempSync(join(tmpdir(), "rattlec-"));
 let failed = 0;
 
 // Every file an example may load with `mod`: the examples and lib/.

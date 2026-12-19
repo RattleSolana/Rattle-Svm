@@ -1,16 +1,23 @@
 [package]
-name = "rattle-svm"
+name = "rattlec"
 version = "0.3.0"
 edition = "2021"
+default-run = "rattlec"
 description = "A compiler from Rattle to Solana sBPF v3 programs"
 license = "Apache-2.0"
+repository = "https://github.com/RattleSolana/rattlec"
 
 [lib]
-name = "rattle_svm"
+name = "rattlec"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rattle-svm"
+name = "rattlec"
 path = "src/main.rs"
+
+# The old name, for v0.4.0 only: the same compiler, after a note.
+[[bin]]
+name = "rattle-svm"
+path = "src/alias.rs"
 
 [dependencies]

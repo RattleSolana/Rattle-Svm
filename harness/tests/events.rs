@@ -56,12 +56,12 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 fn disc(name: &str) -> [u8; 8] {
-    rattle_svm::sha256::digest(format!("event:{name}").as_bytes())[..8].try_into().unwrap()
+    rattlec::sha256::digest(format!("event:{name}").as_bytes())[..8].try_into().unwrap()
 }
 
 #[test]
 fn emit_logs_the_event_as_anchor_does() {
-    let elf = rattle_svm::compile(SRC).unwrap_or_else(|e| panic!("{e}"));
+    let elf = rattlec::compile(SRC).unwrap_or_else(|e| panic!("{e}"));
     let mut svm = LiteSVM::new().with_mainnet_features();
     let id = Address::new_unique();
     svm.add_program(id, &elf).unwrap();
@@ -83,7 +83,7 @@ fn emit_logs_the_event_as_anchor_does() {
 
 #[test]
 fn events_are_in_the_idl_and_checked_when_compiled() {
-    let json = rattle_svm::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
     let d = disc("Deposited").map(|b| b.to_string()).join(", ");
     assert!(json.contains(&format!(r#"{{ "name": "Deposited", "discriminator": [{d}], "fields": [{{ "name": "user", "type": "pubkey" }}, {{ "name": "amount", "type": "u64" }}"#)), "{json}");
     for (from, to, want) in [
@@ -95,7 +95,7 @@ fn events_are_in_the_idl_and_checked_when_compiled() {
     ] {
         let src = SRC.replace(from, to);
         assert_ne!(src, SRC);
-        let e = rattle_svm::compile(&src).err().unwrap_or_else(|| panic!("{to} compiled")).to_string();
+        let e = rattlec::compile(&src).err().unwrap_or_else(|| panic!("{to} compiled")).to_string();
         assert!(e.contains(want), "{to}: {e}");
     }
 }
@@ -104,7 +104,7 @@ fn events_are_in_the_idl_and_checked_when_compiled() {
 fn an_event_in_a_module() {
     let root = "use sol::*;\nmod ev;\nfn entrypoint() -> u64 {\n    emit!(ev::Ping { n: 3 });\n    0\n}\n";
     let mut read = |name: &str| name.ends_with("ev.rt").then(|| "#[event]\npub struct Ping { n: u64 }\n".to_string());
-    rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).unwrap_or_else(|e| panic!("{e}"));
+    rattlec::compile_files("main.rt", root, &mut read, rattlec::Options::default()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Audit: a byte field takes bytes of its length, not any address (which
@@ -112,11 +112,11 @@ fn an_event_in_a_module() {
 /// name in two modules would share a discriminator.
 #[test]
 fn event_bytes_have_their_length_and_names_are_unique() {
-    let e = rattle_svm::compile(&SRC.replace("user: a.user.key,", "user: a.user.key.as_ptr(),")).err().expect("an address for a key").to_string();
+    let e = rattlec::compile(&SRC.replace("user: a.user.key,", "user: a.user.key.as_ptr(),")).err().expect("an address for a key").to_string();
     assert!(e.contains("&[u8]"), "{e}");
     // A slice of another length aborts.
     let short = SRC.replace("user: a.user.key,", "user: b\"short\",");
-    let elf = rattle_svm::compile(&short).unwrap_or_else(|e| panic!("{e}"));
+    let elf = rattlec::compile(&short).unwrap_or_else(|e| panic!("{e}"));
     let mut svm = LiteSVM::new().with_mainnet_features();
     let id = Address::new_unique();
     svm.add_program(id, &elf).unwrap();
@@ -128,11 +128,11 @@ fn event_bytes_have_their_length_and_names_are_unique() {
     assert!(e.meta.logs.iter().any(|l| l.contains("`user` must be 32 bytes")), "{:#?}", e.meta.logs);
     let root = "use sol::*;\nmod a;\nmod b;\nfn entrypoint() -> u64 {\n    emit!(a::Ping { n: 3 });\n    emit!(b::Ping { n: 4 });\n    0\n}\n";
     let mut read = |name: &str| (name.ends_with("a.rt") || name.ends_with("b.rt")).then(|| "#[event]\npub struct Ping { n: u64 }\n".to_string());
-    let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("two events named Ping").to_string();
+    let e = rattlec::compile_files("main.rt", root, &mut read, rattlec::Options::default()).err().expect("two events named Ping").to_string();
     assert!(e.contains("are both events named `Ping`"), "{e}");
     // Also when one module's file is named by `#[path]`.
     let root = "use sol::*;\nmod a;\n#[path = \"other/pings.rt\"]\nmod b;\nfn entrypoint() -> u64 {\n    emit!(a::Ping { n: 3 });\n    emit!(b::Ping { n: 4 });\n    0\n}\n";
     let mut read = |name: &str| (name.ends_with("a.rt") || name.ends_with("pings.rt")).then(|| "#[event]\npub struct Ping { n: u64 }\n".to_string());
-    let e = rattle_svm::compile_files("main.rt", root, &mut read, rattle_svm::Options::default()).err().expect("two events named Ping, one by #[path]").to_string();
+    let e = rattlec::compile_files("main.rt", root, &mut read, rattlec::Options::default()).err().expect("two events named Ping, one by #[path]").to_string();
     assert!(e.contains("are both events named `Ping`"), "{e}");
 }

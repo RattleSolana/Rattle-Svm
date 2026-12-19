@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag v<version> builds rattle-svm for Linux (x86_64), macOS
+# Pushing a tag v<version> builds rattlec for Linux (x86_64), macOS
 # (arm64) and Windows (x86_64), and the WebAssembly compiler, and publishes
 # them as a GitHub Release whose notes are that version's CHANGELOG section.
 
@@ -30,14 +30,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked -p rattle-svm --target ${{ matrix.target }}
+      - run: cargo build --release --locked -p rattlec --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
-          name="rattle-svm-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="rattlec-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
-          exe=rattle-svm; [ "${{ matrix.archive }}" = zip ] && exe=rattle-svm.exe
-          cp "target/${{ matrix.target }}/release/$exe" README.md LICENSE CHANGELOG.md "$name/"
+          ext=; [ "${{ matrix.archive }}" = zip ] && ext=.exe
+          # rattle-svm: the old name, for v0.4.0 only.
+          cp "target/${{ matrix.target }}/release/rattlec$ext" "target/${{ matrix.target }}/release/rattle-svm$ext" README.md LICENSE CHANGELOG.md "$name/"
           if [ "${{ matrix.archive }}" = zip ]; then
             7z a "$name.zip" "$name" > /dev/null
           else
@@ -46,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: rattle-svm-*.${{ matrix.archive }}
+          path: rattlec-*.${{ matrix.archive }}
 
   wasm:
     name: Build WebAssembly
@@ -63,14 +64,14 @@ jobs:
       - run: node playground/test.mjs
       - name: Package
         run: |
-          name="rattle-svm-${GITHUB_REF_NAME}-wasm"
+          name="rattlec-${GITHUB_REF_NAME}-wasm"
           mkdir "$name"
-          cp playground/rattle_svm.wasm playground/rattle_svm.js "$name/"
+          cp playground/rattlec.wasm playground/rattlec.js "$name/"
           tar czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@v4
         with:
           name: wasm
-          path: rattle-svm-*-wasm.tar.gz
+          path: rattlec-*-wasm.tar.gz
 
   release:
     name: Publish the release
@@ -90,4 +91,4 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "rattle-svm $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "rattlec $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

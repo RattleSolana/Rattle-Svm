@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "rattle-svm"
+name = "rattlec"
 version = "0.3.0"

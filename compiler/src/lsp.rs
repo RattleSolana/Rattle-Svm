@@ -1,4 +1,4 @@
-//! `rattle-svm lsp`: a language server over standard input and output.
+//! `rattlec lsp`: a language server over standard input and output.
 //!
 //! It speaks a subset of the Language Server Protocol 3.17, as JSON-RPC
 //! messages each after a `Content-Length` header:
@@ -729,7 +729,7 @@ impl Server {
                 list.push(obj(vec![
                     ("range", token_range(&a.sources[0], e.pos)),
                     ("severity", n(1)),
-                    ("source", s("rattle-svm")),
+                    ("source", s("rattlec")),
                     ("message", s(message)),
                 ]));
             }
@@ -741,7 +741,7 @@ impl Server {
                 list.push(obj(vec![
                     ("range", token_range(&a.sources[0], at)),
                     ("severity", n(1)),
-                    ("source", s("rattle-svm")),
+                    ("source", s("rattlec")),
                     ("message", s(format!("{name}:{}:{}: {}", e.pos.line, e.pos.col, e.message))),
                 ]));
             }
@@ -1029,7 +1029,7 @@ impl Server {
                         ("completionProvider", obj(vec![("triggerCharacters", Json::Arr(vec![s("."), s(":"), s("[")]))])),
                     ]),
                 ),
-                ("serverInfo", obj(vec![("name", s("rattle-svm")), ("version", s(env!("CARGO_PKG_VERSION")))])),
+                ("serverInfo", obj(vec![("name", s("rattlec")), ("version", s(env!("CARGO_PKG_VERSION")))])),
             ]))],
             "textDocument/didOpen" => {
                 let text = params.get("textDocument").get("text").str().unwrap_or("").to_string();

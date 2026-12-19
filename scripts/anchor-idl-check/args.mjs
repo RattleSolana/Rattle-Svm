@@ -1,5 +1,5 @@
 // Encodes `everything` (compiler/tests/programs/anchor_args.rt) with
-// Anchor's TypeScript coder from rattle-svm's Anchor IDL, and checks the
+// Anchor's TypeScript coder from rattlec's Anchor IDL, and checks the
 // bytes are those of everything.hex, which the `borsh` crate makes in
 // harness/tests/args.rs and the program decodes. Codama converts the IDL
 // too. See run.sh.

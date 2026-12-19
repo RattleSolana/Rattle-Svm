@@ -1,6 +1,6 @@
 # Roadmap
 
-rattle-svm compiles a subset of Rattle to Solana sBPF v3. This is the order
+rattlec compiles a subset of Rattle to Solana sBPF v3. This is the order
 of work from here. Each step lands with tests, in small commits.
 
 ## Now
@@ -9,7 +9,7 @@ of work from here. Each step lands with tests, in small commits.
    tests, the programs in Solana's VM, and the WebAssembly build's
    byte-for-byte check on every push.
 2. **Language reference.** Done: [`docs/LANGUAGE.md`](docs/LANGUAGE.md)
-   says exactly which part of Rattle rattle-svm compiles, with an example of
+   says exactly which part of Rattle rattlec compiles, with an example of
    each feature; the tests compile every example.
 3. **Differential testing.** Done: a reference interpreter for the syntax
    tree (`compiler/src/interp.rs`), and generated programs that must log the
@@ -37,7 +37,7 @@ of work from here. Each step lands with tests, in small commits.
 8. **Better errors.** Done: the source line with a caret under the column,
    suggestions for misspellings and common mistakes; the same text from the
    command line, the WebAssembly build and the playground.
-9. **Releases.** Done: pushing a tag `v<version>` builds rattle-svm for
+9. **Releases.** Done: pushing a tag `v<version>` builds rattlec for
    Linux, macOS and Windows, and the WebAssembly compiler, and publishes a
    GitHub Release with that version's changelog as notes; 0.1.0 is the
    first.

@@ -4,6 +4,15 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Renamed: rattlec
+- The project, crate, library and binary are now **rattlec** (repository
+  github.com/RattleSolana/rattlec; the old URLs redirect). Release
+  archives are `rattlec-vX-<target>` and the WebAssembly build is
+  `rattlec.wasm` and `rattlec.js`; messages begin `rattlec:`. A
+  `rattle-svm` binary ships alongside for this release: it prints one
+  line on standard error saying the name changed, then works the same,
+  byte for byte (tested). Entries below keep the old name.
+
 ### Language
 - Instruction arguments beyond integers and `bool`, in Borsh's layout:
   `Pubkey`, `[u8; N]`, `&[u8]` (or `Vec<u8>`), `&str`, `Option<T>`,

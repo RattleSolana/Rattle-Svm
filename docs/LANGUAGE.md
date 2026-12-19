@@ -1,6 +1,6 @@
-# The language rattle-svm compiles
+# The language rattlec compiles
 
-rattle-svm compiles a subset of [Rattle](https://github.com/anthropics/rattle)'s
+rattlec compiles a subset of [Rattle](https://github.com/anthropics/rattle)'s
 Rust dialect to Solana sBPF v3. This page says exactly what that subset is.
 Anything not described here is not supported yet.
 
@@ -19,7 +19,7 @@ the compiler.
 - [Builtins](#builtins)
 - [Accounts and instructions](#accounts-and-instructions)
 - [Cross-program calls](#cross-program-calls)
-- [What the prover reads and rattle-svm sets aside](#what-the-prover-reads-and-rattle-svm-sets-aside)
+- [What the prover reads and rattlec sets aside](#what-the-prover-reads-and-rattlec-sets-aside)
 - [Tools](#tools)
 - [Limits](#limits)
 - [What isn't supported yet](#what-isnt-supported-yet)
@@ -205,7 +205,7 @@ use cpi::*;
 
 The command line reads module files from disk. The playground's compiler
 takes them as a map of file names to sources (`compileFiles` in
-[`playground/rattle_svm.js`](../playground/rattle_svm.js)).
+[`playground/rattlec.js`](../playground/rattlec.js)).
 
 ```rust,compile_fail
 // error: `offset` is private to module `math`
@@ -265,7 +265,7 @@ examples/vault.rt:20:21: `fee` returns `u32` but its body gives `u64`
 
 ### Reading a failed program's log
 
-`rattle-svm annotate program.rt [log]` reads a program's log (from the
+`rattlec annotate program.rt [log]` reads a program's log (from the
 file, or standard input) and explains it in terms of the source. After a
 `panicked at` line it shows the source line, a caret and the function;
 after `custom program error: 0x..` the error's name (an `#[error]`
@@ -354,7 +354,7 @@ directly. sBPF v3 has no signed division, so `/` and `%` divide the
 magnitudes and fix the sign.
 
 A `u128` supports every integer operator, comparison, cast and method, with
-the same checks. sBPF has 64-bit registers only, so rattle-svm adds, subtracts,
+the same checks. sBPF has 64-bit registers only, so rattlec adds, subtracts,
 compares and shifts the two words inline, and multiplies and divides with
 small helper functions it adds to a program that needs them: multiplication
 from 32-bit partial products, and division by Knuth's algorithm D on 32-bit
@@ -629,7 +629,7 @@ fn entrypoint() -> u64 {
 ```
 
 - `S::at(address)` is a `&mut S` over the bytes at `address`, and
-  `S::SIZE` is the struct's size in bytes. rattle-svm provides both for every
+  `S::SIZE` is the struct's size in bytes. rattlec provides both for every
   struct; in Rust they'd be a small `impl` with an `unsafe` cast. Nothing
   checks that the bytes are there: check an account's `data_len` against
   `S::SIZE` first. The VM refuses a load or store outside memory the
@@ -678,7 +678,7 @@ the largest alignment. A field's alignment is its size, at most 8 (so a
 `u128` aligns to 8, as on sBPF); a `bool` aligns to 1, and an array as its
 element.
 `#[repr(C, packed)]` leaves no padding. Without a `repr` attribute
-rattle-svm uses the `#[repr(C)]` layout; write it, since Rust would
+rattlec uses the `#[repr(C)]` layout; write it, since Rust would
 otherwise be free to reorder the fields. Solana's own account header has
 exactly this layout, as [`examples/counter.rt`](../examples/counter.rt)
 shows.
@@ -1494,9 +1494,9 @@ provides:
 at a program address; [`examples/token.rt`](../examples/token.rt) creates an
 SPL token mint and mints and transfers tokens.
 
-## What the prover reads and rattle-svm sets aside
+## What the prover reads and rattlec sets aside
 
-rattle-svm reads the same file that Rattle's prover reads. It accepts and
+rattlec reads the same file that Rattle's prover reads. It accepts and
 ignores what only the prover needs:
 
 - inner attributes, such as `#![dialect(Rust)]` and `#![targets("x86_64-linux")]`;
@@ -1526,22 +1526,22 @@ fn entrypoint() -> u64 {
 }
 ```
 
-rattle-svm doesn't check these clauses: they say what the prover would
-check, and a program compiled by rattle-svm alone has only its tests behind
+rattlec doesn't check these clauses: they say what the prover would
+check, and a program compiled by rattlec alone has only its tests behind
 it.
 
 ## Tools
 
 ### Formatting
 
-`rattle-svm fmt file.rt ..` rewrites each file in one layout: four spaces
+`rattlec fmt file.rt ..` rewrites each file in one layout: four spaces
 of indentation for each bracket still open (and four more for a line that
 continues an expression, or a contract clause), one space around binary
 operators and after commas and colons, none inside brackets, `Name<T>`
 and `sol::{a, b}` tight, at most one blank line in a row. It keeps every
 token, comment and line break where it was, so it never changes what a
 program means or the bytes it compiles to, and formatting twice gives
-what formatting once does. `rattle-svm fmt --check file.rt ..` changes
+what formatting once does. `rattlec fmt --check file.rt ..` changes
 nothing: it lists the files that aren't formatted and fails if any
 aren't, for CI.
 
@@ -1554,7 +1554,7 @@ x                                     x
 
 ### Profiling
 
-`rattle-svm profile program.rt trace.regs [--cu N] [--top N] [--asm]` shows where
+`rattlec profile program.rt trace.regs [--cu N] [--top N] [--asm]` shows where
 a run spent its compute units, by source line: the costliest lines, each
 function's own units, and the program's files with the units of every
 line beside it. The trace is the register trace Solana's VM records when
@@ -1587,12 +1587,12 @@ Top 10 lines
       22   4.1%  amm.rt:69              let fee = amount_in / 1000 * FEE_PER_THOUSAND + (amount_in % 1000) * FEE_PER_THOUSAND / 1000;
 ```
 
-`rattle-svm build --emit-asm` lists each instruction with the source line
+`rattlec build --emit-asm` lists each instruction with the source line
 and column it was compiled from.
 
 ### A language server
 
-`rattle-svm lsp` is a language server on standard input and output (the
+`rattlec lsp` is a language server on standard input and output (the
 Language Server Protocol 3.17, the parts an editor needs most), for
 editors to start. It keeps each open file's text, whole, and offers:
 

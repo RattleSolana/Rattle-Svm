@@ -1,4 +1,4 @@
-//! Differential testing: random programs, run both in rattle-svm's reference
+//! Differential testing: random programs, run both in rattlec's reference
 //! interpreter and, compiled, in Solana's VM. Both must log the same lines
 //! and end the same way (the same return code, or both aborting).
 //!
@@ -21,7 +21,7 @@
 use std::fmt::Write as _;
 
 use litesvm::LiteSVM;
-use rattle_svm::interp::{self, Stop};
+use rattlec::interp::{self, Stop};
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
@@ -1632,11 +1632,11 @@ enum Ending {
 }
 
 fn check(src: &str) -> Verdict {
-    let program = match rattle_svm::compile(src) {
+    let program = match rattlec::compile(src) {
         Ok(p) => p,
         Err(e) => return Verdict::Differ(format!("doesn't compile: {e}")),
     };
-    let ast = rattle_svm::parse_program(src).unwrap();
+    let ast = rattlec::parse_program(src).unwrap();
     // The input of a call with no accounts and no instruction data.
     let mut input = vec![0u8; 16];
     input.extend_from_slice(&PROGRAM_ID);
@@ -1830,7 +1830,7 @@ fn compiled_programs_agree_with_the_interpreter() {
 fn one_file() {
     let Ok(path) = std::env::var("RATTLE_DIFF_FILE") else { return };
     let src = std::fs::read_to_string(&path).unwrap();
-    if let Ok(program) = rattle_svm::compile(&src) {
+    if let Ok(program) = rattlec::compile(&src) {
         for line in run_vm(&program).logs {
             println!("  {line}");
         }

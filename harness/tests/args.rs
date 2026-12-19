@@ -239,7 +239,7 @@ fn borsh_and_the_idl_agree() {
     assert!(matches!(end, Ending::Success), "{end:?} {logs:?}");
     assert_eq!(logs, ["0x1, 0x4, 0x2, 0x6, 0x5", "0x1e, 0x10000000000, 0x1, 0x2, 0x14", "0x4, 0x1, 0x9, 0x0, 0x0", "héllo"]);
     // The IDL, both formats, describes them.
-    let own = rattle_svm::idl_files("p.rt", &src, &mut |_| None, "p").unwrap();
+    let own = rattlec::idl_files("p.rt", &src, &mut |_| None, "p").unwrap();
     for t in [r#""type": "pubkey""#, r#"{ "bytes": 4 }"#, r#""type": "bytes""#, r#""type": "string""#, r#"{ "option": "u64" }"#, r#"{ "defined": "Params" }"#, r#"{ "vec": { "defined": "Leg" } }"#, r#"{ "vec": "pubkey" }"#] {
         assert!(own.contains(t), "{t}: {own}");
     }

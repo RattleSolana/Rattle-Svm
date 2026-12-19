@@ -1,4 +1,4 @@
-//! The syntax tree of the Rattle subset that rattle-svm compiles.
+//! The syntax tree of the Rattle subset that rattlec compiles.
 
 use crate::error::Pos;
 

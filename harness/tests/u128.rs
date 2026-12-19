@@ -98,7 +98,7 @@ fn case(a: u128, b: u128, s: u32) -> Vec<u8> {
 
 #[test]
 fn u128_arithmetic_matches_rust() {
-    let program = rattle_svm::compile(PROGRAM).unwrap();
+    let program = rattlec::compile(PROGRAM).unwrap();
     let mut svm = LiteSVM::new().with_mainnet_features();
     let id = Address::new_unique();
     svm.add_program(id, &program).unwrap();
@@ -139,7 +139,7 @@ fn u128_arithmetic_matches_rust() {
 fn u128_overflow_and_division_by_zero_panic() {
     let go = |body: &str| {
         let src = format!("use sol::*;\nfn entrypoint() -> u64 {{\n{body}\n0\n}}");
-        let program = rattle_svm::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+        let program = rattlec::compile(&src).unwrap_or_else(|e| panic!("{e}"));
         let mut svm = LiteSVM::new().with_mainnet_features();
         let id = Address::new_unique();
         svm.add_program(id, &program).unwrap();

@@ -2,7 +2,7 @@
 
 The same three programs, written four ways, measured in Solana's VM:
 
-* **Rattle**, compiled by rattle-svm: [`examples/hello.rt`](../examples/hello.rt),
+* **Rattle**, compiled by rattlec: [`examples/hello.rt`](../examples/hello.rt),
   [`counter.rt`](../examples/counter.rt), [`amm.rt`](../examples/amm.rt).
 * **Anchor** 1.2.2, written the Anchor way: typed accounts with
   discriminators, one instruction per action, Anchor errors.
@@ -15,15 +15,15 @@ The same three programs, written four ways, measured in Solana's VM:
 
 | Program | Implementation | Size (bytes) | Compute units | Deploy rent (SOL) |
 |---|---|---:|---:|---:|
-| hello | Rattle (rattle-svm) | 736 | 105 | 0.00234 |
+| hello | Rattle (rattlec) | 736 | 105 | 0.00234 |
 | hello | Anchor | 50088 | 288 | 0.12942 |
 | hello | Rust (solana-program) | 10552 | 154 | 0.02762 |
 | hello | Rust (pinocchio, no_std) | 3456 | 107 | 0.00934 |
-| counter (increment) | Rattle (rattle-svm) | 2256 | 254 | 0.00625 |
+| counter (increment) | Rattle (rattlec) | 2256 | 254 | 0.00625 |
 | counter (increment) | Anchor | 83568 | 1510 | 0.21563 |
 | counter (increment) | Rust (solana-program) | 11000 | 607 | 0.02877 |
 | counter (increment) | Rust (pinocchio, no_std) | 4832 | 256 | 0.01289 |
-| AMM (swap, mean of 100) | Rattle (rattle-svm) | 7992 | 545 | 0.02102 |
+| AMM (swap, mean of 100) | Rattle (rattlec) | 7992 | 545 | 0.02102 |
 | AMM (swap, mean of 100) | Anchor | 102616 | 2100 | 0.26468 |
 | AMM (swap, mean of 100) | Rust (solana-program) | 19344 | 1111 | 0.05026 |
 | AMM (swap, mean of 100) | Rust (pinocchio, no_std) | 12104 | 743 | 0.03161 |
@@ -47,7 +47,7 @@ each side, and a large share of these small programs, so here are the
 units without them (`log_syscall_cu` and `cu_without_log_syscalls` in
 [`results.json`](results.json): the runner prices each call's
 `Program log:` lines as the VM does, the larger of 100 and the message's
-length for a message and 100 for a line of numbers; `rattle-svm profile`
+length for a message and 100 for a line of numbers; `rattlec profile`
 shows the same 200 units in syscalls for a Rattle swap):
 
 | Program | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
@@ -71,7 +71,7 @@ larger: the swap is 0.64 of pinocchio's units instead of 0.73.
 * **Compute, on arithmetic.** An AMM swap costs 545 units: less than
   minimal Rust (743), half of solana-program Rust (1,111) and a quarter of
   Anchor (2,100). Rattle's dearest swap (560) costs less than minimal Rust's
-  cheapest (672). It needs a 128-bit multiply and divide, which rattle-svm
+  cheapest (672). It needs a 128-bit multiply and divide, which rattlec
   compiles from its `u128` type (32-bit partial products, and Knuth's long
   division on 32-bit digits), and its optimizer keeps the hot values in
   registers.
@@ -90,7 +90,7 @@ larger: the swap is 0.64 of pinocchio's units instead of 0.73.
   `overflow-checks = true` too; pinocchio's counter finds its account with
   unchecked pointer offsets.
 * These are three small programs. A program that needs more than r6..r9 for
-  its hot values, or that rattle-svm's simple code generator handles badly,
+  its hot values, or that rattlec's simple code generator handles badly,
   can still cost more than hand-written Rust.
 
 ### History
@@ -162,7 +162,7 @@ numbers and state are compared.
   because Rattle checks all arithmetic; Anchor's own templates enable them too.
 * Programs run in [litesvm](https://github.com/LiteSVM/litesvm) 0.18.4
   with mainnet's feature set; compute units come from transaction metadata.
-* Rattle programs are compiled by rattle-svm at commit `7c78953`.
+* Rattle programs are compiled by rattlec at commit `7c78953`.
 
 To reproduce:
 
@@ -179,7 +179,7 @@ platform tools v1.57, Rust 1.98.1 (rustup installs it from
 
 * These are three small programs. Real programs differ; treat the ratios as
   indicative, not general.
-* rattle-svm is young and does no optimization; the Rust numbers come from
+* rattlec is young and does no optimization; the Rust numbers come from
   LLVM at full optimization with link-time optimization. The comparison is
   as of today's compiler.
 * The Anchor versions do more than the others: they check account

@@ -99,7 +99,7 @@ struct T {
 }
 
 fn setup() -> T {
-    let elf = rattle_svm::compile(SRC).unwrap_or_else(|e| panic!("{e}"));
+    let elf = rattlec::compile(SRC).unwrap_or_else(|e| panic!("{e}"));
     let mut svm = LiteSVM::new().with_mainnet_features();
     let id = Address::new_unique();
     svm.add_program(id, &elf).unwrap();
@@ -137,7 +137,7 @@ fn check_created(t: &T, at: &Address, len: usize, amount: u64) {
     assert_eq!(acc.owner, t.id);
     assert_eq!(acc.data.len(), len);
     assert!(acc.lamports >= t.svm.minimum_balance_for_rent_exemption(len));
-    assert_eq!(u64::from_le_bytes(acc.data[..8].try_into().unwrap()), rattle_svm::accounts::discriminator("Vault"));
+    assert_eq!(u64::from_le_bytes(acc.data[..8].try_into().unwrap()), rattlec::accounts::discriminator("Vault"));
     assert_eq!(u64::from_le_bytes(acc.data[8..16].try_into().unwrap()), amount);
     assert!(acc.data[16..].iter().all(|b| *b == 0));
 }
@@ -222,18 +222,18 @@ fn init_with_a_payer_is_checked_when_compiled() {
         )
     };
     let system = "#[address(\"11111111111111111111111111111111\")]\n    system: Account,";
-    let e = rattle_svm::compile(&base("#[signer]", system)).err().expect("payer read-only").to_string();
+    let e = rattlec::compile(&base("#[signer]", system)).err().expect("payer read-only").to_string();
     assert!(e.contains("its payer `p` must be another account, `#[signer]` and `#[writable]`"), "{e}");
-    let e = rattle_svm::compile(&base("#[signer]\n    #[writable]", "")).err().expect("no system program").to_string();
+    let e = rattlec::compile(&base("#[signer]\n    #[writable]", "")).err().expect("no system program").to_string();
     assert!(e.contains("which `S` must list"), "{e}");
-    rattle_svm::compile(&base("#[signer]\n    #[writable]", system)).unwrap_or_else(|e| panic!("{e}"));
-    let e = rattle_svm::compile(&base("#[signer]\n    #[writable]", system).replace("#[init(payer = p)]", "#[init(space = 8)]")).err().expect("no payer").to_string();
+    rattlec::compile(&base("#[signer]\n    #[writable]", system)).unwrap_or_else(|e| panic!("{e}"));
+    let e = rattlec::compile(&base("#[signer]\n    #[writable]", system).replace("#[init(payer = p)]", "#[init(space = 8)]")).err().expect("no payer").to_string();
     assert!(e.contains("it needs `payer = account`"), "{e}");
 }
 
 #[test]
 fn the_idl_says_who_pays_and_how_much() {
-    let json = rattle_svm::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#""name": "vault", "signer": false, "writable": true, "owner": "program", "data": "Vault", "init": true, "payer": "payer""#), "{json}");
     assert!(json.contains(r#""init": true, "payer": "payer", "space": 200"#), "{json}");
     assert!(json.contains(r#""code": 2015, "name": "AccountInUse""#), "{json}");
@@ -304,17 +304,17 @@ fn close_is_checked_when_compiled() {
             "use sol::*;\n#[repr(C)]\nstruct V {{ x: u64 }}\n#[accounts]\nstruct S {{\n    #[signer]\n    {dest}\n    p: Account,\n    #[writable]\n    {close}\n    v: Account<V>,\n}}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n"
         )
     };
-    rattle_svm::compile(&src("#[close(to = p)]", "#[writable]")).unwrap_or_else(|e| panic!("{e}"));
+    rattlec::compile(&src("#[close(to = p)]", "#[writable]")).unwrap_or_else(|e| panic!("{e}"));
     for (close, dest, want) in [
         ("#[close(to = v)]", "#[writable]", "isn't `#[init]`, its lamports going to another"),
         ("#[close(to = p)]", "", "isn't `#[init]`, its lamports going to another"),
         ("#[close(to = q)]", "#[writable]", "names `q`, which isn't one of its accounts"),
         ("#[close(p)]", "#[writable]", "`#[close(..)]` takes `to = account`"),
     ] {
-        let e = rattle_svm::compile(&src(close, dest)).err().unwrap_or_else(|| panic!("{close} compiled")).to_string();
+        let e = rattlec::compile(&src(close, dest)).err().unwrap_or_else(|| panic!("{close} compiled")).to_string();
         assert!(e.contains(want), "{close}: {e}");
     }
-    let json = rattle_svm::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
+    let json = rattlec::idl_files("p.rt", SRC, &mut |_| None, "p").unwrap();
     assert!(json.contains(r#""close": "payer""#), "{json}");
 }
 
@@ -328,7 +328,7 @@ fn init_with_a_payer_keeps_its_address_check() {
         "#[init(payer = payer, space = 200)]\n    #[signer]\n    #[writable]\n    #[address(\"So11111111111111111111111111111111111111112\")]\n    fresh: Account<Vault>,",
     );
     assert_ne!(src, SRC);
-    let elf = rattle_svm::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+    let elf = rattlec::compile(&src).unwrap_or_else(|e| panic!("{e}"));
     let mut t = setup();
     t.svm.add_program(t.id, &elf).unwrap();
     let rogue = Keypair::new();
@@ -336,7 +336,7 @@ fn init_with_a_payer_keeps_its_address_check() {
     let e = send(&mut t, metas, [vec![1u8], 5u64.to_le_bytes().to_vec()].concat(), &[&rogue]).unwrap_err();
     assert!(e.contains("Custom(2006)"), "{e}");
     assert!(t.svm.get_account(&rogue.pubkey()).is_none_or(|a| a.data.is_empty()));
-    let e = rattle_svm::compile(&SRC.replace("#[init(payer = payer)]\n    #[writable]", "#[init(payer = payer)]\n    #[owner(program)]\n    #[writable]")).err().expect("owner with a payer").to_string();
+    let e = rattlec::compile(&SRC.replace("#[init(payer = payer)]\n    #[writable]", "#[init(payer = payer)]\n    #[owner(program)]\n    #[writable]")).err().expect("owner with a payer").to_string();
     assert!(e.contains("`#[owner(..)]` can't go with `#[init(payer = ..)]`"), "{e}");
 }
 
@@ -345,7 +345,7 @@ fn init_with_a_payer_keeps_its_address_check() {
 #[test]
 fn a_close_target_is_not_closed_itself() {
     let src = "use sol::*;\n#[repr(C)]\nstruct V { x: u64 }\n#[accounts]\nstruct S {\n    #[signer]\n    #[writable]\n    p: Account,\n    #[writable]\n    #[close(to = b)]\n    a: Account<V>,\n    #[writable]\n    #[close(to = p)]\n    b: Account<V>,\n}\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
-    let e = rattle_svm::compile(src).err().expect("a chained close").to_string();
+    let e = rattlec::compile(src).err().expect("a chained close").to_string();
     assert!(e.contains("`a`: its lamports go to `b`, which is closed too"), "{e}");
 }
 
@@ -360,14 +360,14 @@ fn space_is_known_when_compiled() {
         ("8", "`fresh`: `space` is 8, not from 48 to 10240"),
         ("20000", "`fresh`: `space` is 20000, not from 48 to 10240"),
     ] {
-        let e = rattle_svm::compile(&base(space)).err().unwrap_or_else(|| panic!("{space} compiled")).to_string();
+        let e = rattlec::compile(&base(space)).err().unwrap_or_else(|| panic!("{space} compiled")).to_string();
         assert!(e.contains(want), "{space}: {e}");
     }
     let src = format!("const EXTRA: u64 = 10;\n{}", base("8 + Vault::SIZE * 2 + EXTRA"));
-    let json = rattle_svm::idl_files("p.rt", &src, &mut |_| None, "p").unwrap_or_else(|e| panic!("{e}"));
+    let json = rattlec::idl_files("p.rt", &src, &mut |_| None, "p").unwrap_or_else(|e| panic!("{e}"));
     assert!(json.contains(r#""payer": "payer", "space": 98"#), "{json}");
     assert!(json.contains(r#""init": true, "payer": "payer", "space": 48"#), "{json}");
     let big = SRC.replace("struct Vault {\n    amount: u64,", "struct Vault {\n    pad: [u8; 10240],\n    amount: u64,");
-    let e = rattle_svm::compile(&big).err().expect("a type too big to create").to_string();
+    let e = rattlec::compile(&big).err().expect("a type too big to create").to_string();
     assert!(e.contains("`space` is 10288, not from 10288 to 10240"), "{e}");
 }

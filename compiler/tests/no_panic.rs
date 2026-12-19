@@ -74,7 +74,7 @@ fn broken_programs_give_errors_not_panics() {
         for _ in 0..per {
             let input = mutate(&src, &mut rng);
             let result = panic::catch_unwind(|| {
-                if let Err(e) = rattle_svm::compile(&input) {
+                if let Err(e) = rattlec::compile(&input) {
                     let _ = e.render();
                 }
             });

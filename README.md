@@ -1,9 +1,10 @@
 # rattlec
 
 > **Renamed.** This project was called *rattle-svm* (repository `Rattle-Svm`). It is a
-> compiler, not a virtual machine, so it is now **rattlec**. Releases up to v0.3.0
-> ship the binary as `rattle-svm`; from v0.4.0 it is `rattlec`, with `rattle-svm`
-> kept as an alias for one release. The old repository URLs redirect here.
+> compiler, not a virtual machine, so it is now **rattlec**: the crate, the binary
+> and the release archives. Releases up to v0.3.0 ship the binary as `rattle-svm`;
+> from v0.4.0 it is `rattlec`, and v0.4.0 still ships a `rattle-svm` that says so on
+> standard error and otherwise works the same. The old repository URLs redirect here.
 
 A compiler from [Rattle](https://github.com/anthropics/rattle) straight to
 **Solana sBPF v3**: the program format Solana mainnet deploys today. No rustc,
@@ -14,7 +15,7 @@ compiler, are on the [releases page](https://github.com/RattleSolana/rattlec/rel
 
 ```console
 $ cargo run -- build examples/unlock.rt -o unlock.so
-rattle-svm: wrote unlock.so (47 instructions, 1200 bytes)
+rattlec: wrote unlock.so (47 instructions, 1200 bytes)
 ```
 
 ## Live on devnet
@@ -163,9 +164,9 @@ How it fits together:
 * [`compiler/src/wasm.rs`](compiler/src/wasm.rs): the compiler's interface as
   WebAssembly, plain C-ABI functions over linear memory, with no bindings
   generator.
-* [`scripts/build-wasm.sh`](scripts/build-wasm.sh): builds `playground/rattle_svm.wasm`
+* [`scripts/build-wasm.sh`](scripts/build-wasm.sh): builds `playground/rattlec.wasm`
   (about 210 KB; 90 KB gzipped), built for size and run through wasm-opt.
-* [`playground/rattle_svm.js`](playground/rattle_svm.js): loads it and
+* [`playground/rattlec.js`](playground/rattlec.js): loads it and
   compiles from JavaScript, in a browser or in Node.
 * [`playground/deploy.js`](playground/deploy.js) and [`verify.js`](playground/verify.js):
   deploys with the upgradeable loader; fetches and compares deployed bytes.

@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// Cross-program invocation helpers for rattle-svm programs.
+// Cross-program invocation helpers for rattlec programs.
 //
 // A module: import it with
 //
