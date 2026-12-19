@@ -92,3 +92,28 @@ fn a_program_without_instructions_has_an_empty_one() {
     assert_eq!(v.get("instructions").text(), "[]");
     assert_eq!(v.get("types").text(), "[]");
 }
+
+/// Every kind of instruction argument, as the spec's types: what Anchor's
+/// coder encodes from them is checked against the `borsh` crate's bytes by
+/// scripts/anchor-idl-check and harness/tests/args.rs.
+#[test]
+fn argument_types() {
+    let src = include_str!("programs/anchor_args.rt");
+    let text = rattle_svm::anchor_idl_files("p.rt", src, &mut |_| None, "p", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin").unwrap();
+    Json::parse(&text).expect("JSON");
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    for want in [
+        r#"{"name":"owner","type":"pubkey"}"#,
+        r#"{"name":"seed","type":{"array":["u8",4]}}"#,
+        r#"{"name":"memo","type":"bytes"}"#,
+        r#"{"name":"name","type":"string"}"#,
+        r#"{"name":"x","type":{"option":"u64"}}"#,
+        r#"{"name":"p","type":{"defined":{"name":"Params"}}}"#,
+        r#"{"name":"legs","type":{"vec":{"defined":{"name":"Leg"}}}}"#,
+        r#"{"name":"keys","type":{"vec":"pubkey"}}"#,
+        r#"{"name":"flag","type":{"option":"bool"}}"#,
+        r#"{"name":"Params","type":{"kind":"struct","fields":[{"name":"fee","type":"u16"},{"name":"amount","type":"u64"},{"name":"open","type":"bool"},{"name":"tag","type":{"array":["u8",3]}}]}}"#,
+    ] {
+        assert!(compact.contains(want), "{want}\n{text}");
+    }
+}

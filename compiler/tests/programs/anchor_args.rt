@@ -1,0 +1,28 @@
+use sol::*;
+
+#[accounts]
+struct Nothing {}
+
+#[repr(C)]
+struct Params {
+    fee: u16,
+    amount: u64,
+    open: bool,
+    tag: [u8; 3],
+}
+
+#[repr(C, packed)]
+struct Leg {
+    price: u64,
+    side: bool,
+}
+
+/// Every kind of argument, in Borsh's layout.
+#[instruction(5)]
+fn everything(a: &Nothing, owner: Pubkey, seed: [u8; 4], memo: &[u8], name: &str, x: Option<u64>, p: &Params, legs: Vec<Leg>, keys: Vec<Pubkey>, flag: Option<bool>) -> u64 {
+    log_u64(owner[0] as u64, seed[3] as u64, memo.len(), name.len(), x.unwrap());
+    log_u64(p.fee as u64, p.amount, p.open as u64, legs.len(), legs[1].price);
+    log_u64(keys[0][0] as u64, flag.is_none() as u64, p.tag[2] as u64, 0, 0);
+    log(name);
+    0
+}

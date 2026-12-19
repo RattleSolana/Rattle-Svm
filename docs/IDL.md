@@ -36,12 +36,15 @@ address)`. Without `--address` the system program's address stands in.
 | `Account<T>` data | an entry in `accounts` (name and 8-byte discriminator, the same as Anchor's) and a type `T` with `"serialization": "bytemuck"` and `"repr": {"kind": "c"}`, whose fields include the padding `#[repr(C)]` adds as `_paddingN` byte arrays, so reading the fields in order finds each at its offset |
 | `#[event]` | an entry in `events` (Anchor's discriminator) and a plain struct type: `emit!` logs the fields packed, as Anchor does |
 | `#[error]` enums and the generated checks' codes | `errors`, with each `msg` |
+| instruction arguments | `pubkey`, `{"array": ["u8", N]}`, `bytes`, `string`, `{"option": T}`, `{"vec": T}`, and a struct argument as `{"defined": {"name": S}}` with a Borsh struct type `S` |
 
 What Anchor's format has no place for (owner checks, `#[token]` and
 `#[mint]`, `#[init]`, `#[close]`, `#[realloc]`, `#[constraint]`) is only
 in rattle-svm's own IDL. [`scripts/anchor-idl-check`](../scripts/anchor-idl-check)
 runs Codama and Anchor's coder on the IDL of a test program, and checks
-an instruction's data, an account and an event against rattle-svm's bytes.
+an instruction's data, an account and an event against rattle-svm's bytes,
+and encodes an instruction with every kind of argument with Anchor's coder,
+which must give the bytes the `borsh` crate gives (`harness/tests/args.rs`).
 
 ## Shape
 
@@ -80,9 +83,13 @@ an instruction's data, an account and an event against rattle-svm's bytes.
   "errors": [
     { "code": 6000, "name": "Slippage", "msg": "The swap would pay out less than the minimum asked for." }
   ],
+  "types": [],
   "encoding": {
-    "instruction": "discriminator as 1 byte, then each argument in order, little-endian, packed with no padding",
-    "bool": "1 byte, 0 or 1"
+    "instruction": "discriminator as 1 byte, then each argument in order as Borsh encodes it: integers little-endian, packed with no padding",
+    "bool": "1 byte, 0 or 1",
+    "bytes": "a u32 length, then the bytes; a string's must be UTF-8",
+    "option": "1 byte, 0 (None) or 1 (Some, then the value)",
+    "vec": "a u32 count, then the elements"
   }
 }
 ```
@@ -96,7 +103,7 @@ an instruction's data, an account and an event against rattle-svm's bytes.
 | `name` | The handler function's name. |
 | `discriminator` | 0 to 255: the first byte of the instruction data. |
 | `accounts` | In the order the transaction must pass them. More may follow; the program ignores them. |
-| `args` | In order, after the discriminator byte. The data's length must be exactly 1 plus the sum of their sizes. |
+| `args` | In order, after the discriminator byte, as Borsh encodes them. The data must end exactly where the last one does. |
 
 ### `instructions[].accounts[]`
 
@@ -130,6 +137,28 @@ enum element is `"u64"`), and a reference to a struct as
 `{ "ref": "Name" }`. A field or argument declared `Pubkey` is `"pubkey"`: 32
 bytes that are an address, which a client shows in base58. Sizes: 1, 2, 4, 8, 16, 1 bytes; `bytes` N; `array` N
 times the element's; `ref` 8; `pubkey` 32.
+
+An argument can also be (the arguments only):
+
+| Type | Declared | Encoded |
+|---|---|---|
+| `{ "bytes": N }` | `[u8; N]` | N bytes |
+| `"bytes"` | `&[u8]`, `Vec<u8>` | a u32 length, then the bytes |
+| `"string"` | `&str` | a u32 length, then the bytes, which must be UTF-8 |
+| `{ "option": T }` | `Option<T>` | 1 byte, 0 (`None`) or 1 (`Some`), then a `T` when 1 |
+| `{ "vec": T }` | `Vec<T>` | a u32 count, then the elements |
+| `{ "defined": "Name" }` | `&Name`, a struct in `types` | its fields in order, packed with no padding |
+
+The program refuses (code 101, with a log saying why) data that is too
+short or too long for its arguments, a `bool` or an `Option`'s first byte
+other than 0 or 1, and a string that isn't UTF-8.
+
+### `types[]`
+
+The structs that arguments name with `defined`: `{ "name": "Params",
+"fields": [{ "name": "fee", "type": "u16" }, ..] }`, each field's type as
+above. The Anchor-format IDL lists them in its `types` too, as Borsh
+structs, so Anchor's and Codama's clients encode them.
 
 ### `accounts[]`
 

@@ -147,7 +147,7 @@ fn the_generated_checks_refuse_what_they_should() {
             ("initializing the pool again", init_accounts(&s), data(0, 5, 5), 2014, "account `pool` (1): already initialized"),
             ("the same account twice", vec![AccountMeta::new(user, true), AccountMeta::new(user, true)], data(1, 1000, 0), 2001, "account `pool` (1): passed twice"),
             ("an unknown instruction", usual(&s), data(9, 1000, 0), 100, "unknown instruction"),
-            ("too little data", usual(&s), vec![1, 2, 3], 101, "swap_x: the instruction data must be 17 bytes"),
+            ("too little data", usual(&s), vec![1, 2, 3], 101, "swap_x: the instruction data is too short"),
             ("no data", usual(&s), vec![], 101, "no instruction: the data is empty"),
         ];
         for (what, accounts, d, code, log) in cases {
@@ -651,6 +651,47 @@ fn make(a: &Make, seed: u64, taker: Pubkey, amount: u64) -> u64 {
     assert!(e.contains("use `args.seed`, which this instruction doesn't take"), "{e}");
 }
 
+/// Seeds from a `&str` and a `[u8; N]` argument: their bytes, without
+/// Borsh's length prefix, as `find_program_address` takes them.
+#[test]
+fn seeds_from_string_and_byte_arguments() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Profile { amount: u64 }
+#[accounts]
+struct Make {
+    #[signer] user: Account,
+    #[seeds("profile", user, args.name, args.salt)] #[writable] profile: Account<Profile>,
+}
+#[instruction(0)]
+fn make(a: &Make, name: &str, salt: [u8; 4], amount: u64) -> u64 {
+    a.profile.amount = amount;
+    0
+}
+"#;
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let user = s.user.pubkey();
+    let (k, _) = Address::find_program_address(&[b"profile", user.as_ref(), b"alice", &[1, 2, 3, 4]], &s.id);
+    let (other, _) = Address::find_program_address(&[b"profile", user.as_ref(), b"alicf", &[1, 2, 3, 4]], &s.id);
+    for x in [k, other] {
+        let mut data = vec![0u8; 16];
+        data[..8].copy_from_slice(&rattle_svm::accounts::discriminator("Profile").to_le_bytes());
+        s.svm.set_account(x, Account { lamports: 1_000_000_000, data, owner: s.id, executable: false, rent_epoch: 0 }).unwrap();
+    }
+    let data = [vec![0u8], 5u32.to_le_bytes().to_vec(), b"alice".to_vec(), vec![1, 2, 3, 4], 9u64.to_le_bytes().to_vec()].concat();
+    let metas = |x: Address| vec![AccountMeta::new(user, true), AccountMeta::new(x, false)];
+    let e = send(&mut s, metas(other), data.clone()).unwrap_err().0;
+    assert!(e.contains("Custom(2008)"), "{e}");
+    send(&mut s, metas(k), data).unwrap_or_else(|(e, l)| panic!("{e} {l:#?}"));
+    assert_eq!(s.svm.get_account(&k).unwrap().data[8], 9);
+    // An `Option` can't be a seed.
+    let bad = src.replace("name: &str", "name: Option<u64>");
+    let e = rattle_svm::compile(&bad).err().expect("an Option seed").to_string();
+    assert!(e.contains("which can't be a seed"), "{e}");
+}
+
 /// Signed instruction arguments: little-endian two's complement, in the IDL
 /// as `i8` .. `i128`.
 #[test]
@@ -923,4 +964,30 @@ fn loading_has_one_way_in() {
     let nested = "use sol::*;\n#[accounts]\nstruct T { #[signer] user: Account }\n#[accounts]\nstruct S { #[signer] user: Account, #[writable] h: Account<T> }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
     let e = rattle_svm::compile(nested).err().expect("an #[accounts] struct as data").to_string();
     assert!(e.contains("holds an `#[accounts]` struct"), "{e}");
+}
+
+/// A stable interface for libraries (LANGUAGE.md, "For libraries"): the
+/// walk table's address, that its second word is set before any handler
+/// runs and is 0 in a program without generated loading, and that the walk
+/// writes each account's starting data length at its header + 4.
+#[test]
+fn the_walk_is_a_stable_interface() {
+    assert_eq!(rattle_svm::accounts::WALK_TABLE, 0x3_0000_7df0);
+    let src = r#"use sol::*;
+#[accounts]
+struct A { #[signer] user: Account, data: Account }
+#[instruction(0)]
+fn f(a: &A) -> u64 {
+    if walk_table() != 0x3_0000_7df0 { return 1; }
+    if !generated_loading() || load_u64(0x3_0000_7df8) == 0 { return 2; }
+    let header = load_u64(walk_table() + 16 + 8);
+    if load_u32(header + 4) != 40 || load_u64(header + 80) != 40 { return 3; }
+    if a.data.data_len != 40 { return 4; }
+    0
+}
+"#;
+    let other = (Address::new_unique(), owned(vec![0; 40], "11111111111111111111111111111111"), false);
+    assert_eq!(run_with(src, &[other.clone()]), 0);
+    let plain = "use sol::*;\nfn entrypoint(input: u64) -> u64 {\n    if generated_loading() { 5 } else { walk_table() - 0x3_0000_7df0 }\n}\n";
+    assert_eq!(run_with(plain, &[other]), 0);
 }

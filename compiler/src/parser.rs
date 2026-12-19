@@ -50,7 +50,8 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
         if !p.top_helpers {
             src.push_str(&accounts::helpers(false));
         }
-        src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors)?);
+        let structs: Vec<StructDef> = items.iter().filter_map(|i| if let Item::Struct(s) = i { Some(s.clone()) } else { None }).collect();
+        src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors, &structs)?);
         items.extend(p.generated(&src, pos)?);
     }
     Ok(Program { items, interface: p.interface, files: Vec::new() })
@@ -574,7 +575,8 @@ impl Parser {
             return Err(Error::at(f.pos, format!("`{}`: an instruction returns a `u64`: 0, or an error code", f.name)));
         }
         let args = f.params[1..].iter().map(|p| (p.name.clone(), p.ty)).collect();
-        self.interface.instructions.push(accounts::Instr { tag, name: f.name.clone(), accounts: accounts.to_string(), args, pos: f.pos });
+        let shapes = f.params[1..].iter().map(|p| p.shape.clone()).collect();
+        self.interface.instructions.push(accounts::Instr { tag, name: f.name.clone(), accounts: accounts.to_string(), args, shapes, pos: f.pos });
         Ok(())
     }
 
@@ -841,11 +843,11 @@ impl Parser {
             self.eat_ident("mut");
             let pname = self.ident()?;
             self.expect_punct(":")?;
-            let ty = self.ty()?;
+            let (ty, shape) = self.param_type()?;
             if matches!(ty, Type::Tuple(_)) {
                 return Err(Error::at(ppos, format!("`{pname}`: a tuple can't be a parameter")).help("pass its elements"));
             }
-            params.push(Param { name: pname, ty, pos: ppos });
+            params.push(Param { name: pname, ty, shape, pos: ppos });
             if !self.eat_punct(",") {
                 self.expect_punct(")")?;
                 break;
@@ -961,15 +963,17 @@ impl Parser {
                     };
                     return Err(Error::at(pos, format!("`&[{inner}; N]`: references to arrays aren't supported")).help(help));
                 }
+                let mut inner = inner;
+                while self.eat_punct("::") {
+                    inner = format!("{inner}::{}", self.ident()?);
+                }
                 self.expect_punct("]")?;
-                if inner == "u8" {
-                    return Ok(Type::Bytes);
-                }
-                if !builtin {
-                    return Err(Error::at(pos, format!("`&[{inner}]`: slices of structs aren't supported"))
-                        .help(format!("reach element `i` as `{inner}::at(base + i * {inner}::SIZE)`")));
-                }
-                return Err(Error::at(pos, format!("`&[{inner}]` is not supported yet; use `&[u8]`")));
+                return Ok(match Type::from_name(&inner) {
+                    Some(t) => Type::slice(t),
+                    None if inner == "Pubkey" => Type::Slice(&Type::Bytes),
+                    // A slice of structs: each element a `&S`.
+                    None => Type::slice(Type::struct_ref(&inner, false)),
+                });
             }
             let mutable = self.eat_ident("mut");
             let mut inner = self.ident()?;
@@ -995,6 +999,11 @@ impl Parser {
         if self.is_enum(&name) {
             return Ok(Type::U64);
         }
+        if name == "Option" && self.eat_punct("<") {
+            let inner = self.ty()?;
+            self.close_angle()?;
+            return option_of(inner, pos);
+        }
         // An address: 32 bytes, as a `&[u8]`.
         if name == "Pubkey" {
             return Ok(Type::Bytes);
@@ -1004,11 +1013,141 @@ impl Parser {
             match name.as_str() {
                 "usize" | "isize" => e.help("use `u64`, the machine word"),
                 "String" => e.help("use `&str`"),
-                "Result" | "Option" => e.help("return a `u64`: 0 for success, or an error code"),
-                "Vec" | "Pubkey" => e.help("use `&[u8]`, or an address as a `u64`"),
+                "Result" => e.help("return a `u64`: 0 for success, or an error code"),
+                "Vec" => e.help("a `Vec<T>` is only an `#[instruction]` argument; elsewhere use a slice, `&[T]`"),
                 _ => e.maybe_help(crate::error::did_you_mean(&name, ["u8", "u16", "u32", "u64", "u128", "bool"])),
             }
         })
+    }
+
+    /// A parameter's type, and its layout as an `#[instruction]` argument:
+    /// also `[u8; N]` (a `&[u8]` of length N), `Pubkey` and `Vec<T>`.
+    fn param_type(&mut self) -> Result<(Type, ArgShape), Error> {
+        let pos = self.pos();
+        if self.eat_punct("[") {
+            let inner = self.ident()?;
+            self.expect_punct(";")?;
+            let n = match self.peek().clone() {
+                Tok::Int(n, None) if n > 0 && n <= 10_240 => {
+                    self.bump();
+                    n as u64
+                }
+                _ => return Err(self.unexpected("a length from 1 to 10240")),
+            };
+            self.expect_punct("]")?;
+            if inner != "u8" {
+                return Err(Error::at(pos, format!("`[{inner}; N]` can't be a parameter")).help("a parameter can be `[u8; N]` (read as a `&[u8]`), or a slice `&[T]`"));
+            }
+            return Ok((Type::Bytes, ArgShape::ByteArray(n)));
+        }
+        if self.is_ident("Vec") && matches!(self.peek_at(1), Tok::Punct("<")) {
+            self.bump();
+            self.bump();
+            // `Vec<S>`: the structs themselves, each read through a `&S`.
+            let bare_struct = matches!(self.peek(), Tok::Ident(w) if Type::from_name(w).is_none() && !matches!(w.as_str(), "Pubkey" | "Option" | "Vec") && !self.is_enum(w));
+            let (t, shape) = if bare_struct {
+                let mut name = self.ident()?;
+                while self.eat_punct("::") {
+                    name = format!("{name}::{}", self.ident()?);
+                }
+                (Type::struct_ref(&name, false), ArgShape::Struct(name))
+            } else {
+                self.param_type()?
+            };
+            self.close_angle()?;
+            let ok = matches!(shape, ArgShape::Int(_) | ArgShape::Pubkey | ArgShape::Struct(_));
+            if !ok {
+                return Err(Error::at(pos, format!("`Vec<{}>`: a `Vec`'s elements are integers, `bool`s, `Pubkey`s or structs", t.name())));
+            }
+            let elem = match (t, &shape) {
+                (Type::Bytes, ArgShape::Pubkey) => Type::Slice(&Type::Bytes),
+                (t, _) => Type::slice(t),
+            };
+            return Ok((elem, if t == Type::U8 { ArgShape::Bytes } else { ArgShape::Vec(Box::new(shape)) }));
+        }
+        if self.is_ident("Option") && matches!(self.peek_at(1), Tok::Punct("<")) {
+            self.bump();
+            self.bump();
+            let (t, shape) = self.param_type()?;
+            self.close_angle()?;
+            return Ok((option_of(t, pos)?, ArgShape::Option(Box::new(shape))));
+        }
+        let is_pubkey = self.is_ident("Pubkey");
+        let t = self.ty()?;
+        let shape = match t {
+            Type::Bytes if is_pubkey => ArgShape::Pubkey,
+            Type::Bytes => ArgShape::Bytes,
+            Type::Str => ArgShape::Str,
+            Type::Struct(s, false) => ArgShape::Struct(s.to_string()),
+            t if t.is_int() || t == Type::Bool => ArgShape::Int(t),
+            _ => ArgShape::Other,
+        };
+        Ok((t, shape))
+    }
+
+    /// The `>` that closes `<..>`, also as the first half of a `>>`.
+    fn close_angle(&mut self) -> Result<(), Error> {
+        if self.is_punct(">>") {
+            self.tokens[self.i].tok = Tok::Punct(">");
+            return Ok(());
+        }
+        self.expect_punct(">")
+    }
+
+    /// `if let PATTERN = value { .. } else ..` and `while let`, for an
+    /// `Option`: as blocks of plain `if`, `loop` and `let`. PATTERN is
+    /// `Some(x)`, `Some(mut x)`, `Some(_)` or `None`.
+    fn if_let(&mut self, is_while: bool) -> Result<Expr, Error> {
+        let pos = self.pos();
+        self.bump(); // if / while
+        self.bump(); // let
+        let ppos = self.pos();
+        let pat = self.ident()?;
+        let binding = match pat.as_str() {
+            "Some" => {
+                self.expect_punct("(")?;
+                let mutable = self.eat_ident("mut");
+                let name = self.ident()?;
+                self.expect_punct(")")?;
+                Some((name, mutable))
+            }
+            "None" => None,
+            _ => {
+                return Err(Error::at(ppos, format!("`{} let` matches an `Option`: `Some(x)` or `None`, not `{pat}`", if is_while { "while" } else { "if" })));
+            }
+        };
+        self.expect_punct("=")?;
+        let value = self.cond()?;
+        let body = self.block()?;
+        let hidden = format!("__opt{}_{}", pos.line, pos.col);
+        let path = |p: Pos| Expr { kind: ExprKind::Path(vec![hidden.clone()]), pos: p };
+        let test = Expr { kind: ExprKind::MethodCall(Box::new(path(pos)), if binding.is_some() { "is_some" } else { "is_none" }.into(), vec![]), pos };
+        let mut inner = body;
+        if let Some((name, mutable)) = binding.filter(|b| b.0 != "_") {
+            let init = Expr { kind: ExprKind::MethodCall(Box::new(path(ppos)), "__some".into(), vec![]), pos: ppos };
+            inner.stmts.insert(0, Stmt::Let { name, mutable, ty: None, init, pos: ppos });
+        }
+        let bind = Stmt::Let { name: hidden.clone(), mutable: false, ty: None, init: value, pos };
+        if is_while {
+            // loop { let t = value; if test { body } else { break; } }
+            let brk = Block { stmts: vec![Stmt::Expr(Expr { kind: ExprKind::Break, pos })], tail: None, pos };
+            let els = Expr { kind: ExprKind::Block(brk), pos };
+            let step = Expr { kind: ExprKind::If(Box::new(test), inner, Some(Box::new(els))), pos };
+            let body = Block { stmts: vec![bind, Stmt::Expr(step)], tail: None, pos };
+            return Ok(Expr { kind: ExprKind::Loop(body), pos });
+        }
+        let els = if self.eat_ident("else") {
+            let epos = self.pos();
+            if self.is_ident("if") {
+                Some(Box::new(self.if_expr()?))
+            } else {
+                Some(Box::new(Expr { kind: ExprKind::Block(self.block()?), pos: epos }))
+            }
+        } else {
+            None
+        };
+        let branch = Expr { kind: ExprKind::If(Box::new(test), inner, els), pos };
+        Ok(Expr { kind: ExprKind::Block(Block { stmts: vec![bind], tail: Some(Box::new(branch)), pos }), pos })
     }
 
     fn block(&mut self) -> Result<Block, Error> {
@@ -1410,7 +1549,7 @@ impl Parser {
                     self.bump();
                     Ok(Expr { kind: ExprKind::Bool(w == "true"), pos })
                 }
-                "if" | "while" if matches!(self.peek_at(1), Tok::Ident(l) if l == "let") => Err(self.no_expression(pos)),
+                "if" | "while" if matches!(self.peek_at(1), Tok::Ident(l) if l == "let") => self.if_let(w == "while"),
                 "unsafe" => Err(self.no_expression(pos)),
                 "if" => self.if_expr(),
                 "while" => {
@@ -1810,6 +1949,9 @@ impl Parser {
 
     #[inline(never)]
     fn if_expr(&mut self) -> Result<Expr, Error> {
+        if matches!(self.peek_at(1), Tok::Ident(l) if l == "let") {
+            return self.if_let(false);
+        }
         let pos = self.pos();
         self.bump();
         let cond = self.cond()?;
@@ -1826,6 +1968,15 @@ impl Parser {
         };
         Ok(Expr { kind: ExprKind::If(Box::new(cond), then, els), pos })
     }
+}
+
+/// `Option<t>`, for a `t` an `Option` can hold.
+fn option_of(t: Type, pos: Pos) -> Result<Type, Error> {
+    if matches!(t, Type::Unit | Type::Tuple(_) | Type::Option(_)) || t.words() > 3 {
+        return Err(Error::at(pos, format!("`Option<{}>` is not supported", t.name()))
+            .help("an `Option` holds an integer, a `bool`, a `Pubkey`, a string, a slice or a struct reference"));
+    }
+    Ok(Type::option(t))
 }
 
 /// The error for `S { a: 1 }`.
@@ -1948,6 +2099,26 @@ mod tests {
         let ExprKind::Binary(BinOp::Shl, lhs, _) = &tail.kind else { panic!("{tail:?}") };
         assert!(matches!(lhs.kind, ExprKind::Binary(BinOp::Add, _, _)));
     }
+}
+
+/// What `sol::walk_table()` and `sol::generated_loading()` stand for: the
+/// address of the generated loading's table, and whether it has run (the
+/// table's second word, the address of the instruction data's length, is
+/// set by the walk and is never 0 after it). Libraries read these instead
+/// of hard-coding the address; see LANGUAGE.md, "For libraries".
+pub fn walk_expr(name: &str, pos: Pos) -> Result<Expr, Error> {
+    let w = crate::accounts::WALK_TABLE;
+    let src = match name {
+        "walk_table" => format!("fn f() -> u64 {{ {w:#x} }}"),
+        _ => format!("fn f() -> bool {{ sol::load_u64({w:#x} + 8) != 0 }}"),
+    };
+    let mut tokens = crate::lexer::lex(&src)?;
+    for t in &mut tokens {
+        t.pos = pos;
+    }
+    let items = Parser::new(tokens).items(false)?;
+    let Some(Item::Fn(f)) = items.into_iter().next() else { unreachable!("the walk's source is a function") };
+    Ok(Expr { kind: ExprKind::Block(f.body), pos })
 }
 
 /// What `sol::rent_minimum(len)` stands for: the runtime's

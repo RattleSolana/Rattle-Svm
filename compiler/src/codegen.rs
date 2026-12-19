@@ -49,6 +49,9 @@ enum Builtin {
     Rent(i16),
     /// `rent_minimum(len)`, which expands to Rattle (`rent_minimum_expr`).
     RentMinimum,
+    /// `walk_table()` and `generated_loading()`, which expand to Rattle
+    /// (`walk_expr`).
+    Walk(&'static str),
     /// `sha256(data, out)`: the digest of a `&[u8]` or `&str`, 32 bytes at `out`.
     Sha256,
     /// A syscall taking `args` u64 arguments; `returns` says whether its
@@ -57,11 +60,11 @@ enum Builtin {
 }
 
 /// Every builtin's name, for `use sol::*`.
-pub const BUILTIN_NAMES: [&str; 25] = [
+pub const BUILTIN_NAMES: [&str; 27] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp", "rent_lamports_per_byte_year",
-    "rent_exemption_threshold_bits", "rent_minimum", "sha256", "log_data",
+    "rent_exemption_threshold_bits", "rent_minimum", "sha256", "log_data", "walk_table", "generated_loading",
 ];
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -84,6 +87,8 @@ fn builtin(name: &str) -> Option<Builtin> {
         "rent_lamports_per_byte_year" => Builtin::Rent(0),
         "rent_exemption_threshold_bits" => Builtin::Rent(8),
         "rent_minimum" => Builtin::RentMinimum,
+        "walk_table" => Builtin::Walk("walk_table"),
+        "generated_loading" => Builtin::Walk("generated_loading"),
         "sha256" => Builtin::Sha256,
         // (instruction, account infos, count, signer seeds, count) -> status
         "invoke_signed" => sys("sol_invoke_signed_c", 5, true),
@@ -178,6 +183,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         next_slot: 0,
         max_slot: 0,
         loops: Vec::new(),
+        want_option: None,
         ret: Type::Unit,
         helpers: Vec::new(),
         structs: HashMap::new(),
@@ -430,6 +436,9 @@ fn check_entry(f: &FnDef) -> Result<(), Error> {
 }
 
 struct Gen {
+    /// The type the context expects of the call being compiled, for
+    /// `Some(..)`.
+    want_option: Option<Type>,
     /// File names by `Pos::file`, for panic messages.
     files: Vec<String>,
     text: Vec<Insn>,
@@ -629,7 +638,7 @@ impl Gen {
         if words > MAX_ARG_WORDS {
             return Err(Error::at(f.pos, format!("a function can take at most {MAX_ARG_WORDS} words of arguments")));
         }
-        if f.ret.words() > 1 && !f.ret.is_wide() && !matches!(f.ret, Type::Tuple(_)) {
+        if f.ret.words() > 1 && !f.ret.is_wide() && !matches!(f.ret, Type::Tuple(_) | Type::Option(_) | Type::Slice(_) | Type::Str | Type::Bytes) {
             return Err(Error::at(f.pos, format!("returning `{}` is not supported yet", f.ret.name())));
         }
         // Spill the arguments from r1..r5 into their slots. Past five words,
@@ -736,6 +745,25 @@ impl Gen {
                 .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
             ExprKind::Path(p) if p.len() == 2 && self.structs.contains_key(&p[0]) => Some(Type::U64),
             ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
+            ExprKind::Call(p, args) if p.len() == 1 && p[0] == "Some" && !self.fns.contains_key("Some") => {
+                self.type_of(args.first()?).map(Type::option)
+            }
+            ExprKind::Call(p, _) if p.len() == 2 && p[1] == "slice_at" => self.slice_element(&p[0]).map(Type::slice),
+            ExprKind::Call(p, _) if p.last().is_some_and(|l| l == "__str_unchecked") => Some(Type::Str),
+            ExprKind::MethodCall(recv, name, _) if matches!(name.as_str(), "is_some" | "is_none" | "is_empty") => {
+                let _ = recv;
+                Some(Type::Bool)
+            }
+            ExprKind::MethodCall(recv, name, _) if matches!(name.as_str(), "unwrap" | "expect" | "__some" | "unwrap_or") => {
+                match self.type_of(recv)? {
+                    Type::Option(t) => Some(*t),
+                    _ => None,
+                }
+            }
+            ExprKind::Index(base, _) if matches!(self.type_of(base), Some(Type::Slice(_))) => {
+                let Some(Type::Slice(t)) = self.type_of(base) else { unreachable!() };
+                Some(*t)
+            }
             ExprKind::Field(base, name) => {
                 let t = self.type_of(base)?;
                 if let Type::Tuple(_) = t {
@@ -767,7 +795,8 @@ impl Gen {
                     _ if self.fns.contains_key(name) => self.fns.get(name).map(|s| s.ret),
                     _ => match builtin(name) {
                         Some(Builtin::Load(bits)) => Some(width_type(bits)),
-                        Some(Builtin::Slot | Builtin::Rent(_) | Builtin::RentMinimum) | Some(Builtin::Syscall { returns: true, .. }) => Some(Type::U64),
+                        Some(Builtin::Slot | Builtin::Rent(_) | Builtin::RentMinimum | Builtin::Walk("walk_table")) | Some(Builtin::Syscall { returns: true, .. }) => Some(Type::U64),
+                        Some(Builtin::Walk(_)) => Some(Type::Bool),
                         _ => Some(Type::Unit),
                     },
                 }
@@ -839,6 +868,15 @@ impl Gen {
                     self.load_int(v, ty);
                     return Ok(ty);
                 }
+                if path.len() == 1 && path[0] == "None" {
+                    let Some(t @ Type::Option(_)) = expected else {
+                        return Err(Error::at(pos, "`None` of what? its type isn't known here").help("write the type: `let x: Option<u64> = None;`"));
+                    };
+                    for w in 0..t.words() {
+                        self.emit(sbpf::MOV64_K, R0 + w as Reg, 0, 0, 0);
+                    }
+                    return Ok(t);
+                }
                 if let (2, Some(layout)) = (path.len(), self.structs.get(&path[0])) {
                     if path[1] == "SIZE" {
                         let size = layout.size;
@@ -858,7 +896,10 @@ impl Gen {
                 }
             }
             ExprKind::Assign(place, op, value) => self.assign(place, *op, value, pos),
-            ExprKind::Call(path, args) => self.call(path, args, pos),
+            ExprKind::Call(path, args) => {
+                self.want_option = expected;
+                self.call(path, args, pos)
+            }
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
             ExprKind::Field(base, name) if matches!(self.type_of(base), Some(Type::Tuple(_))) => {
                 // A tuple's element: from its local's slots, or from the
@@ -941,6 +982,7 @@ impl Gen {
                 self.next_slot = slot;
                 Ok(t)
             }
+            ExprKind::Index(base, idx) if matches!(self.type_of(base), Some(Type::Slice(_))) => self.slice_index(base, idx, pos),
             ExprKind::Index(base, idx) => {
                 let bt = self.expr(base, None)?;
                 if bt != Type::Bytes && bt != Type::Str {
@@ -1566,6 +1608,76 @@ impl Gen {
 
     fn call(&mut self, path: &[String], args: &[Expr], pos: Pos) -> Result<Type, Error> {
         let name = path.last().unwrap();
+        if path.len() == 1 && name == "Some" && !self.fns.contains_key("Some") {
+            if args.len() != 1 {
+                return Err(Error::at(pos, "`Some` holds one value"));
+            }
+            let want = match self.want_option {
+                Some(Type::Option(t)) => Some(*t),
+                _ => None,
+            };
+            let t = self.expr(&args[0], want)?;
+            let t = match want {
+                Some(w) if w.accepts(t) => w,
+                _ => t,
+            };
+            let ot = Type::option(t);
+            if matches!(t, Type::Unit | Type::Tuple(_) | Type::Option(_)) || ot.words() > 4 {
+                return Err(Error::at(pos, format!("`Option<{}>` is not supported", t.name())));
+            }
+            // The value moves up a register; r0 says `Some`.
+            for w in (0..t.words()).rev() {
+                self.emit(sbpf::MOV64_X, R0 + w as Reg + 1, R0 + w as Reg, 0, 0);
+            }
+            self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
+            return Ok(ot);
+        }
+        // `T::slice_at(address, len)`: a `&[T]` of `len` elements at `address`.
+        if path.len() == 2 && path[1] == "slice_at" {
+            let Some(elem) = self.slice_element(&path[0]) else {
+                return Err(Error::at(pos, format!("`{}::slice_at`: `{}` isn't an integer, `bool`, `Pubkey` or struct type", path[0], path[0])));
+            };
+            if args.len() != 2 {
+                return Err(Error::at(pos, format!("`{}::slice_at` takes an address and a length", path[0])));
+            }
+            let size = self.element_size(elem);
+            let slot = self.alloc(1, pos)?;
+            for (k, a) in args.iter().enumerate() {
+                let t = self.expr(a, Some(Type::U64))?;
+                if t != Type::U64 {
+                    return Err(Error::at(a.pos, "an address and a length are `u64`s"));
+                }
+                if k == 0 {
+                    self.store(slot, R0);
+                }
+            }
+            self.emit(sbpf::MOV64_X, R2, R0, 0, 0);
+            self.load(R1, slot);
+            self.next_slot = slot;
+            // The elements must end where the address space does.
+            if size > 1 {
+                self.load_imm(R3, u64::MAX / size);
+                self.check(sbpf::JLE_X, R2, R3, 0, pos, "slice too long");
+            }
+            self.emit(sbpf::MOV64_X, R3, R2, 0, 0);
+            if size > 1 {
+                self.emit(sbpf::MUL64_K, R3, 0, 0, size as i32);
+            }
+            self.emit(sbpf::ADD64_X, R3, R1, 0, 0);
+            self.check(sbpf::JGE_X, R3, R1, 0, pos, "slice too long");
+            self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+            self.emit(sbpf::MOV64_X, R1, R2, 0, 0);
+            return Ok(Type::slice(elem));
+        }
+        // The bytes of a `&[u8]` as a `&str`, unchecked: for generated code
+        // that has checked them.
+        if name == "__str_unchecked" {
+            let t = self.expr(&args[0], Some(Type::Bytes))?;
+            if t != Type::Bytes {
+                return Err(Error::at(pos, "`__str_unchecked` takes a `&[u8]`"));
+            }
+            return Ok(Type::Str);
+        }
         // `S::at(address)`: a `&mut S` over the bytes at `address`.
         if path.len() == 2 && self.structs.contains_key(&path[0]) {
             if path[1] != "at" {
@@ -1700,6 +1812,13 @@ impl Gen {
                 self.next_slot = base;
                 return Ok(Type::Unit);
             }
+            Builtin::Walk(name) => {
+                if !args.is_empty() {
+                    return Err(Error::at(pos, format!("`{name}` takes no arguments")));
+                }
+                let e = crate::parser::walk_expr(name, pos)?;
+                return self.expr(&e, None);
+            }
             Builtin::RentMinimum => {
                 if args.len() != 1 {
                     return Err(Error::at(pos, "`rent_minimum` takes an account's data length"));
@@ -1793,7 +1912,7 @@ impl Gen {
             "as_ptr" if args.is_empty() => {
                 // The address of a string's or slice's first byte.
                 let t = self.expr(recv, None)?;
-                if !matches!(t, Type::Str | Type::Bytes) {
+                if !matches!(t, Type::Str | Type::Bytes | Type::Slice(_)) {
                     return Err(Error::at(pos, format!("`{}` has no `as_ptr`", t.name())));
                 }
                 Ok(Type::U64)
@@ -1806,6 +1925,24 @@ impl Gen {
             "len" if args.is_empty() && self.array_field(recv).is_some() => {
                 let (_, n) = self.array_field(recv).unwrap();
                 self.load_imm(R0, n);
+                Ok(Type::U64)
+            }
+            "is_some" | "is_none" | "unwrap" | "__some" | "expect" | "unwrap_or" if matches!(self.type_of(recv), Some(Type::Option(_))) => {
+                self.option_method(recv, name, args, pos)
+            }
+            "is_empty" if args.is_empty() => {
+                let t = self.expr(recv, None)?;
+                if !matches!(t, Type::Str | Type::Bytes | Type::Slice(_)) {
+                    return Err(Error::at(pos, format!("`{}` has no `is_empty`", t.name())));
+                }
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
+                self.emit(sbpf::JEQ_K, R1, 0, 1, 0);
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 0);
+                Ok(Type::Bool)
+            }
+            "len" if args.is_empty() && matches!(self.type_of(recv), Some(Type::Slice(_))) => {
+                self.expr(recv, None)?;
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
                 Ok(Type::U64)
             }
             "len" if args.is_empty() => {
@@ -1884,6 +2021,130 @@ impl Gen {
                 Err(Error::at(pos, format!("unknown struct `{name}`")))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The element type of `name::slice_at`: an integer type, `bool`,
+    /// `Pubkey` (`Bytes`) or a struct (read through `&S`).
+    fn slice_element(&self, name: &str) -> Option<Type> {
+        if let Some(t) = Type::from_name(name) {
+            return Some(t);
+        }
+        if name == "Pubkey" {
+            return Some(Type::Bytes);
+        }
+        self.structs.contains_key(name).then(|| Type::struct_ref(name, false))
+    }
+
+    /// The size of a slice's element.
+    fn element_size(&self, t: Type) -> u64 {
+        match t {
+            Type::Bool => 1,
+            Type::Bytes => 32,
+            Type::Struct(s, _) => self.structs.get(s).map_or(0, |l| l.size),
+            t => t.bits() as u64 / 8,
+        }
+    }
+
+    /// `s[i]` for a `&[T]`: checks `i`, then reads the element.
+    fn slice_index(&mut self, base: &Expr, idx: &Expr, pos: Pos) -> Result<Type, Error> {
+        let Type::Slice(elem) = self.expr(base, None)? else { unreachable!() };
+        let elem = *elem;
+        let slot = self.alloc(2, pos)?;
+        self.store_value(slot, Type::Bytes);
+        let it = self.expr(idx, Some(Type::U64))?;
+        if it != Type::U64 {
+            return Err(Error::at(idx.pos, "an index must be a `usize`"));
+        }
+        self.load(R1, slot);
+        self.load(R2, slot + 1);
+        self.next_slot = slot;
+        self.check(sbpf::JGT_X, R2, R0, 0, pos, "index out of bounds");
+        let size = self.element_size(elem);
+        if size > 1 {
+            self.emit(sbpf::MUL64_K, R0, 0, 0, size as i32);
+        }
+        self.emit(sbpf::ADD64_X, R1, R0, 0, 0);
+        match elem {
+            Type::Struct(..) => self.emit(sbpf::MOV64_X, R0, R1, 0, 0),
+            Type::Bytes => {
+                self.emit(sbpf::MOV64_X, R0, R1, 0, 0);
+                self.load_imm(R1, 32);
+            }
+            Type::Bool => {
+                self.emit(sbpf::LDXB, R0, R1, 0, 0);
+                self.emit(sbpf::JEQ_K, R0, 0, 1, 0);
+                self.emit(sbpf::MOV64_K, R0, 0, 0, 1);
+            }
+            t if t.is_wide() => {
+                self.emit(sbpf::LDXDW, R0, R1, 0, 0);
+                self.emit(sbpf::LDXDW, R1, R1, 8, 0);
+            }
+            t => {
+                self.emit(load_opc(t.bits()), R0, R1, 0, 0);
+                self.sign_extend(R0, t);
+            }
+        }
+        Ok(elem)
+    }
+
+    /// `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or` and (for `if
+    /// let`) `__some`, the value unchecked, on an `Option`.
+    fn option_method(&mut self, recv: &Expr, name: &str, args: &[Expr], pos: Pos) -> Result<Type, Error> {
+        let ot = self.expr(recv, None)?;
+        let Type::Option(inner) = ot else { unreachable!() };
+        let inner = *inner;
+        let takes = if matches!(name, "expect" | "unwrap_or") { 1 } else { 0 };
+        if args.len() != takes {
+            return Err(Error::at(pos, format!("`{name}` takes {takes} argument{}", if takes == 1 { "" } else { "s" })));
+        }
+        let down = |g: &mut Self| {
+            for w in 0..inner.words() {
+                g.emit(sbpf::MOV64_X, R0 + w as Reg, R0 + w as Reg + 1, 0, 0);
+            }
+        };
+        match name {
+            "is_some" => Ok(Type::Bool),
+            "is_none" => {
+                self.emit(sbpf::XOR64_K, R0, 0, 0, 1);
+                Ok(Type::Bool)
+            }
+            "__some" => {
+                down(self);
+                Ok(inner)
+            }
+            "unwrap" | "expect" => {
+                let what = if name == "expect" {
+                    match &args[0].kind {
+                        ExprKind::Str(s) => String::from_utf8(s.clone()).map_err(|_| Error::at(args[0].pos, "the message must be UTF-8"))?,
+                        _ => return Err(Error::at(args[0].pos, "`expect` takes a string literal")),
+                    }
+                } else {
+                    "called `Option::unwrap()` on a `None` value".to_string()
+                };
+                let what: &'static str = Box::leak(what.into_boxed_str());
+                self.check(sbpf::JNE_K, R0, 0, 0, pos, what);
+                down(self);
+                Ok(inner)
+            }
+            _ => {
+                // unwrap_or(d): `d` is evaluated either way, as in Rust.
+                let slot = self.alloc(ot.words(), pos)?;
+                self.store_value(slot, ot);
+                let dt = self.expr(&args[0], Some(inner))?;
+                if !inner.accepts(dt) {
+                    return Err(Error::at(args[0].pos, format!("`unwrap_or` needs a `{}`, not a `{}`", inner.name(), dt.name())));
+                }
+                let end = self.new_label();
+                self.emit(sbpf::LDXDW, R5, R10, Self::slot_off(slot), 0);
+                self.jump(sbpf::JEQ_K, R5, 0, 0, end);
+                for w in 0..inner.words() {
+                    self.load(R0 + w as Reg, slot + 1 + w);
+                }
+                self.place(end);
+                self.next_slot = slot;
+                Ok(inner)
+            }
         }
     }
 

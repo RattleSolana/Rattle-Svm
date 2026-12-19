@@ -28,6 +28,39 @@ pub enum Type {
     /// `(A, B, ..)`: its elements' words in order, at most 4 in all, as a
     /// function returns them in r0 to r3.
     Tuple(&'static [Type]),
+    /// `Option<T>`: a word that is 1 for `Some` and 0 for `None`, then
+    /// `T`'s words (zero for `None`).
+    Option(&'static Type),
+    /// `&[T]` for an element other than `u8` (that is `Bytes`): the
+    /// address of the first element and the length, the elements packed
+    /// one after another. `T` is an integer, a `bool`, a struct (`&S`, the
+    /// element read as a reference) or `Bytes` for `&[Pubkey]` (32 bytes
+    /// each, read as a `&[u8]`).
+    Slice(&'static Type),
+}
+
+/// How an `#[instruction]` argument is laid out in the instruction data,
+/// as Borsh lays it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArgShape {
+    /// An integer or `bool`, little-endian, of its width.
+    Int(Type),
+    /// `Pubkey`: 32 bytes.
+    Pubkey,
+    /// `[u8; N]`: N bytes.
+    ByteArray(u64),
+    /// `&[u8]` or `Vec<u8>`: a `u32` length, then the bytes.
+    Bytes,
+    /// `&str`: a `u32` length, then that many bytes of UTF-8.
+    Str,
+    /// `Option<T>`: a byte, 0 for `None` or 1 for `Some`, then a `T` after 1.
+    Option(Box<ArgShape>),
+    /// `&S`: the fields in order, without padding.
+    Struct(String),
+    /// `Vec<T>` for a fixed-size `T`: a `u32` count, then the elements.
+    Vec(Box<ArgShape>),
+    /// Not an instruction argument.
+    Other,
 }
 
 impl Type {
@@ -35,8 +68,9 @@ impl Type {
     pub fn words(self) -> usize {
         match self {
             Type::Unit => 0,
-            Type::Str | Type::Bytes | Type::U128 | Type::I128 => 2,
+            Type::Str | Type::Bytes | Type::U128 | Type::I128 | Type::Slice(_) => 2,
             Type::Tuple(ts) => ts.iter().map(|t| t.words()).sum(),
+            Type::Option(t) => 1 + t.words(),
             _ => 1,
         }
     }
@@ -53,6 +87,20 @@ impl Type {
         Some((t, ts[..i].iter().map(|t| t.words()).sum()))
     }
 
+    /// `Option<t>`.
+    pub fn option(t: Type) -> Type {
+        Type::Option(Box::leak(Box::new(t)))
+    }
+
+    /// `&[t]` (`&[u8]` is `Bytes`).
+    pub fn slice(t: Type) -> Type {
+        if t == Type::U8 {
+            Type::Bytes
+        } else {
+            Type::Slice(Box::leak(Box::new(t)))
+        }
+    }
+
     /// A reference to a struct, `&mut` or not, by its struct's name.
     pub fn struct_ref(name: &str, mutable: bool) -> Type {
         Type::Struct(Box::leak(name.to_string().into_boxed_str()), mutable)
@@ -61,7 +109,9 @@ impl Type {
     /// Whether a value of type `got` can go where a `self` is expected:
     /// the same type, or a `&mut S` where a `&S` is expected.
     pub fn accepts(self, got: Type) -> bool {
-        self == got || matches!((self, got), (Type::Struct(a, false), Type::Struct(b, true)) if a == b)
+        self == got
+            || matches!((self, got), (Type::Struct(a, false), Type::Struct(b, true)) if a == b)
+            || matches!((self, got), (Type::Option(a), Type::Option(b)) if a.accepts(*b))
     }
 
     pub fn is_int(self) -> bool {
@@ -149,6 +199,10 @@ impl Type {
                 Box::leak(format!("&{}{name}", if mutable { "mut " } else { "" }).into_boxed_str())
             }
             Type::Tuple(ts) => Box::leak(format!("({})", ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")).into_boxed_str()),
+            Type::Option(t) => Box::leak(format!("Option<{}>", t.name()).into_boxed_str()),
+            Type::Slice(Type::Bytes) => "&[Pubkey]",
+            Type::Slice(Type::Struct(s, _)) => Box::leak(format!("&[{s}]").into_boxed_str()),
+            Type::Slice(t) => Box::leak(format!("&[{}]", t.name()).into_boxed_str()),
         }
     }
 
@@ -331,6 +385,8 @@ pub struct FnDef {
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    /// As written, for an `#[instruction]` argument's layout.
+    pub shape: ArgShape,
     pub pos: Pos,
 }
 

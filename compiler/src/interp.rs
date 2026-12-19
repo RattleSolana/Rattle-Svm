@@ -77,6 +77,7 @@ pub fn run(program: &Program, config: Config) -> Outcome {
         rent: config.rent,
         steps: 0,
         step_limit: config.step_limit,
+        want_option: None,
     };
     let mut entry = None;
     for item in &program.items {
@@ -137,11 +138,11 @@ pub fn run(program: &Program, config: Config) -> Outcome {
     m.finish(result)
 }
 
-const BUILTINS: [&str; 25] = [
+const BUILTINS: [&str; 27] = [
     "log", "log_u64", "abort", "load_u8", "load_u16", "load_u32", "load_u64", "load_u128", "store_u8",
     "store_u16", "store_u32", "store_u64", "store_u128", "slot", "invoke_signed", "create_program_address",
     "try_find_program_address", "memcpy", "log_pubkey", "memcmp", "rent_lamports_per_byte_year",
-    "rent_exemption_threshold_bits", "rent_minimum", "sha256", "log_data",
+    "rent_exemption_threshold_bits", "rent_minimum", "sha256", "log_data", "walk_table", "generated_loading",
 ];
 
 /// A value. Integers carry their type, which decides their width.
@@ -156,6 +157,10 @@ enum V {
     Array(Vec<V>, Type),
     /// A tuple's elements.
     Tuple(Vec<V>),
+    /// An `Option`: its value, and its type.
+    Opt(Option<Box<V>>, Type),
+    /// A `&[T]` other than `&[u8]`: address, length, element type.
+    Slice(u64, u64, Type),
     Unit,
 }
 
@@ -165,6 +170,8 @@ impl V {
             V::Int(_, t) | V::Bytes(_, t) | V::Array(_, t) => *t,
             V::Tuple(items) => Type::tuple(items.iter().map(V::ty).collect()),
             V::Mem(..) => Type::Bytes,
+            V::Opt(_, t) => *t,
+            V::Slice(_, _, t) => Type::slice(*t),
             V::Bool(_) => Type::Bool,
             V::Unit => Type::Unit,
         }
@@ -220,6 +227,8 @@ struct Machine<'a> {
     rent: (u64, f64),
     steps: u64,
     step_limit: u64,
+    /// The type the context expects of the call being run, for `Some(..)`.
+    want_option: Option<Type>,
 }
 
 impl<'a> Machine<'a> {
@@ -327,6 +336,22 @@ impl<'a> Machine<'a> {
                 .or_else(|| self.consts.get(&p[0]).map(|c| c.1)),
             ExprKind::Path(p) if p.len() == 2 && self.structs.contains_key(&p[0]) => Some(Type::U64),
             ExprKind::Path(p) => Type::assoc_const(p).map(|c| c.1),
+            ExprKind::Call(p, args) if p.len() == 1 && p[0] == "Some" && !self.fns.contains_key("Some") => {
+                self.type_in(args.first()?, locals).map(Type::option)
+            }
+            ExprKind::Call(p, _) if p.len() == 2 && p[1] == "slice_at" => self.slice_element(&p[0]).map(Type::slice),
+            ExprKind::Call(p, _) if p.last().is_some_and(|l| l == "__str_unchecked") => Some(Type::Str),
+            ExprKind::MethodCall(_, name, _) if matches!(name.as_str(), "is_some" | "is_none" | "is_empty") => Some(Type::Bool),
+            ExprKind::MethodCall(recv, name, _) if matches!(name.as_str(), "unwrap" | "expect" | "__some" | "unwrap_or") => {
+                match self.type_in(recv, locals)? {
+                    Type::Option(t) => Some(*t),
+                    _ => None,
+                }
+            }
+            ExprKind::Index(base, _) if matches!(self.type_in(base, locals), Some(Type::Slice(_))) => match self.type_in(base, locals) {
+                Some(Type::Slice(t)) => Some(*t),
+                _ => None,
+            },
             ExprKind::Field(base, name) => match self.type_in(base, locals)? {
                 t @ Type::Tuple(_) => t.element(name.parse().ok()?).map(|e| e.0),
                 t => self.field(t, name).map(|f| f.1.value_type()),
@@ -360,7 +385,8 @@ impl<'a> Machine<'a> {
                     "load_u32" => Type::U32,
                     "load_u128" => Type::U128,
                     "load_u64" | "slot" | "invoke_signed" | "create_program_address" | "try_find_program_address" | "rent_lamports_per_byte_year"
-                    | "rent_exemption_threshold_bits" | "rent_minimum" => Type::U64,
+                    | "rent_exemption_threshold_bits" | "rent_minimum" | "walk_table" => Type::U64,
+                    "generated_loading" => Type::Bool,
                     _ => Type::Unit,
                 })
             }
@@ -415,6 +441,10 @@ impl<'a> Machine<'a> {
                 }
                 if let Some((v, ty)) = Type::assoc_const(path) {
                     return Ok(V::Int(v, ty));
+                }
+                if path.len() == 1 && path[0] == "None" {
+                    let Some(t @ Type::Option(_)) = expected else { return unsupported("`None` of an unknown type") };
+                    return Ok(V::Opt(None, t));
                 }
                 if let (2, Some(layout)) = (path.len(), self.structs.get(&path[0])) {
                     if path[1] == "SIZE" {
@@ -561,7 +591,10 @@ impl<'a> Machine<'a> {
                 }
                 Ok(V::Unit)
             }
-            ExprKind::Call(path, args) => self.call(path, args, pos),
+            ExprKind::Call(path, args) => {
+                self.want_option = expected;
+                self.call(path, args, pos)
+            }
             ExprKind::MethodCall(recv, name, args) => self.method(recv, name, args, expected, pos),
             ExprKind::Index(base, idx) if self.local_array(base).is_some() => {
                 let i = self.expr(idx, Some(Type::U64))?.word();
@@ -594,6 +627,17 @@ impl<'a> Machine<'a> {
             ExprKind::Index(base, idx) => {
                 let b = self.expr(base, None)?;
                 let i = self.expr(idx, Some(Type::U64))?.word();
+                if let V::Slice(at, len, t) = b {
+                    if i >= len {
+                        return Err(self.panic(pos, "index out of bounds"));
+                    }
+                    let at = at + i * self.element_size(t);
+                    return match t {
+                        Type::Struct(..) => Ok(V::Int(at as u128, t)),
+                        Type::Bytes => Ok(V::Mem(at, 32)),
+                        t => self.load_value(at, t),
+                    };
+                }
                 if let V::Mem(at, len) = b {
                     if i >= len {
                         return Err(self.panic(pos, "index out of bounds"));
@@ -794,7 +838,33 @@ impl<'a> Machine<'a> {
     }
 
     fn method(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: Option<Type>, pos: crate::error::Pos) -> R {
+        if matches!(self.type_of(recv), Some(Type::Option(_))) && matches!(name, "is_some" | "is_none" | "unwrap" | "expect" | "__some" | "unwrap_or") {
+            let V::Opt(v, _) = self.expr(recv, None)? else { return unsupported("an option") };
+            return match name {
+                "is_some" => Ok(V::Bool(v.is_some())),
+                "is_none" => Ok(V::Bool(v.is_none())),
+                "unwrap_or" => {
+                    let Some(Type::Option(inner)) = self.type_of(recv) else { unreachable!() };
+                    let d = self.expr(&args[0], Some(*inner))?;
+                    Ok(v.map_or(d, |b| *b))
+                }
+                _ => match v {
+                    Some(b) => Ok(*b),
+                    None if name == "expect" => {
+                        let ExprKind::Str(s) = &args[0].kind else { return unsupported("expect without a literal") };
+                        let msg = String::from_utf8_lossy(s).into_owned();
+                        Err(self.panic(pos, &msg))
+                    }
+                    None => Err(self.panic(pos, "called `Option::unwrap()` on a `None` value")),
+                },
+            };
+        }
         match name {
+            "is_empty" => match self.expr(recv, None)? {
+                V::Bytes(b, _) => Ok(V::Bool(b.is_empty())),
+                V::Mem(_, len) | V::Slice(_, len, _) => Ok(V::Bool(len == 0)),
+                _ => unsupported("is_empty of a non-slice"),
+            },
             "len" if self.local_array(recv).is_some() => Ok(V::Int(self.local_array(recv).unwrap().0 as u128, Type::U64)),
             "abs" | "unsigned_abs" if args.is_empty() => {
                 let want = self.type_of(recv).or(expected.filter(|_| name == "abs"));
@@ -814,11 +884,11 @@ impl<'a> Machine<'a> {
             "len" if self.array_field(recv).is_some() => Ok(V::Int(self.array_field(recv).unwrap().1 as u128, Type::U64)),
             "len" => match self.expr(recv, None)? {
                 V::Bytes(b, _) => Ok(V::Int(b.len() as u128, Type::U64)),
-                V::Mem(_, len) => Ok(V::Int(len as u128, Type::U64)),
+                V::Mem(_, len) | V::Slice(_, len, _) => Ok(V::Int(len as u128, Type::U64)),
                 _ => unsupported("len of a non-slice"),
             },
             "as_ptr" => match self.expr(recv, None)? {
-                V::Mem(at, _) => Ok(V::Int(at as u128, Type::U64)),
+                V::Mem(at, _) | V::Slice(at, _, _) => Ok(V::Int(at as u128, Type::U64)),
                 _ => unsupported("the address of a literal"),
             },
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" if args.len() == 1 => {
@@ -842,8 +912,38 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn call(&mut self, path: &[String], args: &[Expr], _pos: crate::error::Pos) -> R {
+    fn call(&mut self, path: &[String], args: &[Expr], pos: crate::error::Pos) -> R {
         let name = path.last().unwrap();
+        if path.len() == 1 && name == "Some" && !self.fns.contains_key("Some") {
+            let want = match self.want_option {
+                Some(Type::Option(t)) => Some(*t),
+                _ => None,
+            };
+            let v = self.expr(&args[0], want)?;
+            let t = match want {
+                Some(w) if w.accepts(v.ty()) => w,
+                _ => v.ty(),
+            };
+            return Ok(V::Opt(Some(Box::new(v)), Type::option(t)));
+        }
+        if path.len() == 2 && path[1] == "slice_at" {
+            let Some(elem) = self.slice_element(&path[0]) else { return unsupported("slice_at of an unknown type") };
+            let at = self.expr(&args[0], Some(Type::U64))?.word();
+            let len = self.expr(&args[1], Some(Type::U64))?.word();
+            let size = self.element_size(elem);
+            match len.checked_mul(size).and_then(|n| at.checked_add(n)) {
+                Some(_) => {}
+                None => return Err(self.panic(pos, "slice too long")),
+            }
+            return Ok(if elem == Type::U8 { V::Mem(at, len) } else { V::Slice(at, len, elem) });
+        }
+        if name == "__str_unchecked" {
+            return match self.expr(&args[0], Some(Type::Bytes))? {
+                V::Mem(at, len) => Ok(V::Bytes(self.read(at, len)?, Type::Str)),
+                V::Bytes(b, _) => Ok(V::Bytes(b, Type::Str)),
+                _ => unsupported("__str_unchecked of a non-slice"),
+            };
+        }
         if path.len() == 2 && self.structs.contains_key(&path[0]) && path[1] == "at" {
             let at = self.expr(&args[0], Some(Type::U64))?.word();
             return Ok(V::Int(at as u128, Type::struct_ref(&path[0], true)));
@@ -888,6 +988,10 @@ impl<'a> Machine<'a> {
             "slot" => Ok(V::Int(self.slot as u128, Type::U64)),
             "rent_lamports_per_byte_year" => Ok(V::Int(self.rent.0 as u128, Type::U64)),
             "rent_exemption_threshold_bits" => Ok(V::Int(self.rent.1.to_bits() as u128, Type::U64)),
+            "walk_table" | "generated_loading" => {
+                let Ok(e) = crate::parser::walk_expr(name, crate::error::Pos::default()) else { return unsupported(name) };
+                self.expr(&e, None)
+            }
             "rent_minimum" => {
                 let Ok(e) = crate::parser::rent_minimum_expr(args[0].clone()) else { return unsupported("rent_minimum") };
                 self.expr(&e, Some(Type::U64))
@@ -991,6 +1095,25 @@ impl<'a> Machine<'a> {
     fn field(&self, t: Type, name: &str) -> Option<(u64, FieldTy)> {
         let Type::Struct(s, _) = t else { return None };
         self.structs.get(s)?.fields.iter().find(|f| f.0 == name).map(|f| (f.1, f.2))
+    }
+
+    fn slice_element(&self, name: &str) -> Option<Type> {
+        if let Some(t) = Type::from_name(name) {
+            return Some(t);
+        }
+        if name == "Pubkey" {
+            return Some(Type::Bytes);
+        }
+        self.structs.contains_key(name).then(|| Type::struct_ref(name, false))
+    }
+
+    fn element_size(&self, t: Type) -> u64 {
+        match t {
+            Type::Bool => 1,
+            Type::Bytes => 32,
+            Type::Struct(s, _) => self.structs.get(s).map_or(0, |l| l.size),
+            t => t.bits() as u64 / 8,
+        }
     }
 
     fn three(&mut self, args: &[Expr]) -> Result<(u64, u64, u64), Flow> {

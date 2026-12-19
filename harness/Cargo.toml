@@ -19,3 +19,4 @@ solana-clock = "3"
 
 [dev-dependencies]
 serde_json = "1"
+borsh = { version = "1", features = ["derive"] }

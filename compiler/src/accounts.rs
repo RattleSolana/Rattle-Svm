@@ -19,7 +19,7 @@
 //! The end of the heap belongs to this: the walk's table at `WALK_TABLE`
 //! (528 bytes) and the loaded struct at `STRUCT_AT` (up to 1,520 bytes).
 
-use crate::ast::Type;
+use crate::ast::{ArgShape, Type};
 use crate::error::{Error, Pos};
 
 /// The heap's end, 32 KiB after its start.
@@ -274,6 +274,8 @@ pub struct Instr {
     /// The `#[accounts]` struct its first parameter refers to.
     pub accounts: String,
     pub args: Vec<(String, Type)>,
+    /// Each argument's layout in the instruction data.
+    pub shapes: Vec<crate::ast::ArgShape>,
     pub pos: Pos,
 }
 
@@ -454,9 +456,6 @@ fn layout(fields: &[AccField]) -> (Vec<(String, String, u64)>, u64) {
 
 /// The struct and the functions an `#[accounts] struct` becomes.
 pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result<String, Error> {
-    if fields.is_empty() {
-        return Err(Error::at(pos, format!("`{name}` declares no accounts")));
-    }
     if fields.len() > MAX_ACCOUNTS {
         return Err(Error::at(pos, format!("`{name}` declares more than {MAX_ACCOUNTS} accounts")));
     }
@@ -918,8 +917,306 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
     Ok(s)
 }
 
+/// Where the dispatcher copies a struct argument whose `#[repr(C)]` layout
+/// has padding (the instruction data has none): the 1 KiB below the event
+/// buffer.
+pub const ARG_COPY: u64 = EVENT_AT - 1024;
+pub const ARG_COPY_MAX: u64 = 1024;
+
+/// Writes the Rattle that decodes the instruction's arguments, Borsh-style,
+/// from `at` up to `end`, each into `v{i}`; any shortfall, malformed byte
+/// or invalid UTF-8 logs and returns 101.
+struct Decoder<'a> {
+    ins: &'a str,
+    structs: &'a [crate::ast::StructDef],
+    out: String,
+    /// Fresh names.
+    n: usize,
+    /// Bytes of `ARG_COPY` used.
+    copy: u64,
+    utf8: bool,
+    pos: Pos,
+}
+
+impl Decoder<'_> {
+    fn fail(&mut self, indent: &str, what: &str) {
+        self.out.push_str(&format!("{indent}    sol::log(\"{}: {what}\");\n{indent}    return 101;\n", self.ins));
+    }
+
+    /// Ensures `n` (an expression) more bytes are there.
+    fn need(&mut self, indent: &str, n: &str) {
+        self.out.push_str(&format!("{indent}if end - at < {n} {{\n"));
+        self.fail(indent, "the instruction data is too short");
+        self.out.push_str(&format!("{indent}}}\n"));
+    }
+
+    fn fresh(&mut self) -> String {
+        self.n += 1;
+        format!("d{}", self.n)
+    }
+
+    fn strukt(&self, name: &str) -> Result<&crate::ast::StructDef, Error> {
+        self.structs.iter().find(|s| s.name == name).ok_or_else(|| {
+            Error::at(self.pos, format!("`{}`: an argument's struct `{name}` must be declared at the top level of the root file", self.ins))
+        })
+    }
+
+    /// The bytes a struct takes in the instruction data: its fields packed.
+    fn packed_size(&self, name: &str) -> Result<u64, Error> {
+        let s = self.strukt(name)?;
+        let mut n = 0;
+        for f in &s.fields {
+            if matches!(f.ty, crate::ast::FieldTy::Scalar(Type::Struct(..))) {
+                return Err(Error::at(self.pos, format!("`{}`: `{name}.{}` is a reference, which an argument can't hold", self.ins, f.name)));
+            }
+            n += f.ty.size();
+        }
+        Ok(n)
+    }
+
+    /// Whether the struct's own layout is its packed one.
+    fn unpadded(&self, name: &str) -> Result<bool, Error> {
+        Ok(self.strukt(name)?.layout().size == self.packed_size(name)?)
+    }
+
+    /// The size of a `Vec` element.
+    fn elem_size(&self, s: &ArgShape) -> Result<u64, Error> {
+        Ok(match s {
+            ArgShape::Int(Type::Bool) => 1,
+            ArgShape::Int(t) => t.bits() as u64 / 8,
+            ArgShape::Pubkey => 32,
+            ArgShape::Struct(n) => {
+                if !self.unpadded(n)? {
+                    return Err(Error::at(self.pos, format!("`{}`: a `Vec<{n}>` needs `{n}` without padding", self.ins))
+                        .help(format!("declare `{n}` `#[repr(C, packed)]`, or order its fields so none needs padding")));
+                }
+                self.packed_size(n)?
+            }
+            _ => return Err(Error::at(self.pos, format!("`{}`: a `Vec`'s elements have a fixed size", self.ins))),
+        })
+    }
+
+    /// Checks the `bool`s of a struct at `base` (an expression): each byte
+    /// 0 or 1.
+    fn check_bools(&mut self, indent: &str, name: &str, base: &str) -> Result<(), Error> {
+        let s = self.strukt(name)?.clone();
+        let mut off = 0;
+        for f in &s.fields {
+            match f.ty {
+                crate::ast::FieldTy::Scalar(Type::Bool) => {
+                    self.out.push_str(&format!("{indent}if sol::load_u8({base} + {off}) > 1 {{\n"));
+                    self.fail(indent, &format!("`{}` must be 0 or 1", f.name));
+                    self.out.push_str(&format!("{indent}}}\n"));
+                }
+                crate::ast::FieldTy::Array(Type::Bool, n) => {
+                    let k = self.fresh();
+                    self.out.push_str(&format!("{indent}let mut {k} = 0u64;\n{indent}while {k} < {n} {{\n{indent}    if sol::load_u8({base} + {off} + {k}) > 1 {{\n"));
+                    self.fail(&format!("{indent}    "), &format!("`{}` must be 0 or 1", f.name));
+                    self.out.push_str(&format!("{indent}    }}\n{indent}    {k} += 1;\n{indent}}}\n"));
+                }
+                _ => {}
+            }
+            off += f.ty.size();
+        }
+        Ok(())
+    }
+
+    /// Decodes one value of `shape` (Rust type `ty`) at `at` into a new
+    /// `let` named `var`, and moves `at` past it.
+    fn value(&mut self, indent: &str, shape: &ArgShape, ty: Type, var: &str) -> Result<(), Error> {
+        let o = indent;
+        match shape {
+            ArgShape::Int(t) => {
+                let size = if *t == Type::Bool { 1 } else { t.bits() as u64 / 8 };
+                self.need(o, &size.to_string());
+                let load = format!("sol::load_u{}(at)", if *t == Type::Bool { 8 } else { t.bits() });
+                if *t == Type::Bool {
+                    self.out.push_str(&format!("{o}if {load} > 1 {{\n"));
+                    self.fail(o, "a `bool` must be 0 or 1");
+                    self.out.push_str(&format!("{o}}}\n{o}let {var} = {load} == 1;\n"));
+                } else if t.is_signed() {
+                    self.out.push_str(&format!("{o}let {var} = {load} as {};\n", t.name()));
+                } else {
+                    self.out.push_str(&format!("{o}let {var} = {load};\n"));
+                }
+                self.out.push_str(&format!("{o}at = at + {size};\n"));
+            }
+            ArgShape::Pubkey | ArgShape::ByteArray(_) => {
+                let n = if let ArgShape::ByteArray(n) = shape { *n } else { 32 };
+                self.need(o, &n.to_string());
+                self.out.push_str(&format!("{o}let {var} = u8::slice_at(at, {n});\n{o}at = at + {n};\n"));
+            }
+            ArgShape::Bytes | ArgShape::Str => {
+                let n = self.fresh();
+                self.need(o, "4");
+                self.out.push_str(&format!("{o}let {n} = sol::load_u32(at) as u64;\n{o}at = at + 4;\n"));
+                self.need(o, &n);
+                if *shape == ArgShape::Str {
+                    self.utf8 = true;
+                    self.out.push_str(&format!("{o}if !__rattle_utf8(at, {n}) {{\n"));
+                    self.fail(o, "a string must be UTF-8");
+                    self.out.push_str(&format!("{o}}}\n{o}let {var} = sol::__str_unchecked(u8::slice_at(at, {n}));\n"));
+                } else {
+                    self.out.push_str(&format!("{o}let {var} = u8::slice_at(at, {n});\n"));
+                }
+                self.out.push_str(&format!("{o}at = at + {n};\n"));
+            }
+            ArgShape::Option(inner) => {
+                let Type::Option(it) = ty else { unreachable!() };
+                let (flag, w) = (self.fresh(), self.fresh());
+                self.need(o, "1");
+                self.out.push_str(&format!("{o}let {flag} = sol::load_u8(at);\n{o}at = at + 1;\n{o}if {flag} > 1 {{\n"));
+                self.fail(o, "an `Option` must start with 0 or 1");
+                self.out.push_str(&format!("{o}}}\n{o}let mut {var}: {} = None;\n{o}if {flag} == 1 {{\n", type_text(ty)));
+                self.value(&format!("{o}    "), inner, *it, &w)?;
+                self.out.push_str(&format!("{o}    {var} = Some({w});\n{o}}}\n"));
+            }
+            ArgShape::Struct(name) => {
+                let size = self.packed_size(name)?;
+                self.need(o, &size.to_string());
+                self.check_bools(o, name, "at")?;
+                if self.unpadded(name)? {
+                    self.out.push_str(&format!("{o}let {var} = {name}::at(at);\n"));
+                } else {
+                    // Copy it, field by field, into its own layout.
+                    let s = self.strukt(name)?.clone();
+                    let layout = s.layout();
+                    let dst = ARG_COPY + self.copy;
+                    self.copy += layout.size.div_ceil(8) * 8;
+                    if self.copy > ARG_COPY_MAX {
+                        return Err(Error::at(self.pos, format!("`{}`: its struct arguments with padding take more than {ARG_COPY_MAX} bytes", self.ins))
+                            .help("declare them `#[repr(C, packed)]`, or order their fields so none needs padding"));
+                    }
+                    let mut from = 0;
+                    for (_, coff, ft) in &layout.fields {
+                        let n = ft.size();
+                        let to = dst + coff;
+                        match n {
+                            1 | 2 | 4 | 8 | 16 if !matches!(ft, crate::ast::FieldTy::Bytes(_) | crate::ast::FieldTy::Array(..)) => {
+                                let w = n * 8;
+                                self.out.push_str(&format!("{o}sol::store_u{w}({to:#x}, sol::load_u{w}(at + {from}));\n"));
+                            }
+                            _ => self.out.push_str(&format!("{o}sol::memcpy({to:#x}, at + {from}, {n});\n")),
+                        }
+                        from += n;
+                    }
+                    self.out.push_str(&format!("{o}let {var} = {name}::at({dst:#x});\n"));
+                }
+                self.out.push_str(&format!("{o}at = at + {size};\n"));
+            }
+            ArgShape::Vec(inner) => {
+                let size = self.elem_size(inner)?;
+                let n = self.fresh();
+                self.need(o, "4");
+                self.out.push_str(&format!("{o}let {n} = sol::load_u32(at) as u64;\n{o}at = at + 4;\n"));
+                // n * size can't overflow: n is below 2^32, size below 2^14.
+                self.need(o, &format!("{n} * {size}"));
+                let elem = match inner.as_ref() {
+                    ArgShape::Int(t) => t.name().to_string(),
+                    ArgShape::Pubkey => "Pubkey".to_string(),
+                    ArgShape::Struct(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                match inner.as_ref() {
+                    ArgShape::Int(Type::Bool) => {
+                        let k = self.fresh();
+                        self.out.push_str(&format!("{o}let mut {k} = 0u64;\n{o}while {k} < {n} {{\n{o}    if sol::load_u8(at + {k}) > 1 {{\n"));
+                        self.fail(&format!("{o}    "), "a `bool` must be 0 or 1");
+                        self.out.push_str(&format!("{o}    }}\n{o}    {k} += 1;\n{o}}}\n"));
+                    }
+                    ArgShape::Struct(s) if self.has_bools(s)? => {
+                        let k = self.fresh();
+                        self.out.push_str(&format!("{o}let mut {k} = 0u64;\n{o}while {k} < {n} {{\n"));
+                        let s = s.clone();
+                        self.check_bools(&format!("{o}    "), &s, &format!("at + {k} * {size}"))?;
+                        self.out.push_str(&format!("{o}    {k} += 1;\n{o}}}\n"));
+                    }
+                    _ => {}
+                }
+                self.out.push_str(&format!("{o}let {var} = {elem}::slice_at(at, {n});\n{o}at = at + {n} * {size};\n"));
+            }
+            ArgShape::Other => {
+                return Err(Error::at(self.pos, format!("`{}`: an instruction's argument can't be a `{}`", self.ins, ty.name())));
+            }
+        }
+        Ok(())
+    }
+
+    fn has_bools(&self, name: &str) -> Result<bool, Error> {
+        Ok(self.strukt(name)?.fields.iter().any(|f| matches!(f.ty, crate::ast::FieldTy::Scalar(Type::Bool) | crate::ast::FieldTy::Array(Type::Bool, _))))
+    }
+}
+
+/// A type as Rattle source writes it.
+fn type_text(t: Type) -> String {
+    match t {
+        Type::Option(i) => format!("Option<{}>", type_text(*i)),
+        Type::Struct(s, false) => format!("&{s}"),
+        Type::Slice(Type::Bytes) => "&[Pubkey]".into(),
+        Type::Slice(Type::Struct(s, _)) => format!("&[{s}]"),
+        t => t.name().to_string(),
+    }
+}
+
+/// The UTF-8 check the dispatcher runs on a `&str` argument: Rust's
+/// definition (no overlong forms, no surrogates, nothing past U+10FFFF).
+const UTF8_CHECK: &str = "
+fn __rattle_utf8(p: u64, n: u64) -> bool {
+    let mut i = 0u64;
+    while i < n {
+        let b = sol::load_u8(p + i) as u64;
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        let mut need = 0u64;
+        let mut lo = 0x80u64;
+        let mut hi = 0xbfu64;
+        if b >= 0xc2 && b <= 0xdf {
+            need = 1;
+        } else if b == 0xe0 {
+            need = 2;
+            lo = 0xa0;
+        } else if b >= 0xe1 && b <= 0xec {
+            need = 2;
+        } else if b == 0xed {
+            need = 2;
+            hi = 0x9f;
+        } else if b == 0xee || b == 0xef {
+            need = 2;
+        } else if b == 0xf0 {
+            need = 3;
+            lo = 0x90;
+        } else if b >= 0xf1 && b <= 0xf3 {
+            need = 3;
+        } else if b == 0xf4 {
+            need = 3;
+            hi = 0x8f;
+        } else {
+            return false;
+        }
+        if n - i <= need {
+            return false;
+        }
+        let mut k = 1u64;
+        while k <= need {
+            let c = sol::load_u8(p + i + k) as u64;
+            if c < lo || c > hi {
+                return false;
+            }
+            lo = 0x80;
+            hi = 0xbf;
+            k += 1;
+        }
+        i += need + 1;
+    }
+    true
+}
+";
+
 /// The size of an argument in the instruction data, and Rattle that reads
 /// one at `at`.
+#[allow(dead_code)]
 fn arg(t: Type, at: &str) -> Option<(u64, String)> {
     Some(match t {
         Type::U8 => (1, format!("sol::load_u8({at})")),
@@ -940,7 +1237,7 @@ fn arg(t: Type, at: &str) -> Option<(u64, String)> {
 }
 
 /// The entry point that dispatches to the `#[instruction(N)]` functions.
-pub fn dispatcher(instrs: &[Instr], errors: &[(String, u64)]) -> Result<String, Error> {
+pub fn dispatcher(instrs: &[Instr], errors: &[(String, u64)], structs: &[crate::ast::StructDef]) -> Result<String, Error> {
     for (i, a) in instrs.iter().enumerate() {
         if let Some(b) = instrs[..i].iter().find(|b| b.tag == a.tag) {
             return Err(Error::at(a.pos, format!("`{}` and `{}` are both instruction {}", b.name, a.name, a.tag)));
@@ -970,33 +1267,42 @@ fn entrypoint(input: u64) -> u64 {
     let mut found = false;
 ",
     );
+    let mut utf8 = false;
     for ins in instrs {
-        let mut size = 1u64;
+        let mut d = Decoder { ins: &ins.name, structs, out: String::new(), n: 0, copy: 0, utf8: false, pos: ins.pos };
+        let ind = "        ";
+        d.out.push_str(&format!("{ind}let end = data + len;\n{ind}let mut at = data + 1;\n"));
         let mut reads = Vec::new();
-        let mut checks = String::new();
-        let mut places: Vec<(String, u64, u64)> = Vec::new();
-        for (pname, t) in &ins.args {
-            let at = format!("data + {size}");
-            let (n, read) = arg(*t, &at)
-                .ok_or_else(|| Error::at(ins.pos, format!("`{}`: an instruction's argument `{pname}` can't be a `{}`", ins.name, t.name())))?;
-            if *t == Type::Bool {
-                checks.push_str(&format!(
-                    "        if sol::load_u8({at}) > 1 {{\n            sol::log(\"{}: `{pname}` must be 0 or 1\");\n            return 101;\n        }}\n",
-                    ins.name
-                ));
+        let mut seeds: Vec<(String, String, String)> = Vec::new();
+        for (i, ((pname, t), shape)) in ins.args.iter().zip(&ins.shapes).enumerate() {
+            let var = format!("v{i}");
+            let start = format!("p{i}");
+            d.out.push_str(&format!("{ind}let {start} = at;\n"));
+            d.value(ind, shape, *t, &var)?;
+            // Where a seed finds the argument: its bytes, without a length.
+            let place = match shape {
+                ArgShape::Int(t) => Some((start.clone(), (if *t == Type::Bool { 1 } else { t.bits() / 8 }).to_string())),
+                ArgShape::Pubkey | ArgShape::ByteArray(_) | ArgShape::Bytes | ArgShape::Str => Some((format!("{var}.as_ptr()"), format!("{var}.len()"))),
+                _ => None,
+            };
+            if let Some((ptr, n)) = place {
+                seeds.push((pname.clone(), ptr, n));
             }
-            reads.push(read);
-            places.push((pname.clone(), size, n));
-            size += n;
+            reads.push(var);
         }
+        d.out.push_str(&format!("{ind}if at != end {{\n"));
+        d.fail(ind, "the instruction data is longer than its arguments");
+        d.out.push_str(&format!("{ind}}}\n"));
+        utf8 |= d.utf8;
+        let mut checks = d.out;
         // The arguments, by name, for seeds that use them (`check` makes
         // sure each one a struct's seeds use is listed).
-        let listed: Vec<&(String, u64, u64)> = places.iter().take(MAX_ARG_SEEDS as usize).collect();
+        let listed: Vec<&(String, String, String)> = seeds.iter().take(MAX_ARG_SEEDS as usize).collect();
         checks.push_str(&format!("        if __RATTLE_ARG_SEEDS != 0 {{\n            sol::store_u64({ARG_DIR:#x}, {});\n", listed.len()));
-        for (j, (pname, off, n)) in listed.iter().enumerate() {
+        for (j, (pname, ptr, n)) in listed.iter().enumerate() {
             let at = ARG_DIR + 8 + 24 * j as u64;
             checks.push_str(&format!(
-                "            sol::store_u64({at:#x}, {:#x});\n            sol::store_u64({:#x}, data + {off});\n            sol::store_u64({:#x}, {n});\n",
+                "            sol::store_u64({at:#x}, {:#x});\n            sol::store_u64({:#x}, {ptr});\n            sol::store_u64({:#x}, {n});\n",
                 arg_hash(pname),
                 at + 8,
                 at + 16
@@ -1007,10 +1313,6 @@ fn entrypoint(input: u64) -> u64 {
         s.push_str(&format!(
             "    if tag == {} {{
         found = true;
-        if len != {size} {{
-            sol::log(\"{}: the instruction data must be {size} bytes\");
-            return 101;
-        }}
 {checks}        let a = {}__try_load();
         if a < 0x1_0000_0000 {{
             r = a;
@@ -1023,7 +1325,6 @@ fn entrypoint(input: u64) -> u64 {
     }}
 ",
             ins.tag,
-            ins.name,
             ins.accounts,
             ins.name,
             ins.accounts,
@@ -1036,7 +1337,33 @@ fn entrypoint(input: u64) -> u64 {
         s.push_str(&format!("    if r == {code} {{\n        sol::log(\"error: {name}\");\n    }}\n"));
     }
     s.push_str("    r\n}\n");
+    if utf8 {
+        s.push_str(UTF8_CHECK);
+    }
     Ok(s)
+}
+
+/// An argument's type in the IDL.
+fn arg_json(shape: &ArgShape) -> String {
+    match shape {
+        ArgShape::Int(t) => json_str(t.name()),
+        ArgShape::Pubkey => json_str("pubkey"),
+        ArgShape::ByteArray(n) => format!("{{ \"bytes\": {n} }}"),
+        ArgShape::Bytes => json_str("bytes"),
+        ArgShape::Str => json_str("string"),
+        ArgShape::Option(i) => format!("{{ \"option\": {} }}", arg_json(i)),
+        ArgShape::Vec(i) => format!("{{ \"vec\": {} }}", arg_json(i)),
+        ArgShape::Struct(s) => format!("{{ \"defined\": {} }}", json_str(s)),
+        ArgShape::Other => json_str("unknown"),
+    }
+}
+
+fn collect_arg_structs(shape: &ArgShape, out: &mut Vec<String>) {
+    match shape {
+        ArgShape::Struct(s) if !out.contains(s) => out.push(s.clone()),
+        ArgShape::Option(i) | ArgShape::Vec(i) => collect_arg_structs(i, out),
+        _ => {}
+    }
 }
 
 /// A JSON string literal.
@@ -1400,6 +1727,10 @@ pub fn check(program: &crate::ast::Program) -> Result<(), Error> {
                 return Err(Error::at(ins.pos, format!("`{}`: `{a}` is a seed, and only the first {MAX_ARG_SEEDS} arguments can be", ins.name)));
             }
             let t = ins.args[k].1;
+            if matches!(ins.shapes.get(k), Some(ArgShape::Option(_) | ArgShape::Struct(_) | ArgShape::Vec(_))) {
+                return Err(Error::at(ins.pos, format!("`{}`: `{a}` is a `{}`, which can't be a seed", ins.name, t.name()))
+                    .help("a seed is an integer, a `Pubkey`, `[u8; N]`, `&[u8]` or `&str`"));
+            }
             match arg_types.iter().find(|x| x.0 == st.name && &x.1 == a) {
                 Some((_, _, t0)) if *t0 != t => {
                     return Err(Error::at(
@@ -1434,6 +1765,7 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             _ => None,
         })
     };
+    let mut arg_structs: Vec<String> = Vec::new();
     let mut out = format!("{{\n  \"idl\": \"rattle/0.1\",\n  \"name\": {},\n  \"instructions\": [", json_str(name));
     // Each account type, resolved, with the discriminator its accounts are
     // checked for.
@@ -1531,10 +1863,10 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         }
         out.push_str(if fields.is_empty() { "],\n" } else { "\n      ],\n" });
         out.push_str("      \"args\": [");
-        for (j, (n, t)) in ins.args.iter().enumerate() {
+        for (j, ((n, _), shape)) in ins.args.iter().zip(&ins.shapes).enumerate() {
             out.push_str(if j == 0 { "\n" } else { ",\n" });
-            let ty = if *t == Type::Bytes { "pubkey" } else { t.name() };
-            out.push_str(&format!("        {{ \"name\": {}, \"type\": {} }}", json_str(n), json_str(ty)));
+            out.push_str(&format!("        {{ \"name\": {}, \"type\": {} }}", json_str(n), arg_json(shape)));
+            collect_arg_structs(shape, &mut arg_structs);
         }
         out.push_str(if ins.args.is_empty() { "]\n    }" } else { "\n      ]\n    }" });
     }
@@ -1596,8 +1928,24 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
         out.push_str(&format!("    {{ \"code\": {c}, \"name\": {}{msg} }}", json_str(n)));
     }
     out.push_str(if errors.is_empty() { "],\n" } else { "\n  ],\n" });
+    // The structs instructions take as arguments, with their fields in
+    // the order the instruction data packs them.
+    out.push_str("  \"types\": [");
+    for (k, name) in arg_structs.iter().enumerate() {
+        out.push_str(if k == 0 { "\n" } else { ",\n" });
+        let s = program.items.iter().find_map(|i| match i {
+            Item::Struct(s) if s.name == *name => Some(s),
+            _ => None,
+        });
+        let fields: Vec<String> = s.map(|s| s.fields.iter().map(|f| {
+            let ty = if f.pubkey { json_str("pubkey") } else { json_type(f.ty) };
+            format!("{{ \"name\": {}, \"type\": {ty} }}", json_str(&f.name))
+        }).collect()).unwrap_or_default();
+        out.push_str(&format!("    {{ \"name\": {}, \"fields\": [{}] }}", json_str(name), fields.join(", ")));
+    }
+    out.push_str(if arg_structs.is_empty() { "],\n" } else { "\n  ],\n" });
     out.push_str(
-        "  \"encoding\": {\n    \"instruction\": \"discriminator as 1 byte, then each argument in order, little-endian, packed with no padding\",\n    \"bool\": \"1 byte, 0 or 1\"\n  }\n}\n",
+        "  \"encoding\": {\n    \"instruction\": \"discriminator as 1 byte, then each argument in order as Borsh encodes it: integers little-endian, packed with no padding\",\n    \"bool\": \"1 byte, 0 or 1\",\n    \"bytes\": \"a u32 length, then the bytes; a string's must be UTF-8\",\n    \"option\": \"1 byte, 0 (None) or 1 (Some, then the value)\",\n    \"vec\": \"a u32 count, then the elements\"\n  }\n}\n",
     );
     out
 }

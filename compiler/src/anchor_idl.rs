@@ -52,6 +52,11 @@ fn size_of(t: &Json) -> u64 {
 fn anchor_type(t: &Json) -> Json {
     match t {
         Json::Str(_) => t.clone(),
+        Json::Obj(_) if !matches!(t.get("option"), Json::Null) => obj(vec![("option", anchor_type(t.get("option")))]),
+        Json::Obj(_) if !matches!(t.get("vec"), Json::Null) => obj(vec![("vec", anchor_type(t.get("vec")))]),
+        Json::Obj(_) if t.get("defined").str().is_some() => {
+            obj(vec![("defined", obj(vec![("name", s(t.get("defined").str().unwrap_or("").replace("::", "_")))]))])
+        }
         Json::Obj(_) => {
             if let Some(n) = t.get("bytes").num() {
                 return obj(vec![("array", Json::Arr(vec![s("u8"), Json::Num(n)]))]);
@@ -168,6 +173,21 @@ pub fn from_idl(own: &str, address: &str, version: &str) -> Result<String, Strin
             ("repr", obj(vec![("kind", s("c"))])),
             ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))])),
         ]));
+    }
+
+    // Argument structs: Borsh structs, their fields packed in order.
+    for st in own.get("types").arr() {
+        let st_name = st.get("name").str().unwrap_or("").replace("::", "_");
+        if types.iter().any(|t: &Json| t.get("name").str() == Some(st_name.as_str())) {
+            return Err(format!("`{st_name}` is both account data and an instruction argument; Anchor's IDL has one type of a name"));
+        }
+        let fields: Vec<Json> = st
+            .get("fields")
+            .arr()
+            .iter()
+            .map(|f| obj(vec![("name", f.get("name").clone()), ("type", anchor_type(f.get("type")))]))
+            .collect();
+        types.push(obj(vec![("name", s(&st_name)), ("type", obj(vec![("kind", s("struct")), ("fields", Json::Arr(fields))]))]));
     }
 
     let mut events = Vec::new();

@@ -300,9 +300,11 @@ directory, so a program never carries where it was built.
 | `&S`, `&mut S` | 1 | a reference to a [struct](#structs) `S` in memory: its address |
 | `()` | 0 | no value |
 | `(A, B, ..)` | up to 4 | a [tuple](#tuples) of integers, `bool`s and struct references |
+| `Option<T>` | 1 + `T`'s | [`Some(value)` or `None`](#options) |
+| `&[T]` | 2 | a [slice](#slices) of integers, `bool`s, `Pubkey`s or structs: an address and a length |
 
 There are no
-references other than `&str`, `&[u8]` and references to structs yet. `T::MAX` and `T::MIN` give an integer type's
+references other than `&str`, slices and references to structs yet. `T::MAX` and `T::MIN` give an integer type's
 limits.
 
 ### Signed integers
@@ -481,6 +483,91 @@ fn sum(t: (u64, u64)) -> u64 {
 }
 
 fn entrypoint() -> u64 {
+    0
+}
+```
+
+### Options
+
+`Option<T>` holds a `T` or nothing, for `T` an integer, `bool`, `&str`,
+`&[u8]` (or `Pubkey`), a slice or a struct reference. `Some(v)` and
+`None` make one (`None` where the type is known: a `let` with its type,
+an argument, a return value); `is_some()`, `is_none()`, `unwrap()`,
+`expect("message")` and `unwrap_or(default)` read one, and `if let` and
+`while let` take one apart. `unwrap()` of a `None` panics with Rust's
+message, `called `Option::unwrap()` on a `None` value`; `expect` with its
+own. An `Option` is a word saying which, then `T`'s words, so it can be a
+parameter, a local, or a function's result.
+
+```rust
+use sol::log_u64;
+
+fn half(x: u64) -> Option<u64> {
+    if x % 2 == 0 { Some(x / 2) } else { None }
+}
+
+fn entrypoint() -> u64 {
+    let mut found = 0u64;
+    if let Some(h) = half(10) {
+        found = h;
+    }
+    let none: Option<u64> = None;
+    let mut n = 0u64;
+    while let Some(h) = half(n + 4) {
+        n += 2;
+        if h > 6 { break; }
+    }
+    log_u64(found, half(7).unwrap_or(99), none.is_none() as u64, n, 0);
+    0
+}
+```
+
+`if let` and `while let` match `Some(x)` (or `Some(mut x)`, `Some(_)`)
+and `None`; `match` on an `Option` isn't supported yet.
+
+```rust,compile_fail
+// error: `None` of what?
+fn entrypoint() -> u64 {
+    let x = None;
+    0
+}
+```
+
+### Slices
+
+`&[T]` is a run of `T`s in memory, one after another with no padding: an
+address and a length. `&[u8]` is the byte slice; `T` can also be another
+integer type, `bool`, `Pubkey` (32 bytes each, read as a `&[u8]`) or a
+struct (each element read as a `&S`, `S::SIZE` bytes apart). An
+`#[instruction]`'s `Vec<T>` argument is one; `T::slice_at(address, len)`
+makes one over memory you have checked, and stops the program with
+`slice too long` if `len` elements past `address` would run past the end
+of the address space. `s[i]` reads element `i` after checking it is
+below `s.len()` (`index out of bounds` otherwise), `s.is_empty()` says
+whether there are none, and `s.as_ptr()` is the address. Slices are read
+only.
+
+```rust
+use sol::*;
+
+#[repr(C, packed)]
+struct Leg { price: u64, side: bool }
+
+fn entrypoint() -> u64 {
+    store_u64(0x3_0000_0000, 7);
+    store_u64(0x3_0000_0008, 9);
+    let xs = u64::slice_at(0x3_0000_0000, 2);
+    let legs = Leg::slice_at(0x3_0000_0000, 1);
+    log_u64(xs[0] + xs[1], xs.len(), legs[0].price, 0, 0);
+    0
+}
+```
+
+```rust,compile_fail
+// error: can only assign to an element of a struct's array field
+fn entrypoint() -> u64 {
+    let xs = u64::slice_at(0x3_0000_0000, 2);
+    xs[0] = 1;
     0
 }
 ```
@@ -933,6 +1020,7 @@ of the runtime's syscalls.
 | `load_u8/u16/u32/u64/u128(addr: u64) -> uN` | reads memory, little-endian | `ldxb/h/w/dw` (two for `u128`) |
 | `store_u8/u16/u32/u64/u128(addr: u64, value: uN)` | writes memory, little-endian | `stxb/h/w/dw` (two for `u128`) |
 | `slot() -> u64` | the current slot, from the clock sysvar | `sol_get_clock_sysvar` |
+| `walk_table() -> u64`, `generated_loading() -> bool` | the generated loading's table, and whether it has run: see [For libraries](#for-libraries) | none |
 | `sha256(data: &[u8], out: u64)` | writes the SHA-256 digest of `data` (a `&[u8]` or `&str`) to the 32 bytes at `out` | `sol_sha256` |
 | `rent_minimum(len: u64) -> u64` | the lamports an account of `len` data bytes needs to be rent-exempt, as the runtime's `minimum_balance`, from the rent sysvar | `sol_get_rent_sysvar` |
 | `rent_lamports_per_byte_year() -> u64` | the rent sysvar's lamports per byte-year | `sol_get_rent_sysvar` |
@@ -960,7 +1048,7 @@ The memory a program can reach:
 | Read-only data (string literals) | `0x0` | the compiler's own |
 | The program's code | `0x1_0000_0000` | none |
 | The stack | `0x2_0000_0000` | the compiler's own |
-| The heap, 32 KiB | `0x3_0000_0000` | read and write |
+| The heap, 32 KiB | `0x3_0000_0000` | read and write; with `#[instruction]`s or `#[accounts]` loading its last 4 KiB (from `0x3_0000_7000`: argument copies, events, the loaded struct, the walk table) are the generated code's |
 | The input: accounts and instruction data | `0x4_0000_0000` (the entry point's `input`) | read; write to writable accounts |
 
 **The compiler's own regions are off limits.** Reading or writing the stack,
@@ -1235,11 +1323,56 @@ the program's id.
 
 **`#[instruction(N)] fn f(accounts: &S, args..) -> u64`** makes `f` the
 handler of instruction `N` (0 to 255). The program's entry point is then
-generated: it reads the first byte of the instruction data, checks the
-data's length against the arguments (integers and `bool`, little-endian,
-packed after the first byte), loads and checks the accounts, and calls the
+generated: it reads the first byte of the instruction data, decodes the
+arguments after it, loads and checks the accounts, and calls the
 handler. Instructions belong at the top level of the root file, and a
-program with them has no entry point of its own.
+program with them has no entry point of its own. An `#[accounts]` struct
+may declare no accounts, for an instruction that takes none.
+
+The arguments are laid out as Borsh lays them out, so Anchor's and
+Codama's clients, and the `borsh` crate, encode them:
+
+| Argument | In the instruction data | The handler gets |
+|---|---|---|
+| integers, `bool` | little-endian, of their width; a `bool` 0 or 1 | the value |
+| `Pubkey`, `[u8; N]` | 32 or N bytes | a `&[u8]` over them |
+| `&[u8]` (or `Vec<u8>`) | a `u32` length, then the bytes | a `&[u8]` over them |
+| `&str` | a `u32` length, then the bytes, which must be UTF-8 | a `&str` over them |
+| `Option<T>` | a byte, 0 (`None`) or 1 (`Some`, then a `T`) | an `Option<T>` |
+| `&S` for a struct `S` | its fields in order, without padding; each `bool` 0 or 1 | a `&S`: over the data when `S` has no padding, else over a copy |
+| `Vec<T>` for `T` an integer, `bool`, `Pubkey` or a struct without padding | a `u32` count, then the elements | a `&[T]` over them |
+
+Decoding is strict: every length is checked against the data that is
+left (a length can't overflow: it is below 2^32, and an element at most
+10 KiB), a `bool` must be 0 or 1, an `Option` must start with 0 or 1, a
+string must be UTF-8 as Rust defines it, and the data must end exactly
+where the arguments do. Anything else logs what was wrong (`swap: the
+instruction data is too short`, `.. is longer than its arguments`, `..
+`open` must be 0 or 1`, `.. a string must be UTF-8`) and returns 101,
+before any account is loaded. A struct argument must be declared at the
+top level of the root file and hold no references; one with padding is
+copied into its `#[repr(C)]` layout in the heap's 1 KiB below the event
+buffer (`0x3_0000_7000`), at most 1 KiB of them per instruction, so
+programs that take such arguments must not use that range. A seed
+(`args.name`) can be an integer, `Pubkey`, `[u8; N]`, `&[u8]` or `&str`
+argument: its bytes, without a length.
+
+```rust
+use sol::*;
+
+#[accounts]
+struct Nothing {}
+
+#[repr(C)]
+struct Order { price: u64, size: u32, buy: bool }
+
+#[instruction(0)]
+fn place(a: &Nothing, owner: Pubkey, memo: &str, limit: Option<u64>, order: &Order, fills: Vec<u64>) -> u64 {
+    log(memo);
+    log_u64(owner[0] as u64, limit.unwrap_or(0), order.price, fills.len(), 0);
+    0
+}
+```
 
 A failed check returns its own error code and logs which account failed
 and why, for example `account `pool` (1): must be writable`; the codes are
@@ -1256,6 +1389,45 @@ and `next_account` work on a loaded account's `name_info as u64` (or `name as u6
 an `Account`). `account(input, i)` walks the input; for an account
 passed twice it gives the header of the first, and `next_account`
 aborts rather than read a repeated account's short entry as a header.
+
+#### For libraries
+
+Two things the generated loading does are a stable interface, which a
+library such as a standard library may rely on and which this compiler
+keeps from release to release:
+
+- **Each account's starting data length is at its header + 4**, a `u32`,
+  written by the walk before any handler runs, for every account that
+  isn't a duplicate; the runtime leaves those bytes as padding. It stays
+  the length the account had when the program started, whatever a realloc
+  does to the length at header + 80.
+- **`sol::generated_loading()`** is `true` once the walk has run, so in
+  every `#[instruction]` handler and in a program's own entry point after
+  `S::load(input)`, and `false` in a program that never loads accounts
+  this way (the heap starts zeroed). It reads the walk table's second
+  word, the address of the instruction data's length, at
+  **`sol::walk_table()`** + 8; `walk_table()` is `0x3_0000_7df0`. The
+  table's first word is the number of accounts, and from + 16 come the
+  first 64 accounts' header addresses (0 for a duplicate).
+
+Use the two builtins rather than the address, which they name:
+
+```rust
+use sol::*;
+
+#[accounts]
+struct Pay { #[signer] user: Account, vault: Account }
+
+#[instruction(0)]
+fn pay(a: &Pay) -> u64 {
+    if !generated_loading() {
+        abort();
+    }
+    let header = load_u64(walk_table() + 16 + 8);
+    log_u64(load_u32(header + 4) as u64, a.vault.data_len, 0, 0, 0);
+    0
+}
+```
 
 ### Events
 
@@ -1468,7 +1640,7 @@ Each of these is refused with an error that says so:
 | enum variants with data | `` enum variants with data aren't supported yet `` |
 | `impl`, traits, generics, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
 | tuple parameters, struct values, arrays as values | `` a tuple can't be a parameter ``, `` struct values .. ``, `` `a` is an array .. `` |
-| `if let`, `while let`, `?`, loop labels | `` `if let` isn't supported yet `` and the like |
+| `?`, loop labels, `if let` on anything but an `Option` | `` `if let` matches an `Option` `` and the like |
 | `type`, `static`, `unsafe` | `` type aliases aren't supported yet `` and the like |
 | macros such as `println!` | ``macro `println!` is not supported`` |
 | references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |

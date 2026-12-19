@@ -4,6 +4,43 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Language
+- Instruction arguments beyond integers and `bool`, in Borsh's layout:
+  `Pubkey`, `[u8; N]`, `&[u8]` (or `Vec<u8>`), `&str`, `Option<T>`,
+  `&S` for a plain struct (copied into its `#[repr(C)]` layout when it
+  has padding) and `Vec<T>` of integers, `bool`s, `Pubkey`s or unpadded
+  structs, which a handler reads as a bounds-checked slice. Decoding is
+  strict: every length is checked against the data left, `bool`s and
+  `Option` tags must be 0 or 1, strings must be UTF-8, and the data must
+  end where the arguments do; anything else logs why and returns 101.
+  Such arguments can be seeds (their bytes). Tests in the VM with
+  `borsh`-encoded data, every short prefix, a byte too many, bad tags,
+  bad lengths (up to `u32::MAX`) and invalid UTF-8.
+  The differential generator makes `Option`s and slices too; 2 x 100k
+  cases, 0 differ.
+- `Option<T>`: `Some`, `None`, `is_some`, `is_none`, `unwrap`, `expect`,
+  `unwrap_or`, and `if let` / `while let` on `Some(x)` and `None`.
+- Slices `&[T]` of integers, `bool`s, `Pubkey`s and structs:
+  `T::slice_at(address, len)` (refused if it would wrap the address
+  space), `s[i]` (bounds-checked), `len`, `is_empty`, `as_ptr`.
+- An `#[accounts]` struct may declare no accounts.
+- `sol::walk_table()` and `sol::generated_loading()` name the generated
+  loading's table and say whether it ran; with each account's starting
+  data length at its header + 4, they are now a documented, tested,
+  stable interface for libraries (LANGUAGE.md, "For libraries").
+
+### Tests
+- The differential test counts a VM run that used all its compute units
+  as out of compute even when the log limit dropped the runtime's
+  message (it had reported a difference).
+
+### IDL
+- The new arguments in both formats: `pubkey`, `{ "bytes": N }`,
+  `bytes`, `string`, `option`, `vec`, `defined`, with a `types` section
+  for argument structs. `scripts/anchor-idl-check` encodes an
+  instruction with each kind with Anchor's coder and checks it against
+  the `borsh` crate's bytes, which the program decodes.
+
 ### Optimizer
 - A product of two u128 values that are each a cast from an unsigned
   integer of at most 64 bits (`(a as u128) * (b as u128)`) is one wide

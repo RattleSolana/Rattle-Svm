@@ -1924,6 +1924,7 @@ version = "0.3.0"
 name = "rattle-svm-harness"
 version = "0.0.0"
 dependencies = [
+ "borsh",
  "litesvm",
  "rattle-svm",
  "serde_json",

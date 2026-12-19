@@ -19,3 +19,6 @@ import json, base64, struct, sys
 d = json.load(open(sys.argv[1]))
 print(base64.b64encode(bytes(d['events'][0]['discriminator']) + bytes([5] * 32) + struct.pack('<Q', 42) + bytes([1])).decode())" "$out/p.json")"
 node check.mjs "$out/p.json" "$event"
+"$root/target/release/rattle-svm" build "$root/compiler/tests/programs/anchor_args.rt" -o "$out/a.so" \
+    --idl "$out/a.json" --idl-format anchor --address 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin
+node args.mjs "$out/a.json"

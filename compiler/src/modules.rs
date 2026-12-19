@@ -453,7 +453,7 @@ impl Resolver<'_> {
     /// (a builtin, `u64::MAX`, or an unknown name in the root file, which
     /// it reports).
     fn lookup(&self, path: &[String], pos: Pos) -> Result<Option<Target>, Error> {
-        if path[0] == "sol" || (path.len() == 2 && Type::from_name(&path[0]).is_some()) {
+        if path[0] == "sol" || (path.len() == 2 && (Type::from_name(&path[0]).is_some() || path[0] == "Pubkey")) {
             return Ok(None);
         }
         match follow(self.modules, self.scopes, self.module, path, pos) {
@@ -465,11 +465,11 @@ impl Resolver<'_> {
 
     /// A path in an expression or a call, rewritten to a qualified name.
     fn path(&self, path: &mut Vec<String>, pos: Pos) -> Result<(), Error> {
-        if path.len() == 1 && self.is_local(&path[0]) {
+        if path.len() == 1 && (self.is_local(&path[0]) || path[0] == "Some" || path[0] == "None") {
             return Ok(());
         }
         // `S::at` and `S::SIZE` for a struct `S`, wherever it is.
-        if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
+        if path.len() >= 2 && (matches!(path.last().map(String::as_str), Some("at" | "SIZE" | "load" | "slice_at")) || path.last().is_some_and(|l| l.starts_with("__emit__"))) {
             if let Ok(Some(Target::Item { full, kind: Kind::Struct, .. })) = self.lookup(&path[..path.len() - 1], pos) {
                 let last = path.last().cloned().unwrap_or_default();
                 // `S::load(input)` for an `#[accounts]` struct: its loader;
@@ -502,6 +502,11 @@ impl Resolver<'_> {
     }
 
     fn ty(&self, t: Type, pos: Pos) -> Result<Type, Error> {
+        match t {
+            Type::Option(inner) => return Ok(Type::option(self.ty(*inner, pos)?)),
+            Type::Slice(inner) => return Ok(Type::slice(self.ty(*inner, pos)?)),
+            _ => {}
+        }
         let Type::Struct(name, mutable) = t else { return Ok(t) };
         let path: Vec<String> = name.split("::").map(str::to_string).collect();
         match self.lookup(&path, pos)? {

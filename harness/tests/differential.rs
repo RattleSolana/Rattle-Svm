@@ -675,6 +675,34 @@ impl Gen {
                     _ => format!("({l} {op} {r})"),
                 }
             }
+            // An `Option`, made and taken apart: `unwrap_or`, `if let`,
+            // and, when risky, `unwrap` of a `None`.
+            1 if self.rng.chance(30) => {
+                let a = self.int_expr(ty, d, true);
+                let b = self.int_expr(ty, d, true);
+                let c = self.bool_expr(d);
+                let o = format!("opt{}", self.rng.below(1_000_000));
+                let make = format!("let {o}: Option<{}> = if {c} {{ Some({a}) }} else {{ None }};", ty.name());
+                match self.rng.below(3) {
+                    0 => format!("{{ {make} {o}.unwrap_or({b}) }}"),
+                    1 => format!("{{ {make} if let Some(x) = {o} {{ x }} else {{ {b} }} }}"),
+                    _ if self.rng.chance(self.danger) => format!("{{ {make} {o}.unwrap() }}"),
+                    _ => format!("{{ {make} if {o}.is_some() {{ {o}.unwrap() }} else {{ {b} }} }}"),
+                }
+            }
+            // A slice over the heap, read at an index that may be past its
+            // end.
+            2 if self.rng.chance(25) => {
+                let n = 1 + self.rng.below(6);
+                let off = self.rng.below(8) * 8;
+                let i = if self.rng.chance(self.danger) { self.rng.below(n + 2) } else { self.rng.below(n) };
+                let s = format!("{}::slice_at({HEAP:#x} + {off}, {n})", ty.name());
+                match self.rng.below(3) {
+                    0 => format!("{s}[{i}]"),
+                    1 => format!("{s}[({}) as u64 % {}]", self.int_expr(Ty::U8, d, false), n + if self.rng.chance(self.danger) { 1 } else { 0 }),
+                    _ => format!("({s}.len() as {})", ty.name()),
+                }
+            }
             0..=4 => {
                 let op = *self.rng.pick(&["+", "-", "*", "/", "%", "&", "|", "^", "+", "-", "*"]);
                 let l = self.int_expr(ty, d, false);
@@ -1575,6 +1603,9 @@ fn run_vm(program: &[u8]) -> VmRun {
     let tx = Transaction::new(&[&payer], msg, svm.latest_blockhash());
     let (ok, logs, err) = match svm.send_transaction(tx) {
         Ok(meta) => (true, meta.logs, String::new()),
+        // Past the log limit the runtime's "exceeded CUs" is dropped too;
+        // the units used say it ran out.
+        Err(failed) if failed.meta.compute_units_consumed >= 200_000 => (false, failed.meta.logs, "ComputationalBudgetExceeded".to_string()),
         Err(failed) => (false, failed.meta.logs, format!("{:?}", failed.err)),
     };
     // Past the limit the runtime drops each message that doesn't fit, but
@@ -1657,7 +1688,7 @@ fn the_generator_is_deterministic() {
 /// few hundred programs, each of these appears.
 #[test]
 fn the_generator_covers_its_constructs() {
-    let programs: Vec<String> = (0..500).map(generate).collect();
+    let programs: Vec<String> = (0..1000).map(generate).collect();
     for needle in [
         "u128",
         "i128",
@@ -1720,6 +1751,9 @@ fn the_generator_covers_its_constructs() {
         "in 0..arr",
         "] += ",
         ": [i64; ",
+        ".unwrap_or(",
+        "if let Some(x)",
+        "::slice_at(",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }
