@@ -44,10 +44,11 @@ Every implementation logs the same lines, through the same two syscalls:
 and a swap twice. Anchor also logs the instruction's name (`Instruction:
 SwapXForY`, its default), one more call. Those calls are a fixed cost on
 each side, and a large share of these small programs, so here are the
-units without them (`cu_without_log_syscalls` in
-[`results.json`](results.json), the reported units less 100 per log call
-counted from the sources; `rattle-svm profile` shows the same 200 units
-in syscalls for a Rattle swap):
+units without them (`log_syscall_cu` and `cu_without_log_syscalls` in
+[`results.json`](results.json): the runner prices each call's
+`Program log:` lines as the VM does, the larger of 100 and the message's
+length for a message and 100 for a line of numbers; `rattle-svm profile`
+shows the same 200 units in syscalls for a Rattle swap):
 
 | Program | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
 |---|---:|---:|---:|---:|

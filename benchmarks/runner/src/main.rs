@@ -83,6 +83,11 @@ struct Vm {
 struct Outcome {
     ok: bool,
     cu: u64,
+    /// What the call's log syscalls cost, from its log: each
+    /// `Program log: ` line is one `sol_log_` (the larger of 100 units and
+    /// the message's length) or `sol_log_64_` (100 units, its line five
+    /// hex numbers).
+    log_cu: u64,
     numbers: Option<String>,
     code: Option<u32>,
 }
@@ -102,12 +107,18 @@ impl Vm {
         self.svm.expire_blockhash();
         let tx = Transaction::new(&[&self.payer], Message::new(&[ix], Some(&self.payer.pubkey())), self.svm.latest_blockhash());
         let numbers = |logs: &[String]| logs.iter().find(|l| l.starts_with("Program log: 0x")).cloned();
+        let log_cu = |logs: &[String]| -> u64 {
+            logs.iter()
+                .filter_map(|l| l.strip_prefix("Program log: "))
+                .map(|m| if m.starts_with("0x") { 100 } else { (m.len() as u64).max(100) })
+                .sum()
+        };
         match self.svm.send_transaction(tx) {
-            Ok(m) => Outcome { ok: true, cu: m.compute_units_consumed, numbers: numbers(&m.logs), code: None },
+            Ok(m) => Outcome { ok: true, cu: m.compute_units_consumed, log_cu: log_cu(&m.logs), numbers: numbers(&m.logs), code: None },
             Err(e) => {
                 let text = format!("{:?}", e.err);
                 let code = text.find("Custom(").map(|at| text[at + 7..].split(')').next().unwrap().parse().unwrap());
-                Outcome { ok: false, cu: e.meta.compute_units_consumed, numbers: numbers(&e.meta.logs), code }
+                Outcome { ok: false, cu: e.meta.compute_units_consumed, log_cu: log_cu(&e.meta.logs), numbers: numbers(&e.meta.logs), code }
             }
         }
     }
@@ -191,6 +202,10 @@ struct Run {
     hello_cu: u64,
     counter_cu: Vec<u64>,
     swap_cu: Vec<u64>,
+    /// The same calls' log syscall units.
+    hello_log: u64,
+    counter_log: Vec<u64>,
+    swap_log: Vec<u64>,
     init_cu: u64,
     /// (scenario, ok, custom code, numeric log, resulting state).
     behaviour: Vec<(String, bool, Option<u32>, Option<String>, String)>,
@@ -207,6 +222,7 @@ fn run_all(root: &str, kind: Kind) -> Run {
     let o = hello(&mut vm);
     assert!(o.ok, "{kind:?} hello failed");
     run.hello_cu = o.cu;
+    run.hello_log = o.log_cu;
 
     let mut vm = Vm::new(root, kind, "counter");
     let c = counter_account(&mut vm, 0, true);
@@ -214,6 +230,7 @@ fn run_all(root: &str, kind: Kind) -> Run {
         let o = increment(&mut vm, c, true);
         record(&mut run, &format!("increment {i}"), &o, count(&vm, &c).to_string());
         run.counter_cu.push(o.cu);
+        run.counter_log.push(o.log_cu);
     }
     let c = counter_account(&mut vm, 0, false);
     let o = increment(&mut vm, c, true);
@@ -250,6 +267,7 @@ fn run_all(root: &str, kind: Kind) -> Run {
         record(&mut run, &format!("swap {i}"), &o, format!("{:?}", reserves(&vm, &p)));
         assert!(o.ok, "{kind:?} swap {i} failed");
         run.swap_cu.push(o.cu);
+        run.swap_log.push(o.log_cu);
     }
     run
 }
@@ -292,6 +310,12 @@ fn main() {
                 _ => mean(&run.swap_cu),
             }
             .round();
+            let log_cu = match program {
+                "hello" => run.hello_log as f64,
+                "counter" => mean(&run.counter_log),
+                _ => mean(&run.swap_log),
+            }
+            .round();
             // ProgramData = 45-byte loader header + the program; the CLI
             // reserves twice the program's length by default.
             let deploy = rent.minimum_balance_for_rent_exemption(45 + size);
@@ -307,9 +331,10 @@ fn main() {
             }
             first = false;
             json.push_str(&format!(
-                "    {{\"program\": \"{program}\", \"implementation\": \"{}\", \"key\": \"{}\", \"size\": {size}, \"cu\": {cu}, \"deploy_lamports\": {deploy}, \"deploy_lamports_cli_2x\": {deploy_2x}{}}}",
+                "    {{\"program\": \"{program}\", \"implementation\": \"{}\", \"key\": \"{}\", \"size\": {size}, \"cu\": {cu}, \"deploy_lamports\": {deploy}, \"deploy_lamports_cli_2x\": {deploy_2x}, \"log_syscall_cu\": {log_cu}, \"cu_without_log_syscalls\": {}{}}}",
                 kind.name(),
                 kind.key(),
+                cu - log_cu,
                 if program == "amm" {
                     format!(", \"init_cu\": {}, \"swap_cu_min\": {}, \"swap_cu_max\": {}", run.init_cu, run.swap_cu.iter().min().unwrap(), run.swap_cu.iter().max().unwrap())
                 } else {
