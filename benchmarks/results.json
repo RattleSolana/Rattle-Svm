@@ -4,11 +4,11 @@
     {"program": "hello", "implementation": "Anchor", "key": "anchor", "size": 50088, "cu": 288, "deploy_lamports": 129422075, "deploy_lamports_cli_2x": 258398675},
     {"program": "hello", "implementation": "Rust (solana-program)", "key": "native", "size": 10552, "cu": 154, "deploy_lamports": 27616875, "deploy_lamports_cli_2x": 54788275},
     {"program": "hello", "implementation": "Rust (pinocchio, no_std)", "key": "pinocchio", "size": 3456, "cu": 107, "deploy_lamports": 9344675, "deploy_lamports_cli_2x": 18243875},
-    {"program": "counter", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 3624, "cu": 346, "deploy_lamports": 9777275, "deploy_lamports_cli_2x": 19109075},
+    {"program": "counter", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 3472, "cu": 327, "deploy_lamports": 9385875, "deploy_lamports_cli_2x": 18326275},
     {"program": "counter", "implementation": "Anchor", "key": "anchor", "size": 83568, "cu": 1510, "deploy_lamports": 215633075, "deploy_lamports_cli_2x": 430820675},
     {"program": "counter", "implementation": "Rust (solana-program)", "key": "native", "size": 11000, "cu": 607, "deploy_lamports": 28770475, "deploy_lamports_cli_2x": 57095475},
     {"program": "counter", "implementation": "Rust (pinocchio, no_std)", "key": "pinocchio", "size": 4832, "cu": 256, "deploy_lamports": 12887875, "deploy_lamports_cli_2x": 25330275},
-    {"program": "amm", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 10696, "cu": 752, "deploy_lamports": 27987675, "deploy_lamports_cli_2x": 55529875, "init_cu": 420, "swap_cu_min": 741, "swap_cu_max": 765},
+    {"program": "amm", "implementation": "Rattle (rattle-svm)", "key": "rattle", "size": 10200, "cu": 697, "deploy_lamports": 26710475, "deploy_lamports_cli_2x": 52975475, "init_cu": 388, "swap_cu_min": 688, "swap_cu_max": 710},
     {"program": "amm", "implementation": "Anchor", "key": "anchor", "size": 102616, "cu": 2100, "deploy_lamports": 264681675, "deploy_lamports_cli_2x": 528917875, "init_cu": 2224, "swap_cu_min": 2030, "swap_cu_max": 2118},
     {"program": "amm", "implementation": "Rust (solana-program)", "key": "native", "size": 19344, "cu": 1111, "deploy_lamports": 50256275, "deploy_lamports_cli_2x": 100067075, "init_cu": 634, "swap_cu_min": 1040, "swap_cu_max": 1128},
     {"program": "amm", "implementation": "Rust (pinocchio, no_std)", "key": "pinocchio", "size": 12104, "cu": 743, "deploy_lamports": 31613275, "deploy_lamports_cli_2x": 62781075, "init_cu": 272, "swap_cu_min": 672, "swap_cu_max": 760}

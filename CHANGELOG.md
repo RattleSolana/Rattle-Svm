@@ -28,6 +28,12 @@ the first release is tagged.
 - Functions take up to 32 words of arguments: past five, the fifth register
   points at the rest in the caller's frame.
 - Functions may return a `u128`.
+- An optimizer, on by default (`--no-opt` turns it off): the most-used
+  stack slots in registers r6..r9, copy and constant propagation, constant
+  folding, store-to-load forwarding, dead code and dead stores, unreachable
+  code, jump chains, and peepholes for comparisons and copies. AMM swap
+  987 to 697 compute units, counter increment 480 to 327, hello 110 to 105;
+  every program smaller.
 
 ### Examples
 - `amm.rt` and `bonding_curve.rt` do their `mul_div` with `u128` instead of

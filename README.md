@@ -187,16 +187,15 @@ anything is measured. [Full results, method and caveats](benchmarks/).
 
 | | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
 |---|---:|---:|---:|---:|
-| hello: size | **776 B** | 3,456 B | 10,552 B | 50,088 B |
-| counter: size | **4,728 B** | 4,832 B | 11,000 B | 83,568 B |
-| counter: compute units | 480 | **256** | 607 | 1,510 |
-| AMM swap: compute units | 987 | **743** | 1,111 | 2,100 |
+| hello: size | **736 B** | 3,456 B | 10,552 B | 50,088 B |
+| counter: size | **3,472 B** | 4,832 B | 11,000 B | 83,568 B |
+| counter: compute units | 327 | **256** | 607 | 1,510 |
+| AMM swap: compute units | **697** | 743 | 1,111 | 2,100 |
 
-Rattle makes the smallest small programs, so they're the cheapest to deploy.
-On compute it beats standard Rust and Anchor on the AMM swap, and loses to
-minimal Rust: 1.9× on the counter and 1.3× on the swap, because rattle-svm
-doesn't optimize yet. (The swap cost 7,056 units before rattle-svm had
-`u128` and divided one bit at a time.)
+Rattle makes the smallest programs of the four, so they're the cheapest to
+deploy. On compute it beats all three on the AMM swap and loses to minimal
+Rust on the counter (327 vs 256 units). The swap cost 7,056 units before
+rattle-svm had `u128`, and 987 before its optimizer.
 
 ## One file, two tools
 

@@ -23,8 +23,11 @@
 //!    leaves it), moves of a register to itself, code no path reaches, jumps to the next
 //!    instruction; a jump to a jump goes straight to the end of the chain,
 //!    and a jump to an `exit` becomes one.
+//! 6. **Peepholes**: a comparison made into a `bool` only to be tested
+//!    becomes one conditional jump, and a value loaded into one register
+//!    only to be copied to another is loaded into the other.
 //!
-//! Steps 2 to 5 repeat until nothing changes. Nothing here reorders memory
+//! Steps 2 to 6 repeat until nothing changes. Nothing here reorders memory
 //! accesses, or removes a call, a store other than to a private stack slot,
 //! or an instruction that can fail (a division by a register, a load or
 //! store outside the stack).
@@ -253,6 +256,10 @@ pub fn optimize(out: &mut Output) {
         changed |= opt.compact(&mut starts, &mut entry);
         for (s, e) in opt.ranges(&starts) {
             changed |= opt.dead_code(s, e);
+        }
+        changed |= opt.compact(&mut starts, &mut entry);
+        for (s, e) in opt.ranges(&starts) {
+            changed |= opt.peephole(s, e);
         }
         changed |= opt.compact(&mut starts, &mut entry);
         if !changed {
@@ -766,6 +773,92 @@ impl Optimizer {
                 self.nodes[k].dead = true;
                 changed = true;
             }
+        }
+        changed
+    }
+
+    /// Two peepholes that need liveness:
+    ///
+    /// * A comparison made into a `bool` and then tested,
+    ///   `mov x, 1; jCC a, b, +1; mov x, 0; jeq x, 0, L`, becomes one jump,
+    ///   `jNOT-CC a, b, L` (or `jCC` for `jne x, 0, L`), when nothing reads
+    ///   `x` afterwards.
+    /// * A value loaded into one register and only copied to another,
+    ///   `ldx a, [..]; mov b, a`, is loaded into the other.
+    fn peephole(&mut self, s: usize, e: usize) -> bool {
+        let slots = self.private_slots(s, e).unwrap_or_default();
+        let live_in = self.liveness(s, e, &slots);
+        // How many jumps lead to each node.
+        let mut into = vec![0u32; self.nodes.len() + 1];
+        for n in &self.nodes {
+            if let (Some(t), false) = (n.target, is_call(&n.insn)) {
+                into[t] += 1;
+            }
+        }
+        let inverse = |op: u8| match op {
+            0x10 => Some(0x50),
+            0x50 => Some(0x10),
+            0x20 => Some(0xb0),
+            0xb0 => Some(0x20),
+            0x30 => Some(0xa0),
+            0xa0 => Some(0x30),
+            _ => None,
+        };
+        let mut changed = false;
+        let mut k = s;
+        while k < e {
+            if k + 3 < e {
+                let [n0, n1, n2, n3] = [self.nodes[k], self.nodes[k + 1], self.nodes[k + 2], self.nodes[k + 3]];
+                let x = n0.insn.dst;
+                let reads_x = n1.insn.dst == x || (is_reg_form(n1.insn.opc) && n1.insn.src == x);
+                let shape = n0.insn.opc == sbpf::MOV64_K
+                    && n0.insn.imm == 1
+                    && is_cond(&n1.insn)
+                    && n1.target == Some(k + 3)
+                    && !reads_x
+                    && n2.insn == Insn::new(sbpf::MOV64_K, x, 0, 0, 0)
+                    && matches!(n3.insn.opc, sbpf::JEQ_K | sbpf::JNE_K)
+                    && n3.insn.dst == x
+                    && n3.insn.imm == 0
+                    && into[k + 1] == 0
+                    && into[k + 2] == 0
+                    && into[k + 3] == 1;
+                let cc = inverse(n1.insn.opc & 0xf0);
+                if shape && cc.is_some() && self.live_out(k + 3, s, e, &live_in) & (1u128 << x) == 0 {
+                    let op = if n3.insn.opc == sbpf::JEQ_K { cc.unwrap() } else { n1.insn.opc & 0xf0 };
+                    let mut j = n1;
+                    j.insn.opc = (n1.insn.opc & 0x0f) | op;
+                    j.target = n3.target;
+                    self.nodes[k + 1] = j;
+                    for d in [k, k + 2, k + 3] {
+                        self.nodes[d].dead = true;
+                    }
+                    changed = true;
+                    k += 4;
+                    continue;
+                }
+            }
+            if k + 1 < e {
+                let (n0, n1) = (self.nodes[k], self.nodes[k + 1]);
+                let a = n0.insn.dst;
+                let loads = matches!(class(n0.insn.opc), LDX)
+                    || matches!(n0.insn.opc, sbpf::MOV64_K | sbpf::MOV64_X | sbpf::LDDW);
+                if loads
+                    && n1.insn.opc == sbpf::MOV64_X
+                    && n1.insn.src == a
+                    && n1.insn.dst != a
+                    && n1.insn.dst != R10
+                    && into[k + 1] == 0
+                    && self.live_out(k + 1, s, e, &live_in) & (1u128 << a) == 0
+                {
+                    self.nodes[k].insn.dst = n1.insn.dst;
+                    self.nodes[k + 1].dead = true;
+                    changed = true;
+                    k += 2;
+                    continue;
+                }
+            }
+            k += 1;
         }
         changed
     }

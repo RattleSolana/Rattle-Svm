@@ -20,12 +20,14 @@ of work from here. Each step lands with tests, in small commits.
    32-bit partial products and Knuth's long division on 32-bit digits. The
    AMM and bonding curve use it; an AMM swap went from 7,056 to 987 compute
    units.
+5. **Optimizer, first pass.** Done: the most-used stack slots in r6..r9,
+   copy and constant propagation, constant folding, store-to-load
+   forwarding, dead code and dead stores, removal of redundant jumps, and two peepholes.
+   Each step checked with 100,000 differential cases. AMM swap 987 to 697
+   units, counter 480 to 327; every program smaller.
 
 ## Next
 
-5. **Optimizer, first pass.** Locals in registers instead of stack slots,
-   constant folding, and removal of redundant jumps; the benchmarks rerun
-   before and after.
 6. **Structs and typed accounts.** Fixed-layout `struct`s, so programs read
    account fields by name instead of by offset.
 7. **Modules.** `mod` and `use` across files, so shared code such as the
