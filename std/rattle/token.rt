@@ -1,0 +1,79 @@
+// ---------------------------------------------------------------------------
+// rattle::token: SPL Token's account layouts, read by field name.
+//
+//   let tokens = account(input, 2);
+//   if !is_token_account(tokens) { return NOT_TOKENS; }
+//   let t = token_account(tokens);
+//   if !key_eq(t.mint.as_ptr(), key(mint)) { return WRONG_MINT; }
+//   let amount = t.amount;
+//
+// Both layouts are packed: SPL Token writes its fields without padding.
+// An optional key is a u32 tag (1 = present) then the 32 bytes.
+// ---------------------------------------------------------------------------
+
+use super::accounts::*;
+use super::cpi::token_program_id;
+
+/// A mint, 82 bytes.
+#[repr(C, packed)]
+pub struct Mint {
+    pub mint_authority_tag: u32,
+    pub mint_authority: [u8; 32],
+    pub supply: u64,
+    pub decimals: u8,
+    pub is_initialized: bool,
+    pub freeze_authority_tag: u32,
+    pub freeze_authority: [u8; 32],
+}
+
+/// A token account, 165 bytes.
+#[repr(C, packed)]
+pub struct TokenAccount {
+    pub mint: [u8; 32],
+    pub owner: [u8; 32],
+    pub amount: u64,
+    pub delegate_tag: u32,
+    pub delegate: [u8; 32],
+    /// 0 uninitialized, 1 initialized, 2 frozen.
+    pub state: u8,
+    pub is_native_tag: u32,
+    pub native_reserve: u64,
+    pub delegated_amount: u64,
+    pub close_authority_tag: u32,
+    pub close_authority: [u8; 32],
+}
+
+pub const MINT_SIZE: u64 = 82;
+pub const TOKEN_ACCOUNT_SIZE: u64 = 165;
+pub const STATE_INITIALIZED: u8 = 1;
+
+/// Whether `a` is an initialized mint owned by SPL Token.
+pub fn is_mint(a: &Account) -> bool {
+    owned_by(a, token_program_id()) && a.data_len == MINT_SIZE && mint(a).is_initialized
+}
+
+/// Whether `a` is an initialized, unfrozen token account owned by SPL
+/// Token. (Token-2022 accounts are refused: their owner differs.)
+pub fn is_token_account(a: &Account) -> bool {
+    owned_by(a, token_program_id()) && a.data_len == TOKEN_ACCOUNT_SIZE && token_account(a).state == STATE_INITIALIZED
+}
+
+/// Whether `a` is a token account (as `is_token_account`) of the mint whose
+/// key is at `mint_key`, owned by the key at `owner_key`.
+pub fn is_token_account_of(a: &Account, mint_key: u64, owner_key: u64) -> bool {
+    if !is_token_account(a) {
+        return false;
+    }
+    let t = token_account(a);
+    key_eq(t.mint.as_ptr(), mint_key) && key_eq(t.owner.as_ptr(), owner_key)
+}
+
+/// The mint in `a`'s data. Check `is_mint` first.
+pub fn mint(a: &Account) -> &mut Mint {
+    Mint::at(data(a))
+}
+
+/// The token account in `a`'s data. Check `is_token_account` first.
+pub fn token_account(a: &Account) -> &mut TokenAccount {
+    TokenAccount::at(data(a))
+}

@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+//! Exercises the standard library in Solana's VM. Instruction data is u64
+//! words; the first picks what to run.
+
+use sol::*;
+
+#[path = "../../rattle/mod.rt"]
+mod rattle;
+use rattle::accounts::*;
+use rattle::pda;
+use rattle::cpi::*;
+use rattle::token::*;
+use rattle::math::*;
+use rattle::logging::*;
+
+fn word(data: u64, i: u64) -> u64 {
+    load_u64(data + 8 * i)
+}
+
+fn entrypoint(input: u64) -> u64 {
+    if !begin(input, count(input)) {
+        return 100;
+    }
+    let data = ix_data(input);
+    let program = program_id(input);
+    let tag = word(data, 0);
+    if tag == 0 {
+        // math: a, b, c
+        let a = word(data, 1);
+        let b = word(data, 2);
+        let c = word(data, 3);
+        log_u64(mul_div_down(a, b, c), mul_div_up(a, b, c), bps_down(a, b), bps_up(a, b), isqrt(a as u128 * b as u128) as u64);
+        log_u64(min(a, b), max(a, b), mul_div_up_128(a as u128, b as u128, c as u128) as u64, 0, 0);
+        return 0;
+    }
+    if tag == 1 {
+        // accounts: flags, lengths, keys
+        let n = count(input);
+        let a = account(input, 1);
+        log_u64(n, a.is_signer as u64, a.is_writable as u64, a.data_len, ix_len(input));
+        log_pubkey(key(a));
+        log_pubkey(program);
+        if owned_by(a, program) { log("owned by this program"); }
+        if has_data(a, 8) { log("has 8 bytes"); }
+        return 0;
+    }
+    if tag == 2 {
+        // [from s w, to w, system]: transfer word 1 lamports
+        return system_transfer(account(input, 0), account(input, 1), account(input, 2), word(data, 1), 0);
+    }
+    if tag == 3 {
+        // [payer s w, vault w, system]: create the vault at ("vault", payer)
+        // with word 1 bytes, owned by this program
+        let payer = account(input, 0);
+        let vault = account(input, 1);
+        pda::seed(0, "vault".as_ptr(), 5);
+        pda::seed(1, key(payer), 32);
+        if !pda::is(vault, 2, program) {
+            return 101;
+        }
+        let space = word(data, 1);
+        return system_create_account(payer, vault, account(input, 2), 1_000_000_000, space, program, 3);
+    }
+    if tag == 4 {
+        // [payer s w, mint w = ("mint"), authority = ("authority"), system, token]
+        let payer = account(input, 0);
+        let mint_acc = account(input, 1);
+        let authority = account(input, 2);
+        pda::seed(0, "authority".as_ptr(), 9);
+        if !pda::is(authority, 1, program) {
+            return 101;
+        }
+        pda::seed(0, "mint".as_ptr(), 4);
+        if !pda::is(mint_acc, 1, program) {
+            return 102;
+        }
+        let token = account(input, 4);
+        let s = system_create_account(payer, mint_acc, account(input, 3), 10_000_000, MINT_SIZE, token_program_id(), 2);
+        if s != 0 {
+            return s;
+        }
+        return token_initialize_mint(mint_acc, token, 6, key(authority));
+    }
+    if tag == 5 {
+        // [payer, ata, owner, mint, system, token, ata program]
+        return ata_create(account(input, 0), account(input, 1), account(input, 2), account(input, 3), account(input, 4), account(input, 5), account(input, 6));
+    }
+    if tag == 6 {
+        // [mint w, destination w, authority = ("authority"), token]: mint word 1
+        let authority = account(input, 2);
+        pda::seed(0, "authority".as_ptr(), 9);
+        if !pda::is(authority, 1, program) {
+            return 101;
+        }
+        return token_mint_to(account(input, 0), account(input, 1), authority, account(input, 3), word(data, 1), 2);
+    }
+    if tag == 7 {
+        // [source w, destination w, owner s, token]
+        return token_transfer(account(input, 0), account(input, 1), account(input, 2), account(input, 3), word(data, 1), 0);
+    }
+    if tag == 8 {
+        // [source w, mint w, owner s, token]
+        return token_burn(account(input, 0), account(input, 1), account(input, 2), account(input, 3), word(data, 1), 0);
+    }
+    if tag == 9 {
+        // [source w, delegate, owner s, token]
+        return token_approve(account(input, 0), account(input, 1), account(input, 2), account(input, 3), word(data, 1), 0);
+    }
+    if tag == 10 {
+        // [token account, mint, owner]: read both layouts
+        let t = account(input, 0);
+        let m = account(input, 1);
+        if !is_token_account(t) { return 103; }
+        if !is_mint(m) { return 104; }
+        if !is_token_account_of(t, key(m), key(account(input, 2))) { return 105; }
+        let ta = token_account(t);
+        let mi = mint(m);
+        log_u64(ta.amount, ta.delegated_amount, ta.delegate_tag as u64, mi.supply, mi.decimals as u64);
+        return 0;
+    }
+    if tag == 11 {
+        // [payer s w, new s w, system, last w]: create `new` (which grows it
+        // from 0 bytes), then find and pay the account after it.
+        let payer = account(input, 0);
+        let s = system_create_account(payer, account(input, 1), account(input, 2), 10_000_000, word(data, 1), program, 0);
+        if s != 0 {
+            return s;
+        }
+        let last = account(input, 3);
+        log_pubkey(key(last));
+        return system_transfer(payer, last, account(input, 2), 777, 0);
+    }
+    if tag == 12 {
+        log_value("value", 1000);
+        log_u128("big", (7u128 << 64) + 9);
+        log_key("program", program);
+        log_account("first", account(input, 0));
+        return 0;
+    }
+    if tag == 13 {
+        // [vault]: check against ("vault", word 1 as 8 bytes) with bump word 2
+        pda::seed(0, "vault".as_ptr(), 5);
+        pda::seed(1, data + 8, 8);
+        let bump = pda::find(2, program);
+        log_u64(bump as u64, 0, 0, 0, 0);
+        if !pda::is_with_bump(account(input, 0), 2, bump, program) { return 106; }
+        if pda::is_with_bump(account(input, 0), 2, bump - 1, program) { return 107; }
+        return 0;
+    }
+    if tag == 14 {
+        // [a w (this program's), b w]: move word 1 lamports directly
+        move_lamports(account(input, 0), account(input, 1), word(data, 1));
+        return 0;
+    }
+    1
+}

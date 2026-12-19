@@ -1,0 +1,247 @@
+// ---------------------------------------------------------------------------
+// rattle::cpi: calls to other programs.
+//
+// High level, one line per call:
+//
+//   system_transfer(user, vault, system, lamports, 0)?        // user signs
+//   token_transfer(vault_tokens, user_tokens, authority, token, amount, 3)
+//       // `authority` is a program address: seeds 0..3 from rattle::pda
+//
+// Each takes the accounts as `&Account` from rattle::accounts, checks that
+// the program account is the real program, and returns the call's status:
+// 0 for success. The runtime itself checks signers and writability, and
+// fails the transaction if a call breaks its rules; a non-zero status here
+// means the called program refused.
+//
+// The last argument, `n_seeds`, is how many seeds (from rattle::pda,
+// including the bump `find` appends) this program signs with; 0 when only
+// real signatures are needed.
+//
+// Low level, for any program: fill account metas, account infos and the
+// instruction data, then `call`.
+//
+// The C-ABI structures live in the heap:
+//   HEAP + 0x000  SolInstruction   { program_id, metas, n_metas, data, data_len }
+//   HEAP + 0x040  SolAccountMeta[12] { key, is_writable: u8, is_signer: u8 }
+//   HEAP + 0x100  SolAccountInfo[12] { key, lamports, data_len, data, owner,
+//                                      rent_epoch, is_signer, is_writable, executable }
+//   HEAP + 0x400  signer seeds (rattle::pda)
+//   HEAP + 0x600  instruction data, up to 512 bytes
+// ---------------------------------------------------------------------------
+
+use sol::*;
+use super::accounts::*;
+use super::pda::{SEEDS, SIGNERS};
+
+pub const IX: u64 = 0x3_0000_0000;
+pub const METAS: u64 = 0x3_0000_0040;
+pub const INFOS: u64 = 0x3_0000_0100;
+/// Instruction data for the next call, up to DATA_MAX bytes.
+pub const DATA: u64 = 0x3_0000_0600;
+pub const DATA_MAX: u64 = 512;
+pub const MAX_ACCOUNTS: u64 = 12;
+
+/// The status `require_program` and the high-level calls return when an
+/// account isn't the program it should be.
+pub const WRONG_PROGRAM: u64 = 0xffff_0001;
+
+// ------------------------------------------------------------ program ids
+
+/// The system program's id.
+pub fn system_program_id() -> u64 {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
+}
+
+/// SPL Token's id (TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA).
+pub fn token_program_id() -> u64 {
+    b"\x06\xdd\xf6\xe1\xd7\x65\xa1\x93\xd9\xcb\xe1\x46\xce\xeb\x79\xac\x1c\xb4\x85\xed\x5f\x5b\x37\x91\x3a\x8c\xf5\x85\x7e\xff\x00\xa9".as_ptr()
+}
+
+/// The associated token account program's id
+/// (ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL).
+pub fn ata_program_id() -> u64 {
+    b"\x8c\x97\x25\x8f\x4e\x24\x89\xf1\xbb\x3d\x10\x29\x14\x8e\x0d\x83\x0b\x5a\x13\x99\xda\xff\x10\x84\x04\x8e\x7b\xd8\xdb\xe9\xf8\x59".as_ptr()
+}
+
+// ------------------------------------------------------------- low level
+
+/// Fills account meta `slot`: the key at `key`, and its flags.
+pub fn meta(slot: u64, key: u64, writable: bool, signer: bool) {
+    let at = METAS + slot * 16;
+    store_u64(at, key);
+    store_u8(at + 8, writable as u8);
+    store_u8(at + 9, signer as u8);
+}
+
+/// Fills account meta `slot` from an account, with the flags given.
+pub fn meta_of(slot: u64, a: &Account, writable: bool, signer: bool) {
+    meta(slot, a.key.as_ptr(), writable, signer);
+}
+
+/// Fills account info `slot` from the account `a`. The runtime requires
+/// that infos point at the accounts' own fields in the input, as this does.
+pub fn info(slot: u64, a: &Account) {
+    let at = INFOS + slot * 56;
+    let acc = a as u64;
+    store_u64(at, acc + 8);
+    store_u64(at + 8, acc + 72);
+    store_u64(at + 16, a.data_len);
+    store_u64(at + 24, acc + Account::SIZE);
+    store_u64(at + 32, acc + 40);
+    // The rent epoch follows the data, its growth room and padding, at
+    // the position the account started with.
+    let end = acc + Account::SIZE + a.original_data_len as u64 + GROWTH_ROOM;
+    store_u64(at + 40, load_u64((end + 7) & !7));
+    store_u8(at + 48, a.is_signer as u8);
+    store_u8(at + 49, a.is_writable as u8);
+    store_u8(at + 50, a.executable as u8);
+}
+
+/// Calls the program whose id is at `program` with `n_metas` metas,
+/// `data_len` bytes of data at DATA and `n_infos` infos; with `n_seeds` > 0
+/// this program signs for the address of seeds 0..n_seeds (rattle::pda).
+pub fn call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {
+    if n_metas > MAX_ACCOUNTS || n_infos > MAX_ACCOUNTS || data_len > DATA_MAX {
+        log("rattle::cpi: too many accounts or too much data");
+        abort();
+    }
+    store_u64(IX, program);
+    store_u64(IX + 8, METAS);
+    store_u64(IX + 16, n_metas);
+    store_u64(IX + 24, DATA);
+    store_u64(IX + 32, data_len);
+    if n_seeds == 0 {
+        return invoke_signed(IX, INFOS, n_infos, 0, 0);
+    }
+    store_u64(SIGNERS, SEEDS);
+    store_u64(SIGNERS + 8, n_seeds);
+    invoke_signed(IX, INFOS, n_infos, SIGNERS, 1)
+}
+
+/// Whether `a` is the program whose id is at `id`, and executable.
+pub fn is_program(a: &Account, id: u64) -> bool {
+    a.executable && key_eq(a.key.as_ptr(), id)
+}
+
+// ---------------------------------------------------------- system program
+
+/// Moves `lamports` from `from` (a signer, or a program address of this
+/// program's seeds) to `to`.
+pub fn system_transfer(from: &Account, to: &Account, system: &Account, lamports: u64, n_seeds: u64) -> u64 {
+    if !is_program(system, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    store_u32(DATA, 2);
+    store_u64(DATA + 4, lamports);
+    meta_of(0, from, true, true);
+    meta_of(1, to, true, false);
+    info(0, from);
+    info(1, to);
+    info(2, system);
+    call(system_program_id(), 2, 12, 3, n_seeds)
+}
+
+/// Creates the account `new` with `space` bytes owned by the program whose
+/// id is at `owner`, paid by `payer`. When `new` is a program address,
+/// pass its seeds' count (rattle::pda) as `n_seeds`.
+pub fn system_create_account(payer: &Account, new: &Account, system: &Account, lamports: u64, space: u64, owner: u64, n_seeds: u64) -> u64 {
+    if !is_program(system, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    store_u32(DATA, 0);
+    store_u64(DATA + 4, lamports);
+    store_u64(DATA + 12, space);
+    memcpy(DATA + 20, owner, 32);
+    meta_of(0, payer, true, true);
+    meta_of(1, new, true, true);
+    info(0, payer);
+    info(1, new);
+    info(2, system);
+    call(system_program_id(), 2, 52, 3, n_seeds)
+}
+
+// -------------------------------------------------------------- SPL Token
+
+/// The common shape of SPL Token's amount instructions: tag, u64 amount,
+/// three accounts (a writable, b writable or not, authority signing).
+fn token_amount_call(tag: u8, a: &Account, b: &Account, b_writable: bool, authority: &Account, token: &Account, amount: u64, n_seeds: u64) -> u64 {
+    if !is_program(token, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(DATA, tag);
+    store_u64(DATA + 1, amount);
+    meta_of(0, a, true, false);
+    meta_of(1, b, b_writable, false);
+    meta_of(2, authority, false, true);
+    info(0, a);
+    info(1, b);
+    info(2, authority);
+    info(3, token);
+    call(token_program_id(), 3, 9, 4, n_seeds)
+}
+
+/// Moves `amount` tokens from `source` to `destination`; `authority` owns
+/// `source` (or is its delegate).
+pub fn token_transfer(source: &Account, destination: &Account, authority: &Account, token: &Account, amount: u64, n_seeds: u64) -> u64 {
+    token_amount_call(3, source, destination, true, authority, token, amount, n_seeds)
+}
+
+/// Mints `amount` new tokens of `mint` to `destination`; `authority` is the
+/// mint's authority.
+pub fn token_mint_to(mint: &Account, destination: &Account, authority: &Account, token: &Account, amount: u64, n_seeds: u64) -> u64 {
+    token_amount_call(7, mint, destination, true, authority, token, amount, n_seeds)
+}
+
+/// Burns `amount` tokens from `source`, of `mint`; `authority` owns
+/// `source` (or is its delegate).
+pub fn token_burn(source: &Account, mint: &Account, authority: &Account, token: &Account, amount: u64, n_seeds: u64) -> u64 {
+    token_amount_call(8, source, mint, true, authority, token, amount, n_seeds)
+}
+
+/// Lets `delegate` move up to `amount` of `source`'s tokens; `owner` owns
+/// `source`.
+pub fn token_approve(source: &Account, delegate: &Account, owner: &Account, token: &Account, amount: u64, n_seeds: u64) -> u64 {
+    token_amount_call(4, source, delegate, false, owner, token, amount, n_seeds)
+}
+
+/// Initializes `mint` (already created with 82 bytes, owned by SPL Token)
+/// with `decimals` and the mint authority whose key is at `authority`; no
+/// freeze authority.
+pub fn token_initialize_mint(mint: &Account, token: &Account, decimals: u8, authority: u64) -> u64 {
+    if !is_program(token, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(DATA, 20);
+    store_u8(DATA + 1, decimals);
+    memcpy(DATA + 2, authority, 32);
+    store_u8(DATA + 34, 0);
+    meta_of(0, mint, true, false);
+    info(0, mint);
+    info(1, token);
+    call(token_program_id(), 1, 35, 2, 0)
+}
+
+// ------------------------------------------------- associated token accounts
+
+/// Creates `owner`'s associated token account `ata` for `mint`, paid by
+/// `payer`, unless it exists (the idempotent instruction).
+pub fn ata_create(payer: &Account, ata: &Account, owner: &Account, mint: &Account, system: &Account, token: &Account, ata_program: &Account) -> u64 {
+    if !is_program(ata_program, ata_program_id()) || !is_program(system, system_program_id()) || !is_program(token, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    store_u8(DATA, 1);
+    meta_of(0, payer, true, true);
+    meta_of(1, ata, true, false);
+    meta_of(2, owner, false, false);
+    meta_of(3, mint, false, false);
+    meta_of(4, system, false, false);
+    meta_of(5, token, false, false);
+    info(0, payer);
+    info(1, ata);
+    info(2, owner);
+    info(3, mint);
+    info(4, system);
+    info(5, token);
+    info(6, ata_program);
+    call(ata_program_id(), 6, 1, 7, 0)
+}

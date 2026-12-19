@@ -1,0 +1,36 @@
+// ---------------------------------------------------------------------------
+// rattle::logging: logs that say what they are.
+//
+//   log_value("amount out", out);   // Program log: amount out
+//                                   // Program log: 0x3e8, 0x0, 0x0, 0x0, 0x0
+//
+// The runtime's logs cost compute (about 100 units each); log what helps
+// someone reading a transaction, not everything.
+// ---------------------------------------------------------------------------
+
+use sol::*;
+use super::accounts::Account;
+
+/// Logs a label, then a value.
+pub fn log_value(label: &str, value: u64) {
+    log(label);
+    log_u64(value, 0, 0, 0, 0);
+}
+
+/// Logs a label, then a u128 as its high and low words.
+pub fn log_u128(label: &str, value: u128) {
+    log(label);
+    log_u64((value >> 64) as u64, value as u64, 0, 0, 0);
+}
+
+/// Logs a label, then the 32-byte key at `key` in base 58.
+pub fn log_key(label: &str, key: u64) {
+    log(label);
+    log_pubkey(key);
+}
+
+/// Logs a label, then an account's key in base 58.
+pub fn log_account(label: &str, a: &Account) {
+    log(label);
+    log_pubkey(a.key.as_ptr());
+}

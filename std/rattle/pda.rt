@@ -1,0 +1,66 @@
+// ---------------------------------------------------------------------------
+// rattle::pda: program addresses.
+//
+// Seeds go in a table in the heap (up to 7, plus the bump): set them with
+// `seed`, then `find` gives the address and appends the bump as the last
+// seed, ready for `cpi::call` to sign with.
+//
+//   seed(0, "vault".as_ptr(), 5);
+//   seed(1, key(user), 32);
+//   if !is(vault, 2, program_id(input)) { return WRONG_ADDRESS; }
+//   // seeds 0..3 now sign for `vault` in a cpi call: n_seeds = 3
+// ---------------------------------------------------------------------------
+
+use sol::*;
+use super::accounts::*;
+
+/// Signer seeds: { address, length }, 16 bytes each, 8 of them.
+pub const SEEDS: u64 = 0x3_0000_0400;
+/// The table of signer seed sets that calls take: { seeds, n_seeds }.
+pub const SIGNERS: u64 = 0x3_0000_0500;
+/// The last address `find` derived, 32 bytes.
+pub const ADDRESS: u64 = 0x3_0000_0540;
+/// Its bump seed, 1 byte.
+pub const BUMP: u64 = 0x3_0000_0560;
+
+/// Sets seed `slot` (0..8) to the `len` bytes at `addr` (at most 32).
+pub fn seed(slot: u64, addr: u64, len: u64) {
+    if slot >= 8 || len > 32 {
+        log("rattle::pda: at most 8 seeds of at most 32 bytes");
+        abort();
+    }
+    let at = SEEDS + slot * 16;
+    store_u64(at, addr);
+    store_u64(at + 8, len);
+}
+
+/// Finds the address and bump for seeds 0..n_seeds under the program whose
+/// id is at `program`, into ADDRESS and BUMP; appends the bump as seed
+/// n_seeds. Returns the bump. Aborts if there is none (practically never).
+pub fn find(n_seeds: u64, program: u64) -> u8 {
+    if try_find_program_address(SEEDS, n_seeds, program, ADDRESS, BUMP) != 0 {
+        log("rattle::pda: no program address for these seeds");
+        abort();
+    }
+    seed(n_seeds, BUMP, 1);
+    load_u8(BUMP)
+}
+
+/// Whether `a` is the program address for seeds 0..n_seeds under
+/// `program`; finds it, so the bump is then seed n_seeds.
+pub fn is(a: &Account, n_seeds: u64, program: u64) -> bool {
+    find(n_seeds, program);
+    key_eq(a.key.as_ptr(), ADDRESS)
+}
+
+/// Whether `a` is the program address for seeds 0..n_seeds plus a known
+/// `bump`, without searching: cheaper when the bump is stored. Appends the
+/// bump as seed n_seeds (stored at BUMP).
+pub fn is_with_bump(a: &Account, n_seeds: u64, bump: u8, program: u64) -> bool {
+    store_u8(BUMP, bump);
+    seed(n_seeds, BUMP, 1);
+    if create_program_address(SEEDS, n_seeds + 1, program, ADDRESS) != 0 {
+        return false;
+    }
+    key_eq(a.key.as_ptr(), ADDRESS)
+}
