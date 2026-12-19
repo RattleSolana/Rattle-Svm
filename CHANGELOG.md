@@ -28,6 +28,12 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 - `#[seeds(..)]` allowed 16 seeds; with the bump that is 17, past the
   runtime's 16, so every call failed after spending its compute on the
   address search. It now takes at most 15, and more is a compile error.
+- An `#[error]` variant could take a generated check's code (say 2004
+  `WrongOwner`, or 100), so the IDL listed two errors for it and
+  `annotate` could explain a failure wrongly; it could also be 0, which
+  is success, or past 2^32 - 1, where codes read as the runtime's own
+  errors. 100 to 2999 are now reserved, and an error code must be 1 to
+  2^32 - 1.
 
 ### Compiler
 - Declared PDAs and token accounts in `#[accounts]` structs:

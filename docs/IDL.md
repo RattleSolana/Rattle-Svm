@@ -107,7 +107,10 @@ packed).
 
 Custom program error codes the program returns, from its `#[error]` enums
 (codes start at 6000), plus the codes of the generated checks, which every
-program with `#[accounts]` shares:
+program with `#[accounts]` shares. Codes 100 to 2999 are reserved for the
+generated checks: an `#[error]` variant there, at 0 (success) or past
+2^32 - 1 (the runtime's own errors) doesn't compile, so a code always
+names one error.
 
 | Code | Name | When |
 |---:|---|---|

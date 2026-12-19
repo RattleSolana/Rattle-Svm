@@ -1009,7 +1009,8 @@ fn enumeration(g: &mut Gen, error: bool) {
     for i in 0..1 + g.rng.below(5) {
         let name = format!("V{i}");
         if g.rng.chance(30) {
-            let span = if g.rng.chance(20) { 1 << 40 } else { 300 };
+            // Error codes stay below 2^32; plain variants go anywhere.
+            let span = if g.rng.chance(20) { if error { 1 << 30 } else { 1 << 40 } } else { 300 };
             next += g.rng.below(span);
             let _ = write!(text, "{name} = {next}, ");
         } else {

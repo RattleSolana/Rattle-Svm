@@ -516,6 +516,15 @@ impl Parser {
         }
         if error {
             for (v, code, vpos) in &variants {
+                // 0 is success; 100 to 2999 are the generated checks'; past
+                // 2^32 - 1 a code reads as one of the runtime's own errors.
+                if *code == 0 || *code > u32::MAX as u64 {
+                    return Err(Error::at(*vpos, format!("`{name}::{v}` is {code}: an error code is 1 to 4294967295")));
+                }
+                if (100..=2999).contains(code) {
+                    return Err(Error::at(*vpos, format!("`{name}::{v}` is {code}, in 100 to 2999, which are reserved for the generated checks"))
+                        .help("number program errors from 6000, the default, or below 100"));
+                }
                 if self.interface.errors.iter().any(|e| e.1 == *code) {
                     return Err(Error::at(*vpos, format!("error code {code} (`{name}::{v}`) is used twice")));
                 }

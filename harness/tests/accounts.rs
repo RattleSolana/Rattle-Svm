@@ -508,3 +508,18 @@ fn seeds_leave_room_for_the_bump() {
     let e = rattle_svm::compile(&src(16)).err().expect("16 seeds leave no room for the bump");
     assert!(e.to_string().contains("1 to 15 seeds"), "{e}");
 }
+
+#[test]
+fn error_codes_stay_clear_of_the_generated_ones() {
+    let src = |code: u64| {
+        format!("use sol::*;\n#[error]\nenum E {{ Fake = {code} }}\n#[accounts]\nstruct S {{ #[signer] user: Account }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ E::Fake }}\n")
+    };
+    assert!(rattle_svm::compile(&src(6000)).is_ok());
+    assert!(rattle_svm::compile(&src(99)).is_ok());
+    // A program error that reads as `WrongOwner` or `UnknownInstruction`,
+    // success, or one of the runtime's own errors (above 2^32 - 1).
+    for code in [2004, 100, 2999, 0, 1 << 32] {
+        let e = rattle_svm::compile(&src(code)).err().unwrap_or_else(|| panic!("{code} compiled"));
+        assert!(e.to_string().contains("reserved") || e.to_string().contains("1 to"), "{code}: {e}");
+    }
+}
