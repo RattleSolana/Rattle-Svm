@@ -306,3 +306,92 @@ fn set_owner(a: &SetOwner, owner: Pubkey, amount: u64) -> u64 {
     assert_eq!(&data[8..40], key.as_ref());
     assert_eq!(u64::from_le_bytes(data[0..8].try_into().unwrap()), 7 + key.as_ref()[31] as u64);
 }
+
+#[test]
+fn seeds_and_token_accounts() {
+    let src = r#"use sol::*;
+#[repr(C)]
+struct Vault { amount: u64 }
+#[accounts]
+struct Deposit {
+    #[signer] user: Account,
+    #[seeds("vault", user)] #[writable] vault: Account<Vault>,
+    #[mint] mint: Account,
+    #[token(mint = mint, authority = user)] from: Account,
+}
+#[instruction(0)]
+fn deposit(a: &Deposit, amount: u64) -> u64 {
+    a.vault.amount = a.vault.amount + amount + a.vault_bump * 1000;
+    0
+}
+"#;
+    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    assert!(json.contains(r#""seeds": [{ "const": "vault" }, { "account": "user" }]"#), "{json}");
+    assert!(json.contains(r#""token": { "mint": "mint", "authority": "user" }"#), "{json}");
+    assert!(json.contains(r#""mint": true"#), "{json}");
+    let out = rattle_svm::compile_with(src, rattle_svm::Options { optimize: true }).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = setup(true);
+    s.svm.add_program(s.id, &rattle_svm::elf::write(&out)).unwrap();
+    let token_program: Address = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+    let (vault, bump) = Address::find_program_address(&[b"vault", s.user.pubkey().as_ref()], &s.id);
+    let wrong_vault = Address::find_program_address(&[b"vault", Address::new_unique().as_ref()], &s.id).0;
+    let (mint, other_mint, from) = (Address::new_unique(), Address::new_unique(), Address::new_unique());
+    let account = |data: Vec<u8>, owner: Address| Account { lamports: 1_000_000_000, data, owner, executable: false, rent_epoch: 0 };
+    for v in [vault, wrong_vault] {
+        s.svm.set_account(v, account(vec![0; 8], s.id)).unwrap();
+    }
+    for m in [mint, other_mint] {
+        s.svm.set_account(m, account(vec![0; 82], token_program)).unwrap();
+    }
+    let token_data = |m: &Address, owner: &Address| {
+        let mut d = vec![0u8; 165];
+        d[0..32].copy_from_slice(m.as_ref());
+        d[32..64].copy_from_slice(owner.as_ref());
+        d
+    };
+    let user = s.user.pubkey();
+    let metas = |vault: Address, mint: Address| vec![AccountMeta::new(user, true), AccountMeta::new(vault, false), AccountMeta::new_readonly(mint, false), AccountMeta::new_readonly(from, false)];
+    let mut d = vec![0u8];
+    d.extend_from_slice(&5u64.to_le_bytes());
+    let code = |r: Result<Vec<String>, (String, Vec<String>)>| match r {
+        Ok(_) => 0,
+        Err((e, _)) => e.rsplit("Custom(").next().and_then(|t| t.trim_end_matches(')').trim_end_matches(')').parse().ok()).unwrap_or_else(|| panic!("{e}")),
+    };
+
+    // The right accounts pass, and the struct holds the canonical bump.
+    s.svm.set_account(from, account(token_data(&mint, &user), token_program)).unwrap();
+    assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 0);
+    let amount = u64::from_le_bytes(s.svm.get_account(&vault).unwrap().data[0..8].try_into().unwrap());
+    assert_eq!(amount, 5 + bump as u64 * 1000);
+
+    // Someone else's vault.
+    assert_eq!(code(send(&mut s, metas(wrong_vault, mint), d.clone())), 2008);
+    // A token account of another mint, then of another owner.
+    assert_eq!(code(send(&mut s, metas(vault, other_mint), d.clone())), 2009);
+    s.svm.set_account(from, account(token_data(&mint, &Address::new_unique()), token_program)).unwrap();
+    assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2010);
+    // A look-alike the token program doesn't own, then one too small.
+    s.svm.set_account(from, account(token_data(&mint, &user), s.id)).unwrap();
+    assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2004);
+    s.svm.set_account(from, account(token_data(&mint, &user)[..100].to_vec(), token_program)).unwrap();
+    assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2005);
+    // A mint the token program doesn't own.
+    s.svm.set_account(from, account(token_data(&mint, &user), token_program)).unwrap();
+    s.svm.set_account(mint, account(vec![0; 82], s.id)).unwrap();
+    assert_eq!(code(send(&mut s, metas(vault, mint), d.clone())), 2004);
+
+    // Mistakes in the declarations.
+    for (bad, want) in [
+        (r#"#[seeds("vault", nobody)] vault: Account"#, "names `nobody`"),
+        (r#"#[seeds("a\"b")] vault: Account"#, "without escapes"),
+        (r#"#[seeds("123456789012345678901234567890123")] vault: Account"#, "at most 32 bytes"),
+        (r#"#[token(mint = m, owner = u)] t: Account"#, "takes `mint = account`"),
+        (r#"#[token] t: Account<Vault>"#, "a token account or mint is an `Account`"),
+        (r#"#[sedes("x")] t: Account"#, "seeds"),
+    ] {
+        let src = format!("use sol::*;\n#[repr(C)]\nstruct Vault {{ amount: u64 }}\n#[accounts]\nstruct S {{ {bad} }}\n#[instruction(0)]\nfn f(a: &S) -> u64 {{ 0 }}\n");
+        let e = rattle_svm::compile(&src).err().unwrap_or_else(|| panic!("{bad} compiled"));
+        let e = format!("{e} {:?}", e.help);
+        assert!(e.contains(want), "{bad}: {e}");
+    }
+}

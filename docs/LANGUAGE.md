@@ -873,6 +873,33 @@ whose data is a `T`), with attributes for what to check:
 | `#[owner("base58")]` | that address owns it |
 | `#[address("base58")]` | it is that address |
 | `#[discriminator(N)]` | the first 8 bytes of its data are `N`, little-endian |
+| `#[seeds("vault", user)]` | it is this program's address for these seeds, found with the canonical bump; a seed is a string of at most 32 bytes or another account's name (its key), up to 16 seeds |
+| `#[token(mint = m, authority = u)]` | it is an SPL token account (owned by the Token or Token-2022 program, at least 165 bytes) of mint `m`, owned by `u`; both are optional and name other accounts |
+| `#[mint]` | it is an SPL token mint (owned by a token program, at least 82 bytes) |
+
+Seeds, mints and authorities are checked after every account's own
+checks, so they may name accounts declared later. A seeded account's bump
+is in the struct as `name_bump`, ready for `invoke_signed`:
+
+```rust
+#[repr(C)]
+struct Vault { amount: u64 }
+
+#[accounts]
+struct Deposit {
+    #[signer] user: Account,
+    #[seeds("vault", user)] #[writable] vault: Account<Vault>,
+    #[mint] mint: Account,
+    #[token(mint = mint, authority = user)] from: Account,
+}
+
+#[instruction(0)]
+fn deposit(a: &Deposit, amount: u64) -> u64 {
+    a.vault.amount = a.vault.amount + amount;
+    sol::log_u64(a.vault_bump, 0, 0, 0, 0);
+    0
+}
+```
 
 An `Account<T>` also needs at least `T::SIZE` bytes of data. No account may
 be passed twice among the declared ones; more accounts may follow them.

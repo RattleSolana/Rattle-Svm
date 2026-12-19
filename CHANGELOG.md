@@ -5,6 +5,13 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- Declared PDAs and token accounts in `#[accounts]` structs:
+  `#[seeds("vault", user)]` checks an account is the program's address
+  for its seeds (the canonical bump lands in the struct as `name_bump`),
+  `#[token(mint = m, authority = u)]` checks an SPL token account (Token or
+  Token-2022) and its mint and owner, and `#[mint]` checks a mint. New
+  codes 2008 `WrongSeeds`, 2009 `WrongMint` and 2010 `WrongAuthority`; the
+  IDL describes the seeds and constraints.
 - `Pubkey`: a 32-byte struct field, or an `#[instruction]` argument read as
   a `&[u8]` over the instruction data, that the IDL types as `"pubkey"` so
   generated clients encode and decode addresses.

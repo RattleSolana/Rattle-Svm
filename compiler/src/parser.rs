@@ -601,7 +601,19 @@ impl Parser {
                 return Err(Error::at(fpos, format!("`{name}` has two accounts named `{fname}`")));
             }
             let owner = if data.is_some() { accounts::Owner::Program } else { accounts::Owner::Any };
-            let mut f = accounts::AccField { name: fname, data, signer: false, writable: false, owner, address: None, discriminator: None, pos: fpos };
+            let mut f = accounts::AccField {
+                name: fname,
+                data,
+                signer: false,
+                writable: false,
+                owner,
+                address: None,
+                discriminator: None,
+                seeds: None,
+                token: None,
+                mint: false,
+                pos: fpos,
+            };
             for (a, args, apos) in attrs {
                 let quoted = || args.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(str::to_string);
                 match a.as_str() {
@@ -621,11 +633,43 @@ impl Parser {
                     "discriminator" => {
                         f.discriminator = Some(parse_number(&args).ok_or_else(|| Error::at(apos, "`#[discriminator(N)]` takes a number"))?);
                     }
+                    "seeds" => {
+                        let mut seeds = Vec::new();
+                        for part in split_args(&args) {
+                            let seed = match part.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                                Some(text) if text.contains(['\\', '"']) => return Err(Error::at(apos, "a seed is plain text, without escapes")),
+                                Some(text) if text.len() <= 32 => accounts::Seed::Str(text.to_string()),
+                                Some(_) => return Err(Error::at(apos, "a seed is at most 32 bytes")),
+                                None if !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_') => accounts::Seed::Account(part),
+                                None => return Err(Error::at(apos, "`#[seeds(..)]` takes strings in quotes and the names of other accounts")),
+                            };
+                            seeds.push(seed);
+                        }
+                        if seeds.is_empty() || seeds.len() > 16 {
+                            return Err(Error::at(apos, "`#[seeds(..)]` takes 1 to 16 seeds"));
+                        }
+                        f.seeds = Some(seeds);
+                    }
+                    "mint" if args.is_empty() => f.mint = true,
+                    "token" => {
+                        let (mut mint, mut authority) = (None, None);
+                        for part in split_args(&args) {
+                            match part.split_once('=').map(|(k, v)| (k.trim(), v.trim().to_string())) {
+                                Some(("mint", v)) => mint = Some(v),
+                                Some(("authority", v)) => authority = Some(v),
+                                _ => return Err(Error::at(apos, "`#[token(..)]` takes `mint = account` and `authority = account`")),
+                            }
+                        }
+                        f.token = Some((mint, authority));
+                    }
                     other => {
                         return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))
-                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator"])));
+                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "seeds", "token", "mint"])));
                     }
                 }
+            }
+            if (f.token.is_some() || f.mint) && f.data.is_some() {
+                return Err(Error::at(fpos, format!("`{}`: a token account or mint is an `Account`, its data the token program's", f.name)));
             }
             fields.push(f);
             if !self.eat_punct(",") {
@@ -1438,6 +1482,25 @@ impl Parser {
 fn struct_value(pos: Pos, path: &[String]) -> Error {
     Error::at(pos, "struct values aren't supported yet")
         .help(format!("a struct lives in memory: `let s = {}::at(address);`, then set its fields", path.join("::")))
+}
+
+/// An attribute's arguments, split at the commas outside quotes.
+fn split_args(args: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    for c in args.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            ',' if !quoted => out.push(std::mem::take(&mut cur).trim().to_string()),
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
 }
 
 /// Every `enum Name { A, B = 1, .. }` in a file's tokens: names and variants.

@@ -82,6 +82,9 @@ in `playground/rattle_svm.js`, which returns it parsed.
 | `address` | Absent: not checked. Otherwise the base58 address the account must have. |
 | `data` | Absent: untyped. Otherwise the name of an entry in `accounts`: the account's data must be at least that size. |
 | `discriminator` | Absent or `null`: not checked. Otherwise the u64 the data's first 8 bytes must hold, little-endian. |
+| `seeds` | Absent: not checked. Otherwise the account is the program's address for these seeds, in order: `{ "const": "text" }` (the string's bytes) or `{ "account": "name" }` (that account's key). A client can derive it. |
+| `token` | Absent: not checked. Otherwise an SPL token account, `mint` and `authority` (each optional) naming the accounts that must be its mint and owner. |
+| `mint` | Present and `true`: an SPL token mint. |
 
 No account may appear twice among an instruction's declared accounts.
 
@@ -118,5 +121,8 @@ program with `#[accounts]` shares:
 | 2005 | `DataTooSmall` | The account's data is smaller than its type. |
 | 2006 | `WrongAddress` | The `#[address]` check failed. |
 | 2007 | `WrongDiscriminator` | The `#[discriminator]` check failed. |
+| 2008 | `WrongSeeds` | The account isn't the address of its `#[seeds]`. |
+| 2009 | `WrongMint` | A `#[token]` account is of another mint. |
+| 2010 | `WrongAuthority` | A `#[token]` account is owned by someone else. |
 
 Each failed check also logs which account failed and why.

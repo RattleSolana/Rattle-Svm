@@ -33,7 +33,7 @@ pub const STRUCT_AT: u64 = HEAP_END - 2048;
 pub const MAX_ACCOUNTS: usize = 64;
 
 /// Error codes of the generated checks, as in docs/IDL.md.
-pub const ERRORS: [(u64, &str); 10] = [
+pub const ERRORS: [(u64, &str); 13] = [
     (100, "UnknownInstruction"),
     (101, "InstructionDataLength"),
     (2000, "NotEnoughAccounts"),
@@ -44,7 +44,20 @@ pub const ERRORS: [(u64, &str); 10] = [
     (2005, "DataTooSmall"),
     (2006, "WrongAddress"),
     (2007, "WrongDiscriminator"),
+    (2008, "WrongSeeds"),
+    (2009, "WrongMint"),
+    (2010, "WrongAuthority"),
 ];
+
+/// The SPL Token programs, either of which may own a token account or mint.
+const TOKEN_PROGRAMS: [&str; 2] = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"];
+
+/// One seed of a program-derived address: a string, or another account's key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Seed {
+    Str(String),
+    Account(String),
+}
 
 /// Who must own an account.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +80,14 @@ pub struct AccField {
     pub owner: Owner,
     pub address: Option<(String, [u64; 4])>,
     pub discriminator: Option<u64>,
+    /// `#[seeds(..)]`: the account is this program's address for them, with
+    /// the canonical bump, which the struct holds as `name_bump`.
+    pub seeds: Option<Vec<Seed>>,
+    /// `#[token(mint = m, authority = a)]`: an SPL token account, with that
+    /// mint and owner when given (the names of other accounts).
+    pub token: Option<(Option<String>, Option<String>)>,
+    /// `#[mint]`: an SPL token mint.
+    pub mint: bool,
     pub pos: Pos,
 }
 
@@ -204,6 +225,10 @@ fn layout(fields: &[AccField]) -> (Vec<(String, String, u64)>, u64) {
         }
         at += 8;
     }
+    for f in fields.iter().filter(|f| f.seeds.is_some()) {
+        out.push((format!("{}_bump", f.name), "u64".to_string(), at));
+        at += 8;
+    }
     (out, at)
 }
 
@@ -270,6 +295,66 @@ pub fn expand(name: &str, public: bool, fields: &[AccField], pos: Pos) -> Result
             s.push_str(&format!("    if sol::load_u64(a{k} + 88) != {d:#x} {{\n        sol::log(\"{who}: wrong discriminator\");\n        return 2007;\n    }}\n"));
         }
     }
+    // Checks that name other accounts, all of them loaded by now.
+    let index = |n: &str, what: &str| {
+        fields.iter().position(|f| f.name == n).ok_or_else(|| Error::at(pos, format!("`{name}`: {what} names `{n}`, which isn't one of its accounts")))
+    };
+    let same_key = |a: &str, b: &str| (0..4).map(|i| format!("sol::load_u64({a} + {}) != sol::load_u64({b} + {})", i * 8, i * 8)).collect::<Vec<_>>().join(" || ");
+    let is_token_program = |at: &str| {
+        TOKEN_PROGRAMS
+            .iter()
+            .map(|p| {
+                let w = base58(p, pos).expect("a valid address");
+                format!("({})", (0..4).map(|i| format!("sol::load_u64({at} + {}) != {:#x}", i * 8, w[i])).collect::<Vec<_>>().join(" || "))
+            })
+            .collect::<Vec<_>>()
+            .join(" && ")
+    };
+    // Seeds and the derived address go just past the struct.
+    let scratch = (STRUCT_AT + program_id + 8).div_ceil(8) * 8;
+    let out_at = scratch + 16 * 16;
+    if fields.iter().any(|f| f.seeds.is_some()) && out_at + 40 > WALK_TABLE {
+        return Err(Error::at(pos, format!("`{name}` has too many accounts to also derive addresses")));
+    }
+    let mut second = String::new();
+    for (k, f) in fields.iter().enumerate() {
+        let who = format!("account `{}` ({k})", f.name);
+        if f.mint || f.token.is_some() {
+            let (min, what) = if f.mint { (82, "a mint") } else { (165, "a token account") };
+            second.push_str(&format!(
+                "    if {} {{\n        sol::log(\"{who}: must be owned by a token program\");\n        return 2004;\n    }}\n    if sol::load_u64(a{k} + 80) < {min} {{\n        sol::log(\"{who}: too small for {what}\");\n        return 2005;\n    }}\n",
+                is_token_program(&format!("a{k} + 40"))
+            ));
+        }
+        if let Some((mint, authority)) = &f.token {
+            if let Some(m) = mint {
+                let j = index(m, "`#[token(mint = ..)]`")?;
+                second.push_str(&format!("    if {} {{\n        sol::log(\"{who}: not of mint `{m}`\");\n        return 2009;\n    }}\n", same_key(&format!("a{k} + 88"), &format!("a{j} + 8"))));
+            }
+            if let Some(a) = authority {
+                let j = index(a, "`#[token(authority = ..)]`")?;
+                second.push_str(&format!("    if {} {{\n        sol::log(\"{who}: not owned by `{a}`\");\n        return 2010;\n    }}\n", same_key(&format!("a{k} + 120"), &format!("a{j} + 8"))));
+            }
+        }
+        if let Some(seeds) = &f.seeds {
+            for (i, seed) in seeds.iter().enumerate() {
+                let (ptr, len) = match seed {
+                    Seed::Str(text) => (format!("\"{text}\".as_ptr()"), text.len().to_string()),
+                    Seed::Account(n) => (format!("a{} + 8", index(n, "`#[seeds(..)]`")?), "32".to_string()),
+                };
+                second.push_str(&format!("    sol::store_u64({:#x}, {ptr});\n    sol::store_u64({:#x}, {len});\n", scratch + 16 * i as u64, scratch + 16 * i as u64 + 8));
+            }
+            let bump = slots.iter().find(|s| s.0 == format!("{}_bump", f.name)).unwrap().2;
+            second.push_str(&format!(
+                "    if sol::try_find_program_address({scratch:#x}, {}, program_id, {out_at:#x}, {:#x}) != 0 || {} {{\n        sol::log(\"{who}: not the address of its seeds\");\n        return 2008;\n    }}\n    sol::store_u64({STRUCT_AT:#x} + {bump}, sol::load_u8({:#x}) as u64);\n",
+                seeds.len(),
+                out_at + 32,
+                same_key(&format!("a{k} + 8"), &format!("{out_at:#x}")),
+                out_at + 32,
+            ));
+        }
+    }
+    s.push_str(&second);
     for (k, f) in fields.iter().enumerate() {
         let at = |field: &str| slots.iter().find(|s| s.0 == field).unwrap().2;
         if f.data.is_some() {
@@ -453,6 +538,29 @@ pub fn idl(program: &crate::ast::Program, name: &str) -> String {
             }
             if let Some(d) = f.discriminator {
                 parts.push(format!("\"discriminator\": {d}"));
+            }
+            if let Some(seeds) = &f.seeds {
+                let list = seeds
+                    .iter()
+                    .map(|s| match s {
+                        Seed::Str(t) => format!("{{ \"const\": {} }}", json_str(t)),
+                        Seed::Account(a) => format!("{{ \"account\": {} }}", json_str(a)),
+                    })
+                    .collect::<Vec<_>>();
+                parts.push(format!("\"seeds\": [{}]", list.join(", ")));
+            }
+            if let Some((mint, authority)) = &f.token {
+                let mut t = Vec::new();
+                if let Some(m) = mint {
+                    t.push(format!("\"mint\": {}", json_str(m)));
+                }
+                if let Some(a) = authority {
+                    t.push(format!("\"authority\": {}", json_str(a)));
+                }
+                parts.push(format!("\"token\": {{ {} }}", t.join(", ")).replace("{  }", "{}"));
+            }
+            if f.mint {
+                parts.push("\"mint\": true".into());
             }
             out.push_str(if j == 0 { "\n" } else { ",\n" });
             out.push_str(&format!("        {{ {} }}", parts.join(", ")));
