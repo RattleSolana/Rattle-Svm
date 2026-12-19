@@ -11,7 +11,8 @@
 //! arithmetic, `T::MAX`, calls with more than five words of arguments, and
 //! structs (packed or not) over the heap, read and written by field, and
 //! helpers inside a module, and an entry point that reads its input through
-//! the input region's address.
+//! the input region's address, and pointers read back from memory and
+//! read through.
 //!
 //! `RATTLE_DIFF_CASES` sets how many cases run (500 by default) and
 //! `RATTLE_DIFF_SEED` the first case. A failing case is written to
@@ -626,6 +627,26 @@ impl Gen {
                     self.line(&w);
                 }
             }
+            17 if self.rng.chance(30) => {
+                // A pointer read back from memory, whose size the compiler
+                // can't know, then read through at small offsets: the
+                // checked additions to it after a read through it.
+                let q = self.fresh("q");
+                let target = self.rng.below(8) * 8;
+                let store = self.builtin("store_u64");
+                let load = self.builtin("load_u64");
+                self.line(&format!("{store}({HEAP:#x} + 4096, {HEAP:#x} + {target});"));
+                self.line(&format!("let {q}: u64 = {load}({HEAP:#x} + 4096);"));
+                self.declare(Var { name: q.clone(), ty: Ty::U64, assignable: false, len: 0 });
+                for _ in 0..1 + self.rng.below(3) {
+                    let w = *self.rng.pick(&INTS);
+                    let x = self.fresh("x");
+                    let f = self.builtin(&format!("load_{}", w.name()));
+                    let at = if self.rng.chance(30) { q.clone() } else { format!("{q} + {}", self.rng.below(41)) };
+                    self.line(&format!("let {x}: {} = {f}({at});", w.name()));
+                    self.declare(Var { name: x, ty: w, assignable: false, len: 0 });
+                }
+            }
             17 => {
                 let w = *self.rng.pick(&INTS);
                 let off = self.rng.below(8) * 8;
@@ -1037,6 +1058,7 @@ fn the_generator_covers_its_constructs() {
         "fn entrypoint(input: u64)",
         "load_u64(input + ",
         "load_u8(input + ",
+        " + 4096);",
     ] {
         assert!(programs.iter().any(|p| p.contains(needle)), "no generated program has `{needle}`");
     }
