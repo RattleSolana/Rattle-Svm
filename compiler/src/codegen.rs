@@ -258,7 +258,8 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
     Ok(Output { text: g.text, rodata: g.rodata, functions, entry })
 }
 
-/// The functions worth compiling into their callers: small or called once,
+/// The functions worth compiling into their callers: tiny (12 expressions
+/// or fewer, so programs don't grow) or called once,
 /// not the entry point, without `return` (a body runs to its end), taking
 /// at most five words of arguments, and not calling themselves through any
 /// chain of calls.
@@ -308,7 +309,7 @@ fn inline_candidates(program: &Program) -> HashMap<String, FnDef> {
             size += 1;
             returns |= matches!(e.kind, ExprKind::Return(_));
         });
-        let small = size <= 60 || sites.get(name).copied().unwrap_or(0) == 1;
+        let small = size <= 12 || sites.get(name).copied().unwrap_or(0) == 1;
         if !entry && !returns && words <= 5 && small && !recursive(name) {
             out.insert(name.to_string(), (*f).clone());
         }
