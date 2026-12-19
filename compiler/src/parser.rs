@@ -30,6 +30,18 @@ const MAX_DEPTH: usize = 256;
 const KEYWORDS: [&str; 12] = ["return", "let", "mut", "if", "else", "while", "loop", "break", "continue", "const", "struct", "match"];
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
+    // A program's own names can't start with `__`: the compiler's code
+    // (a `for` loop's index, `if let`'s value, a list method's names) uses
+    // them, and a program naming one could read or change it. `sol::__x`
+    // is refused separately (`internal_calls`).
+    for (k, tok) in tokens.iter().enumerate() {
+        if let Tok::Ident(name) = &tok.tok {
+            let in_sol = k >= 2 && matches!(tokens[k - 1].tok, Tok::Punct("::")) && matches!(&tokens[k - 2].tok, Tok::Ident(s) if s == "sol");
+            if name.starts_with("__") && !in_sol {
+                return Err(Error::at(tok.pos, format!("`{name}`: names starting with `__` are the compiler's own")).help("rename it"));
+            }
+        }
+    }
     let mut p = Parser::new(tokens);
     let mut items = p.items(false)?;
     if let Some(e) = Error::several(std::mem::take(&mut p.errors)) {

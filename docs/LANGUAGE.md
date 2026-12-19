@@ -55,6 +55,17 @@ fn main(input: u64) -> u8 {
 **Comments**: `// line` and `/* block */`; block comments nest.
 
 **Names**: ASCII letters, digits and `_`, not starting with a digit.
+Names starting with `__` are the compiler's own (the code it writes for
+`for`, `if let`, `match` and `List` methods uses them), so a program
+can't declare or use one.
+
+```rust,compile_fail
+// error: names starting with `__` are the compiler's own
+fn entrypoint() -> u64 {
+    let __total: u64 = 1;
+    __total
+}
+```
 
 **Integer literals**: decimal, `0x` hex, `0o` octal or `0b` binary, with `_`
 separators, and an optional type suffix: `255u8`, `0xffff_u16`, `1_000u64`.

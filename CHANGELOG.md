@@ -20,6 +20,11 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   byte for byte (tested). Entries below keep the old name.
 
 ### Security
+- Audit of 68f5dd0/daf1d80, LOW: a program could name the hidden
+  variables of the code the compiler writes (`__each0`, a `for` loop's
+  index: `__each0 = 0` in the body restarted the loop; `__for0`,
+  `__opt..`, ..). Names starting with `__` are now the compiler's own and
+  a program can't use them, in any file; tested.
 - Audit of e53de27, INFO: sizes of structs held in place saturate
   instead of overflowing (nested `[S; N]` could wrap the size in a
   release build, or panic a debug one); a struct over 10 MiB, the most

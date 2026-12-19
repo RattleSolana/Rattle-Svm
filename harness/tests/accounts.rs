@@ -963,7 +963,7 @@ fn loading_has_one_way_in() {
     let base = "use sol::*;\n#[accounts]\nstruct S { #[signer] user: Account, v: Account }\n#[instruction(0)]\nfn f(a: &S) -> u64 { 0 }\n";
     for (body, want) in [
         ("fn g() -> u64 { S__try_load() }", "`S__try_load` is the instructions' own loading"),
-        ("fn g(input: u64) -> u64 { __rattle_walk(input) }", "`__rattle_walk` is the instructions' own loading"),
+        ("fn g(input: u64) -> u64 { __rattle_walk(input) }", "names starting with `__` are the compiler's own"),
         ("fn g(input: u64) -> u64 { let s = S::at(input); 0 }", "`S::at`: an `#[accounts]` struct comes only from loading"),
     ] {
         let e = rattlec::compile(&format!("{base}{body}\n")).err().unwrap_or_else(|| panic!("{body} compiled")).to_string();

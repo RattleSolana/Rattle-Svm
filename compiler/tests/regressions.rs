@@ -815,12 +815,12 @@ struct B { prices: List<u64, 4> }
 fn tick(k: u64, v: u64) -> u64 { log_u64(k, 0, 0, 0, 0); v }
 fn entrypoint() -> u64 {
     let b = B::at(0x300000000);
-    let __l: u64 = 5;
-    b.prices.push(__l);
-    let __a0: u64 = 42;
-    b.prices.set(0, __a0);
-    let __a1: u64 = 0;
-    b.prices.push(__a1 + 9);
+    let l: u64 = 5;
+    b.prices.push(l);
+    let a0: u64 = 42;
+    b.prices.set(0, a0);
+    let a1: u64 = 0;
+    b.prices.push(a1 + 9);
     b.prices[tick(1, 1)] = tick(2, 7);
     log_u64(b.prices[0], b.prices[1], b.prices.len(), 0, 0);
     0
@@ -886,5 +886,24 @@ fn held_struct_sizes_are_bounded() {
         let Ok(r) = r else { panic!("the compiler panicked on\n{src}") };
         let e = r.expect_err(&src).render();
         assert!(e.contains(want), "{src}\n---\n{e}");
+    }
+}
+
+/// Audit of 68f5dd0/daf1d80, LOW: names starting with `__` belong to the
+/// compiler's own code (a `for` loop's index, `if let`'s value, a list
+/// method's), so a program can't use one: `__each0 = 0` in a `for` body
+/// reset the loop.
+#[test]
+fn names_starting_with_two_underscores_are_reserved() {
+    for src in [
+        "fn entrypoint() -> u64 { let a = [1u64, 2, 3]; let mut n = 0; for x in a { n += x; if n > 100 { break; } __each0 = 0; } n }",
+        "fn entrypoint() -> u64 { let a = [1u64, 2]; let mut n = 0; for x in a { n += __each0; } n }",
+        "fn entrypoint() -> u64 { for i in 0..3 { __for0 = 0; } 0 }",
+        "fn entrypoint() -> u64 { let __opt1_2: u64 = 1; __opt1_2 }",
+        "fn __helper() -> u64 { 1 }\nfn entrypoint() -> u64 { __helper() }",
+        "#[repr(C)]\nstruct S { __x: u64 }\nfn entrypoint() -> u64 { 0 }",
+    ] {
+        let e = rattlec::compile(src).map(|_| ()).expect_err(src).render();
+        assert!(e.contains("names starting with `__` are the compiler's own"), "{src}\n---\n{e}");
     }
 }
