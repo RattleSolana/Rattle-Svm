@@ -16,6 +16,9 @@
 //! 3. `dealloc(ptr, len)` frees the source buffer. The result stays valid
 //!    until the next `compile`.
 //!
+//! `idl(ptr, len)` gives the program's interface (docs/IDL.md) as JSON, in
+//! the asm listing's place of the result.
+//!
 //! `compile_files(ptr, len)` compiles a program of several files (for
 //! `mod`). Its input is the files, the root file first, each as
 //! `name_len | name | source_len | source` (little-endian u32s and UTF-8),
@@ -96,6 +99,34 @@ pub unsafe extern "C" fn compile_files(ptr: *const u8, len: usize) -> *const u8 
         }
     };
     finish(result)
+}
+
+/// The program's IDL (docs/IDL.md) as JSON, laid out as `compile`'s result
+/// with the JSON where the asm listing goes and no `.so`.
+///
+/// # Safety
+/// `ptr` must point to `len` initialized bytes.
+#[no_mangle]
+pub unsafe extern "C" fn idl(ptr: *const u8, len: usize) -> *const u8 {
+    let src = std::slice::from_raw_parts(ptr, len);
+    let result = match std::str::from_utf8(src) {
+        Err(_) => Err("1:1: source is not valid UTF-8".to_string()),
+        Ok(src) => crate::idl_files("main.rt", src, &mut |_| None, "program").map_err(|e| e.render()),
+    };
+    let (status, json, err) = match result {
+        Ok(j) => (0u32, j, String::new()),
+        Err(e) => (1, String::new(), e),
+    };
+    let mut buf = Vec::new();
+    for word in [status, 0, json.len() as u32, err.len() as u32, 0] {
+        buf.extend_from_slice(&word.to_le_bytes());
+    }
+    buf.extend_from_slice(json.as_bytes());
+    buf.extend_from_slice(err.as_bytes());
+    RESULT.with(|r| {
+        *r.borrow_mut() = buf;
+        r.borrow().as_ptr()
+    })
 }
 
 /// Lays out a compile's result in `RESULT` and returns its address.

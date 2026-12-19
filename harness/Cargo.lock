@@ -1908,6 +1908,7 @@ version = "0.0.0"
 dependencies = [
  "litesvm",
  "rattle-svm",
+ "serde_json",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",

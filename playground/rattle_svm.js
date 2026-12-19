@@ -13,6 +13,8 @@
 //     "lib/cpi.rt": library,
 //   });
 //
+// compiler.idl(source) gives the program's interface (docs/IDL.md), parsed.
+//
 // An error in a file other than the root starts with its name:
 // "lib/cpi.rt:12:5: message".
 
@@ -54,6 +56,11 @@ export async function loadCompiler(wasmBytes) {
   return {
     compile(source) {
       return run("compile", enc.encode(source));
+    },
+    // The program's interface, docs/IDL.md: { ok, idl } with `idl` parsed.
+    idl(source) {
+      const r = run("idl", enc.encode(source));
+      return r.ok ? { ok: true, idl: JSON.parse(r.asm) } : r;
     },
     compileFiles(rootName, files) {
       const names = [rootName, ...Object.keys(files).filter((n) => n !== rootName)];

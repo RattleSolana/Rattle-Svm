@@ -14,6 +14,10 @@ without them gets an IDL with no instructions.
 Status: version `0.1`. Fields may be added; existing ones keep their meaning.
 Readers should ignore fields they don't know.
 
+The same JSON comes from the library, `rattle_svm::idl_files(root_name,
+source, read, name)`, and from the WebAssembly build, `compiler.idl(source)`
+in `playground/rattle_svm.js`, which returns it parsed.
+
 ## Shape
 
 ```json

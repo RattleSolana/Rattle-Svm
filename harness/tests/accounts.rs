@@ -226,3 +226,46 @@ fn entrypoint(input: u64) -> u64 {
         }
     }
 }
+
+/// A client that knows only the IDL: it builds each instruction's data and
+/// account list from it, and the program accepts them.
+#[test]
+fn a_client_built_from_the_idl_works() {
+    let path = format!("{}/../examples/amm_accounts.rt", env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(&path).unwrap();
+    let json = rattle_svm::idl_files("amm_accounts.rt", &src, &mut |_| None, "amm_accounts").unwrap();
+    let idl: serde_json::Value = serde_json::from_str(&json).expect("the IDL is JSON");
+    assert_eq!(idl["idl"], "rattle/0.1");
+    let pool_size = idl["accounts"][0]["size"].as_u64().unwrap() as usize;
+    assert_eq!(pool_size, 24);
+
+    let mut s = setup(true);
+    let call = |s: &mut Setup, name: &str, args: &[u64]| {
+        let ins = idl["instructions"].as_array().unwrap().iter().find(|i| i["name"] == name).unwrap();
+        let mut data = vec![ins["discriminator"].as_u64().unwrap() as u8];
+        for (a, v) in ins["args"].as_array().unwrap().iter().zip(args) {
+            assert_eq!(a["type"], "u64");
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let accounts = ins["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                let key = if a["data"] == "Pool" { s.pool } else { s.user.pubkey() };
+                let signer = a["signer"].as_bool().unwrap();
+                if a["writable"].as_bool().unwrap() { AccountMeta::new(key, signer) } else { AccountMeta::new_readonly(key, signer) }
+            })
+            .collect();
+        send(s, accounts, data)
+    };
+    call(&mut s, "init", &[1_000_000, 2_000_000]).unwrap();
+    let want = amount_out(5000, 1_000_000, 2_000_000);
+    call(&mut s, "swap_x", &[5000, want]).unwrap();
+    assert_eq!(reserves(&s), (1, 1_005_000, 2_000_000 - want));
+    // The error the IDL names for a code is the one the program returns.
+    let (err, _) = call(&mut s, "init", &[1, 1]).unwrap_err();
+    assert!(err.contains("Custom(3)"), "{err}");
+    let names: Vec<_> = idl["errors"].as_array().unwrap().iter().map(|e| (e["code"].as_u64().unwrap(), e["name"].as_str().unwrap().to_string())).collect();
+    assert!(names.contains(&(2003, "NotWritable".to_string())));
+}

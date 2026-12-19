@@ -311,3 +311,44 @@ fn input(accounts: &[([u8; 32], bool, bool, [u8; 32], usize)], data: &[u8], prog
     v.extend_from_slice(program_id);
     v
 }
+
+/// The IDL names every check and type as docs/IDL.md says.
+#[test]
+fn the_idl_describes_the_interface() {
+    let src = r#"#[repr(C)]
+struct Leaf { v: u8 }
+#[repr(C)]
+struct Vault { tag: u64, owner: [u8; 32], leaf: &Leaf, open: bool }
+#[accounts]
+struct Use {
+    #[address("11111111111111111111111111111111")]
+    system: Account,
+    #[owner("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")]
+    #[signer]
+    token: Account,
+    #[discriminator(7)]
+    #[writable]
+    vault: Account<Vault>,
+}
+#[instruction(5)]
+fn go(a: &Use, x: u8, flag: bool, big: u128) -> u64 { 0 }
+"#;
+    let json = rattle_svm::idl_files("p.rt", src, &mut |_| None, "p").unwrap();
+    for want in [
+        r#""name": "p""#,
+        r#""discriminator": 5"#,
+        r#"{ "name": "system", "signer": false, "writable": false, "address": "11111111111111111111111111111111" }"#,
+        r#"{ "name": "token", "signer": true, "writable": false, "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" }"#,
+        r#"{ "name": "vault", "signer": false, "writable": true, "owner": "program", "data": "Vault", "discriminator": 7 }"#,
+        r#"{ "name": "x", "type": "u8" }"#,
+        r#"{ "name": "flag", "type": "bool" }"#,
+        r#"{ "name": "big", "type": "u128" }"#,
+        r#"{ "name": "owner", "type": { "bytes": 32 }, "offset": 8 }"#,
+        r#"{ "name": "leaf", "type": { "ref": "Leaf" }, "offset": 40 }"#,
+        r#"{ "name": "open", "type": "bool", "offset": 48 }"#,
+        r#""size": 56"#,
+        r#"{ "code": 2006, "name": "WrongAddress" }"#,
+    ] {
+        assert!(json.contains(want), "missing {want}\n{json}");
+    }
+}

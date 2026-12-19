@@ -5,6 +5,10 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- `rattle-svm build --idl out.json` writes the program's interface
+  (docs/IDL.md): instructions, accounts and their checks, arguments, data
+  layouts and error codes. Also `rattle_svm::idl_files` and, in the
+  WebAssembly build, `compiler.idl(source)`.
 - `#[accounts]` structs and `#[instruction(N)]` functions: declare an
   instruction's accounts (signer, writable, owner, address, data type,
   discriminator) and the compiler writes the input parsing, the checks and

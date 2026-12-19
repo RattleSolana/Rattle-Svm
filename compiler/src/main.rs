@@ -6,7 +6,7 @@
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt]");
+    eprintln!("usage: rattle-svm build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
     ExitCode::from(2)
 }
 
@@ -30,6 +30,7 @@ fn run() -> ExitCode {
     let input = &args[1];
     let mut output = None;
     let mut emit_asm = false;
+    let mut idl = None;
     let mut options = rattle_svm::Options::default();
     let mut i = 2;
     while i < args.len() {
@@ -39,6 +40,10 @@ fn run() -> ExitCode {
                 i += 1;
             }
             "--emit-asm" => emit_asm = true,
+            "--idl" if i + 1 < args.len() => {
+                idl = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--no-opt" => options.optimize = false,
             _ => return usage(),
         }
@@ -74,5 +79,20 @@ fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
     eprintln!("rattle-svm: wrote {output} ({} instructions, {} bytes)", out.text.len(), bytes.len());
+    if let Some(path) = idl {
+        let name = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or("program");
+        let json = match rattle_svm::idl_files(input, &src, &mut read, name) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!("{}", e.render());
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = std::fs::write(&path, json) {
+            eprintln!("rattle-svm: can't write {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("rattle-svm: wrote {path}");
+    }
     ExitCode::SUCCESS
 }

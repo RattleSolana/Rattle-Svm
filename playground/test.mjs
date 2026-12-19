@@ -70,6 +70,12 @@ const nestOk = !deepErr.ok && /nested too deeply/.test(deepErr.error) && deepOk.
 console.log(`${nestOk ? "ok  " : "FAIL"} deep nesting: an error past the limit, compiles within it`);
 if (!nestOk) failed++;
 
+// The IDL from the WebAssembly build: the AMM's three instructions.
+const idl = compiler.idl(readFileSync(join(root, "examples/amm_accounts.rt"), "utf8"));
+const idlOk = idl.ok && idl.idl.instructions.map((i) => i.name).join() === "init,swap_x,swap_y" && idl.idl.accounts[0].size === 24;
+console.log(`${idlOk ? "ok  " : "FAIL"} the IDL of amm_accounts.rt`);
+if (!idlOk) failed++;
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

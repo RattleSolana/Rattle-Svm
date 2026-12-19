@@ -87,6 +87,14 @@ pub fn compile_files(
     Ok(out)
 }
 
+/// The program's interface as JSON (docs/IDL.md), named `name`, for the
+/// program whose root file `root_name` holds `root`.
+pub fn idl_files(root_name: &str, root: &str, read: &mut dyn FnMut(&str) -> Option<String>, name: &str) -> Result<String, Error> {
+    let (program, files) = modules::load(root_name, root, read);
+    let program = program.map_err(|e| modules::annotate(e, &files))?;
+    Ok(accounts::idl(&program, name))
+}
+
 /// Parses a single-file program and resolves its inline modules, as the
 /// code generator and the interpreter take it.
 pub fn parse_program(src: &str) -> Result<ast::Program, Error> {

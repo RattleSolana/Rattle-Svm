@@ -378,3 +378,116 @@ fn entrypoint(input: u64) -> u64 {
     s.push_str("    r\n}\n");
     Ok(s)
 }
+
+/// A JSON string literal.
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A field or argument type as docs/IDL.md writes it.
+fn json_type(t: crate::ast::FieldTy) -> String {
+    use crate::ast::FieldTy;
+    match t {
+        FieldTy::Bytes(n) => format!("{{ \"bytes\": {n} }}"),
+        FieldTy::Scalar(Type::Struct(s, _)) => format!("{{ \"ref\": {} }}", json_str(s.rsplit("::").next().unwrap_or(s))),
+        FieldTy::Scalar(t) => json_str(t.name()),
+    }
+}
+
+/// The IDL of a program, as docs/IDL.md describes it.
+pub fn idl(program: &crate::ast::Program, name: &str) -> String {
+    use crate::ast::Item;
+    let iface = &program.interface;
+    // The struct a name refers to: as written, or qualified by a module.
+    let find = |n: &str| {
+        program.items.iter().find_map(|i| match i {
+            Item::Struct(s) if s.name == n || s.name.ends_with(&format!("::{n}")) => Some(s),
+            _ => None,
+        })
+    };
+    let mut out = format!("{{\n  \"idl\": \"rattle/0.1\",\n  \"name\": {},\n  \"instructions\": [", json_str(name));
+    let mut data_types: Vec<String> = Vec::new();
+    for (k, ins) in iface.instructions.iter().enumerate() {
+        let short = ins.accounts.rsplit("::").next().unwrap_or(&ins.accounts);
+        let fields = iface.structs.iter().find(|s| s.name == short).map(|s| s.fields.clone()).unwrap_or_default();
+        out.push_str(if k == 0 { "\n" } else { ",\n" });
+        out.push_str(&format!("    {{\n      \"name\": {},\n      \"discriminator\": {},\n      \"accounts\": [", json_str(&ins.name), ins.tag));
+        for (j, f) in fields.iter().enumerate() {
+            let mut parts = vec![
+                format!("\"name\": {}", json_str(&f.name)),
+                format!("\"signer\": {}", f.signer),
+                format!("\"writable\": {}", f.writable),
+            ];
+            match &f.owner {
+                Owner::Any => {}
+                Owner::Program => parts.push("\"owner\": \"program\"".into()),
+                Owner::Key(text, _) => parts.push(format!("\"owner\": {}", json_str(text))),
+            }
+            if let Some((text, _)) = &f.address {
+                parts.push(format!("\"address\": {}", json_str(text)));
+            }
+            if let Some(d) = &f.data {
+                let short = d.rsplit("::").next().unwrap_or(d).to_string();
+                parts.push(format!("\"data\": {}", json_str(&short)));
+                if !data_types.contains(d) {
+                    data_types.push(d.clone());
+                }
+            }
+            if let Some(d) = f.discriminator {
+                parts.push(format!("\"discriminator\": {d}"));
+            }
+            out.push_str(if j == 0 { "\n" } else { ",\n" });
+            out.push_str(&format!("        {{ {} }}", parts.join(", ")));
+        }
+        out.push_str(if fields.is_empty() { "],\n" } else { "\n      ],\n" });
+        out.push_str("      \"args\": [");
+        for (j, (n, t)) in ins.args.iter().enumerate() {
+            out.push_str(if j == 0 { "\n" } else { ",\n" });
+            out.push_str(&format!("        {{ \"name\": {}, \"type\": {} }}", json_str(n), json_str(t.name())));
+        }
+        out.push_str(if ins.args.is_empty() { "]\n    }" } else { "\n      ]\n    }" });
+    }
+    out.push_str(if iface.instructions.is_empty() { "],\n" } else { "\n  ],\n" });
+    out.push_str("  \"accounts\": [");
+    for (k, d) in data_types.iter().enumerate() {
+        out.push_str(if k == 0 { "\n" } else { ",\n" });
+        let short = d.rsplit("::").next().unwrap_or(d);
+        let Some(s) = find(d) else {
+            out.push_str(&format!("    {{ \"name\": {} }}", json_str(short)));
+            continue;
+        };
+        let layout = s.layout();
+        out.push_str(&format!("    {{\n      \"name\": {},\n      \"size\": {},\n      \"fields\": [", json_str(short), layout.size));
+        for (j, (fname, off, ft)) in layout.fields.iter().enumerate() {
+            out.push_str(if j == 0 { "\n" } else { ",\n" });
+            out.push_str(&format!("        {{ \"name\": {}, \"type\": {}, \"offset\": {off} }}", json_str(fname), json_type(*ft)));
+        }
+        out.push_str("\n      ]\n    }");
+    }
+    out.push_str(if data_types.is_empty() { "],\n" } else { "\n  ],\n" });
+    out.push_str("  \"errors\": [");
+    let mut errors: Vec<(String, u64)> = iface.errors.clone();
+    if !iface.structs.is_empty() {
+        errors.extend(ERRORS.iter().map(|(c, n)| (n.to_string(), *c)));
+    }
+    errors.sort_by_key(|e| e.1);
+    for (k, (n, c)) in errors.iter().enumerate() {
+        out.push_str(if k == 0 { "\n" } else { ",\n" });
+        out.push_str(&format!("    {{ \"code\": {c}, \"name\": {} }}", json_str(n)));
+    }
+    out.push_str(if errors.is_empty() { "],\n" } else { "\n  ],\n" });
+    out.push_str(
+        "  \"encoding\": {\n    \"instruction\": \"discriminator as 1 byte, then each argument in order, little-endian, packed with no padding\",\n    \"bool\": \"1 byte, 0 or 1\"\n  }\n}\n",
+    );
+    out
+}
