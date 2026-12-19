@@ -1,9 +1,11 @@
 # Changelog
 
-All notable changes to rattle-svm. Versions follow semantic versioning once
-the first release is tagged.
+All notable changes to rattle-svm. Versions follow semantic versioning.
 
-## Unreleased
+## [0.1.0] - 2026-12-19
+
+The first release: a compiler from Rattle to Solana sBPF v3 programs, as a
+command-line tool (`rattle-svm build`) and as WebAssembly for the browser.
 
 ### Compiler
 - Lexer, recursive-descent parser and code generator for a subset of

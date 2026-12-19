@@ -4,9 +4,12 @@ A compiler from [Rattle](https://github.com/anthropics/rattle) straight to
 **Solana sBPF v3**: the program format Solana mainnet deploys today. No rustc,
 no LLVM, and no dependencies: `.rt` source in, a deployable `.so` out.
 
+Prebuilt binaries for Linux, macOS and Windows, and the WebAssembly
+compiler, are on the [releases page](https://github.com/RattleSolana/Rattle-Svm/releases).
+
 ```console
 $ cargo run -- build examples/unlock.rt -o unlock.so
-rattle-svm: wrote unlock.so (88 instructions, 1528 bytes)
+rattle-svm: wrote unlock.so (47 instructions, 1200 bytes)
 ```
 
 ## Live on devnet

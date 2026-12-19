@@ -37,7 +37,10 @@ of work from here. Each step lands with tests, in small commits.
 8. **Better errors.** Done: the source line with a caret under the column,
    suggestions for misspellings and common mistakes; the same text from the
    command line, the WebAssembly build and the playground.
-9. **Releases.** Tagged versions with notes and prebuilt binaries.
+9. **Releases.** Done: pushing a tag `v<version>` builds rattle-svm for
+   Linux, macOS and Windows, and the WebAssembly compiler, and publishes a
+   GitHub Release with that version's changelog as notes; 0.1.0 is the
+   first.
 
 ## Later
 
