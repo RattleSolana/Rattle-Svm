@@ -27,6 +27,15 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   pointed at reused stack. Each is now an error, as Rust's E0515 and
   E0597 are (the reference rules in docs/LANGUAGE.md). Tested failing
   first.
+- Re-check of that rule: a block whose value was a local declared in it
+  (`{ let r = &mut p; r }`, and so an `if`, `if let` or `match` arm
+  ending that way) lost what the reference pointed into, as the block's
+  names were gone by the time it was asked, so every one of the rules
+  could be got round. What a block's value points into is now worked out
+  while its names are in scope. Tested failing first, with each reported
+  form and 600 random nests of blocks, `if`s, `if let`s, `match`es,
+  tuples and calls at each place a reference could escape (all refused),
+  and the same nests around memory (all compile).
 - The interpreter refused list methods on a `mut` struct value parameter
   (`fn f(mut b: Bag) { b.items.push(1); }`), which compiles; it now runs
   them. The differential generator's value helpers now change their

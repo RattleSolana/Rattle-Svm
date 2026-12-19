@@ -1028,6 +1028,23 @@ fn a_reference_into_a_frame_cant_outlive_it() {
         ("fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; H::at(0x3_0000_0000).r = &mut p; 0 }", "in memory, where it would outlive it"),
         ("fn keep(h: &mut H, p: &mut P) { h.r = p; }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; keep(H::at(0x3_0000_0000), &mut p); 0 }", "`keep` can keep this reference in memory"),
         ("fn keep(h: &mut H, p: &mut P) { h.r = p; }\nfn pass(p: &mut P) { keep(H::at(0x3_0000_0000), p); }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; pass(&mut p); 0 }", "`pass` can keep this reference in memory"),
+        // Re-check of 72508da, bypass A: a block's value naming a local
+        // declared in it.
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; { let r = &mut p; r } }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let x = { let r = &mut p; r }; x }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; return { let r = &mut p; r }; }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f(c: bool) -> &mut P { let mut p = P { x: 1, y: 2 }; if c { let r = &mut p; r } else { P::at(0x3_0000_0000) } }\nfn entrypoint() -> u64 { f(true).x }", "returns a reference into `p`"),
+        ("fn f(c: u64) -> &mut P { let mut p = P { x: 1, y: 2 }; match c { 0 => { let r = &mut p; r } _ => P::at(0x3_0000_0000) } }\nfn entrypoint() -> u64 { f(0).x }", "returns a reference into `p`"),
+        ("fn g(q: &mut P) -> &mut P { q }\nfn f() -> &mut P { let mut p = P { x: 1, y: 2 }; g({ let s = &mut p; s }) }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; H::at(0x3_0000_0000).r = { let r = &mut p; r }; 0 }", "in memory, where it would outlive it"),
+        ("fn entrypoint() -> u64 { let mut r = P::at(0x3_0000_0000); { let mut b = P { x: 1, y: 2 }; r = { let s = &mut b; s }; } r.x }", "`r` outlives `b`"),
+        ("fn keep(h: &mut H, p: &mut P) { h.r = { let q = p; q }; }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; keep(H::at(0x3_0000_0000), &mut p); 0 }", "`keep` can keep this reference in memory"),
+        // Bypass B: `if let` as an expression.
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; if let Some(r) = Some(&mut p) { r } else { P::at(0x3_0000_0000) } }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; let x = if let Some(r) = Some(&mut p) { r } else { P::at(0x3_0000_0000) }; x }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn f() -> &mut P { let mut p = P { x: 1, y: 2 }; return if let Some(r) = Some(&mut p) { r } else { P::at(0x3_0000_0000) }; }\nfn entrypoint() -> u64 { f().x }", "returns a reference into `p`"),
+        ("fn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; H::at(0x3_0000_0000).r = if let Some(r) = Some(&mut p) { r } else { P::at(0x3_0000_0000) }; 0 }", "in memory, where it would outlive it"),
+        ("fn keep(h: &mut H, p: &mut P) { h.r = if let Some(r) = Some(p) { r } else { P::at(0x3_0000_0000) }; }\nfn entrypoint() -> u64 { let mut p = P { x: 1, y: 2 }; keep(H::at(0x3_0000_0000), &mut p); 0 }", "`keep` can keep this reference in memory"),
     ] {
         let src = format!("{types}{body}");
         let e = rattlec::compile(&src).map(|_| ()).expect_err(body).render();
@@ -1061,4 +1078,66 @@ fn padded_arguments_that_fill_the_frame_are_named() {
     // 13 fit, as before.
     let src = src.replace(&format!(", {}", args[13..].join(", ")), "");
     rattlec::compile(&src).unwrap_or_else(|e| panic!("{}", e.render()));
+}
+
+/// Re-check of 72508da: references into a frame wrapped in random nests of
+/// blocks, `if`s, `if let`s, `match`es, tuples and calls, at each place one
+/// could escape, are all refused; the same nests around a reference to
+/// memory all compile.
+#[test]
+fn wrapped_frame_references_are_refused() {
+    let types = "use sol::*;\n#[repr(C)]\nstruct P { x: u64, y: u64 }\n#[repr(C)]\nstruct H { r: &mut P }\nfn id(q: &mut P) -> &mut P { q }\n";
+    let mut seed: u64 = 0x5eed;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let elsewhere = "P::at(0x3_0000_0200)";
+    for case in 0..600 {
+        let mut shape = Vec::new();
+        for _ in 0..1 + next(3) {
+            shape.push(next(7));
+        }
+        let sink = next(6);
+        let wrap = |x: &str| -> String {
+            let mut w = x.to_string();
+            for (k, s) in shape.iter().enumerate() {
+                w = match s {
+                    0 => format!("{{ let r{k} = {w}; r{k} }}"),
+                    1 => format!("if load_u8(0x3_0000_0000) == 1 {{ {w} }} else {{ {elsewhere} }}"),
+                    2 => format!("if let Some(r{k}) = Some({w}) {{ r{k} }} else {{ {elsewhere} }}"),
+                    3 => format!("match load_u64(0x3_0000_0008) {{ 0 => {{ {w} }} _ => {elsewhere} }}"),
+                    4 => format!("id({w})"),
+                    5 => format!("{{ let t{k} = ({w}, 1u64); t{k}.0 }}"),
+                    _ => format!("if load_u8(0x3_0000_0001) == 0 {{ {elsewhere} }} else {{ let s{k} = {w}; s{k} }}"),
+                };
+            }
+            w
+        };
+        let program = |x: &str, frame: bool| -> String {
+            let w = wrap(x);
+            let body = match sink {
+                0 => format!("fn f() -> &mut P {{ let mut p = P {{ x: 1, y: 2 }}; {w} }}\nfn entrypoint() -> u64 {{ f().x }}"),
+                1 => format!("fn f() -> &mut P {{ let mut p = P {{ x: 1, y: 2 }}; return {w}; }}\nfn entrypoint() -> u64 {{ f().x }}"),
+                2 => format!("fn f() -> &mut P {{ let mut p = P {{ x: 1, y: 2 }}; let z = {w}; z }}\nfn entrypoint() -> u64 {{ f().x }}"),
+                3 => format!("fn entrypoint() -> u64 {{ let mut p = P {{ x: 1, y: 2 }}; H::at(0x3_0000_0100).r = {w}; p.x }}"),
+                4 => format!("fn entrypoint() -> u64 {{ let mut r = P::at(0x3_0000_0300); {{ let mut p = P {{ x: 1, y: 2 }}; r = {w}; p.y = 0; }} r.x }}"),
+                // The parameter, stored: refused when given the frame.
+                _ => format!(
+                    "fn keep(h: &mut H, p: &mut P) {{ h.r = {}; }}\nfn entrypoint() -> u64 {{ let mut p = P {{ x: 1, y: 2 }}; keep(H::at(0x3_0000_0100), {}); p.x }}",
+                    wrap("p"),
+                    if frame { "&mut p" } else { elsewhere }
+                ),
+            };
+            format!("{types}{body}")
+        };
+        let bad = program("&mut p", true);
+        let e = rattlec::compile(&bad).map(|_| ()).expect_err(&format!("case {case}: compiles\n{bad}")).render();
+        let why = ["returns a reference into `p`", "outlives `p`", "where it would outlive it", "`keep` can keep this reference"];
+        assert!(why.iter().any(|w| e.contains(w)), "case {case}: refused for another reason\n{bad}\n---\n{e}");
+        let good = program(elsewhere, false);
+        if let Err(e) = rattlec::compile(&good) {
+            panic!("case {case}: refused\n{good}\n---\n{}", e.render());
+        }
+    }
 }

@@ -258,6 +258,7 @@ fn compile_inlining(program: &Program, inline: HashMap<String, FnDef>) -> Result
         escapes: HashMap::new(),
         flows: Vec::new(),
         frame_calls: Vec::new(),
+        tails: HashMap::new(),
         loops: Vec::new(),
         want_option: None,
         ret: Type::Unit,
@@ -582,6 +583,10 @@ struct Gen {
     /// Calls given a reference into the caller's frame: the callee, its
     /// parameter, where, and the value pointed into.
     frame_calls: Vec<(String, usize, Pos, String)>,
+    /// What each block's value points into (by the block's address in the
+    /// program), worked out while the names declared in it are in scope:
+    /// after, a local it ends with is gone.
+    tails: HashMap<usize, Vec<Origin>>,
     /// For each enclosing loop: the labels of its end and of its next iteration.
     loops: Vec<(usize, usize)>,
     ret: Type,
@@ -895,6 +900,13 @@ impl Gen {
             Some(e) => self.expr(e, expected)?,
             None => Type::Unit,
         };
+        // What its value points into, while its own names are in scope.
+        // (Every block, so a temporary one's address, reused, finds this.)
+        let o = match &b.tail {
+            Some(e) if has_ref(ty) => self.origins(e),
+            _ => Vec::new(),
+        };
+        self.tails.insert(b as *const Block as usize, o);
         // A reference to a value declared in this block can't leave it: its
         // slots are reused; nor one into the frame leave the function's body.
         let depth = self.scopes.len() - 1;
@@ -2565,19 +2577,33 @@ impl Gen {
                 }
             }
             ExprKind::If(_, then, els) => {
-                if let Some(t) = &then.tail {
-                    self.origins_into(t, out);
-                }
+                self.block_origins(then, out);
                 if let Some(e) = els {
                     self.origins_into(e, out);
                 }
             }
-            ExprKind::Block(b) => {
+            ExprKind::Block(b) => self.block_origins(b, out),
+            _ => {}
+        }
+    }
+
+    /// What a block's value points into: as `block` found it, with the
+    /// block's own names in scope.
+    fn block_origins(&self, b: &Block, out: &mut Vec<Origin>) {
+        match self.tails.get(&(b as *const Block as usize)) {
+            Some(os) => {
+                for o in os {
+                    if !out.contains(o) {
+                        out.push(o.clone());
+                    }
+                }
+            }
+            // Not compiled yet: what its tail names, from here.
+            None => {
                 if let Some(t) = &b.tail {
                     self.origins_into(t, out);
                 }
             }
-            _ => {}
         }
     }
 
