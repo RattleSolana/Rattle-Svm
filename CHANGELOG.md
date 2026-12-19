@@ -5,11 +5,15 @@ All notable changes to rattle-svm. Versions follow semantic versioning.
 ## [Unreleased]
 
 ### Compiler
+- A function can end in a `loop` that only `return` leaves, or in
+  `abort()`, or an `if`/`else` whose branches both end so: such an end
+  needs no value after it, as Rust's `!`.
 - `sol::rent_minimum(len)`, the rent-exempt minimum balance read from the
   rent sysvar, matching the runtime's `minimum_balance` at every length;
   with `rent_lamports_per_byte_year()` and `rent_exemption_threshold_bits()`.
   Programs no longer need to hard-code rent (the VM tests' cluster charges
   2,575 lamports per byte-year with a threshold of 1.0, not 3,480 and 2.0).
+  Commit 3805811.
 - `rattle-svm annotate program.rt [log]`: a program's log explained in
   source terms (panics with their line and function, error codes with
   their names, faults with their memory region). Panics in a module's file

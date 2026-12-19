@@ -663,3 +663,13 @@ fn rent_minimum_in_the_interpreter() {
         assert_eq!(o.logs, [format!("{:#x}, {:#x}, {:#x}, 0x0, 0x0", want.0, want.1, rent.0)]);
     }
 }
+
+/// A loop that only `return` leaves needs no value after it; one with its
+/// own `break` still does, and a `break` of a nested loop doesn't count.
+#[test]
+fn loops_left_only_by_return_diverge() {
+    let src = "fn f(n: u64) -> u64 {\n    let mut i = 0u64;\n    loop {\n        i += 1;\n        if i > n { return i; }\n        while i > 100 { break; }\n    }\n}\nfn g(n: u64) -> u64 {\n    if n == 0 { return 1; } else { loop { return 2; } }\n}\nfn entrypoint() -> u64 {\n    f(3) + g(0)\n}\n";
+    assert_eq!(compile_and_interpret(src).result, Ok(5));
+    let e = rattle_svm::compile("fn f(n: u64) -> u64 {\n    loop {\n        if n > 2 { break; }\n    }\n}\nfn entrypoint() -> u64 { f(3) }\n").unwrap_err();
+    assert!(e.render().contains("`f` must return a `u64`"), "{}", e.render());
+}

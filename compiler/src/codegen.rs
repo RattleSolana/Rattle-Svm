@@ -2217,12 +2217,49 @@ impl Gen {
 }
 
 /// Whether a block always ends by returning, so it needs no value.
+/// Whether a block never finishes normally, so it needs no value (Rust's
+/// `!`): its last expression is a `return`, an `abort()`, a `loop` that no
+/// `break` leaves, an `if` whose branches both diverge, or such a block.
 fn ends_in_return(b: &Block) -> bool {
     let last = b.tail.as_deref().or_else(|| match b.stmts.last() {
         Some(Stmt::Expr(e)) => Some(e),
         _ => None,
     });
-    matches!(last.map(|e| &e.kind), Some(ExprKind::Return(_)))
+    last.is_some_and(diverges)
+}
+
+fn diverges(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Return(_) => true,
+        ExprKind::Call(path, _) => path.last().is_some_and(|n| n == "abort"),
+        ExprKind::Loop(body) => !breaks(body),
+        ExprKind::Block(b) => ends_in_return(b),
+        ExprKind::If(_, then, Some(els)) => ends_in_return(then) && diverges(els),
+        _ => false,
+    }
+}
+
+/// Whether a `break` in this loop body leaves it: one not inside a loop
+/// nested in it.
+fn breaks(b: &Block) -> bool {
+    fn expr(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Break => true,
+            ExprKind::Loop(_) | ExprKind::While(..) => false,
+            ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => expr(x),
+            ExprKind::Binary(_, l, r) | ExprKind::Assign(l, _, r) | ExprKind::Index(l, r) => expr(l) || expr(r),
+            ExprKind::Call(_, args) => args.iter().any(expr),
+            ExprKind::MethodCall(recv, _, args) => expr(recv) || args.iter().any(expr),
+            ExprKind::If(c, then, els) => expr(c) || breaks(then) || els.as_deref().is_some_and(expr),
+            ExprKind::Block(b) => breaks(b),
+            ExprKind::Return(Some(x)) => expr(x),
+            _ => false,
+        }
+    }
+    b.stmts.iter().any(|s| match s {
+        Stmt::Let { init, .. } => expr(init),
+        Stmt::Expr(e) => expr(e),
+    }) || b.tail.as_deref().is_some_and(expr)
 }
 
 /// Every constant's value, each evaluated after the constants it names.

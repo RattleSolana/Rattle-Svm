@@ -697,6 +697,10 @@ fn entrypoint() -> u64 {
 }
 ```
 
+A function's body needs no value at its end when it can't get there: it
+ends in a `return`, in `abort()`, in a `loop` that only `return` leaves
+(no `break` of its own), or in an `if`/`else` whose branches both end so.
+
 **`for i in a..b { .. }`** runs its body for each value from `a` up to but
 not including `b`; **`a..=b`** includes `b`, and can end at the type's
 largest value without overflowing. `i` can't be assigned (write `_` for a

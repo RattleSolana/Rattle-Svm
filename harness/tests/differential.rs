@@ -922,7 +922,20 @@ impl Gen {
         } else {
             self.expr(ret, 3, true)
         };
-        self.line(&tail);
+        if name != "entrypoint" && self.rng.chance(15) {
+            // A loop that only `return` leaves, as the function's end: it
+            // needs no value after it.
+            let n = self.fresh("n");
+            let stop = 1 + self.rng.below(4);
+            let c = self.bool_expr(2);
+            self.line(&format!("let mut {n}: u64 = 0;"));
+            self.line("loop {");
+            self.line(&format!("    {n} += 1;"));
+            self.line(&format!("    if {n} > {stop} || {c} {{ return {tail}; }}"));
+            self.line("}");
+        } else {
+            self.line(&tail);
+        }
         self.indent -= 1;
         self.line("}");
         self.line("");
@@ -1265,6 +1278,7 @@ fn the_generator_covers_its_constructs() {
         ": [u128; ",
         ": [bool; ",
         "rent_minimum(",
+        "    if n",
         "] = ",
         ") % ",
         "for _ in",
