@@ -676,6 +676,9 @@ it.
 - Each function's locals and temporaries fit in its 4 KiB stack frame.
 - A function's code spans at most 32,767 instructions, the reach of a jump.
 - A program is at most 65,536 instructions, sBPF's limit.
+- Code nests at most 256 levels deep, counting brackets, blocks and
+  chains of operators (each `+` in `a + b + c` adds one). Real programs stay
+  far below it; past it, the error suggests `let` bindings or a helper.
 
 ```rust,compile_fail
 // error: at most 32 words
