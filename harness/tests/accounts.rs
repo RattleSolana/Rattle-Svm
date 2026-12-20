@@ -75,6 +75,41 @@ fn init_accounts(s: &Setup) -> Vec<AccountMeta> {
     vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new(s.pool, true)]
 }
 
+/// Run the guide's actual example, then replace the amount guard with a
+/// specification. The signature check should still run in both versions.
+#[test]
+fn declarations_guide_distinguishes_checks_from_specifications() {
+    let guide = include_str!("../../docs/DECLARATIONS.md");
+    let checked = guide.split_once("```rust\n").unwrap().1.split_once("```").unwrap().0;
+    let specified = checked.replace(
+        "-> u64 {\n    if amount == 0 { return PaymentError::ZeroAmount; }",
+        "-> u64 requires { amount > 0 } ensures { false } {",
+    );
+    for (source, guard) in [(checked, true), (specified.as_str(), false)] {
+        for optimize in [true, false] {
+            let build = rattlec::build_files(
+                "pay.rt", source, &mut |_| None, rattlec::Options { optimize }, rattlec::WarningPolicy::Warn,
+            ).unwrap();
+            assert_eq!(build.warnings.len(), if guard { 0 } else { 2 });
+            let mut s = setup(optimize);
+            s.svm.add_program(s.id, &rattlec::elf::write(&build.output)).unwrap();
+            let payer = AccountMeta::new(s.user.pubkey(), true);
+            let unsigned = AccountMeta::new_readonly(s.pool, false);
+            let pay = |n: u64| [vec![0], n.to_le_bytes().to_vec()].concat();
+            send(&mut s, vec![payer.clone()], pay(1)).unwrap();
+            let (e, _) = send(&mut s, vec![unsigned], pay(1)).unwrap_err();
+            assert!(e.contains("Custom(2002)"), "{e}");
+            let zero = send(&mut s, vec![payer], pay(0));
+            if guard {
+                let (e, _) = zero.unwrap_err();
+                assert!(e.contains("Custom(6000)"), "{e}");
+            } else {
+                zero.unwrap();
+            }
+        }
+    }
+}
+
 fn reserves(s: &Setup) -> (u64, u64, u64) {
     let d = s.svm.get_account(&s.pool).unwrap().data;
     let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());

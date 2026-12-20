@@ -1601,6 +1601,90 @@ pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> 
     program.interface.structs.iter().find(|s| s.name == full)
 }
 
+/// A declaration alone never loads an account. In a program with a custom
+/// entry point, follow resolved calls so an unused helper does not count.
+/// This is a call graph check, not a claim about every branch at runtime.
+pub(crate) fn check_loading(program: &crate::ast::Program, warnings: &mut Vec<Error>) -> Result<(), Error> {
+    use crate::ast::{ExprKind, Item};
+    use std::collections::{HashMap, HashSet};
+
+    let iface = &program.interface;
+    let mut loaded = HashSet::new();
+    for ins in &iface.instructions {
+        let st = instruction_struct(program, ins).ok_or_else(|| {
+            Error::at(ins.pos, format!("`{}` needs an `#[accounts]` struct as its first parameter", ins.name))
+        })?;
+        loaded.insert(st.name.as_str());
+    }
+    if iface.structs.is_empty() || loaded.len() == iface.structs.len() {
+        return Ok(());
+    }
+    if iface.instructions.is_empty() {
+        let mut functions = HashMap::new();
+        let mut entry = "entrypoint";
+        for item in &program.items {
+            if let Item::Fn(f) = item {
+                if f.attrs.iter().any(|attr| attr == "entrypoint") {
+                    entry = &f.name;
+                }
+                functions.insert(f.name.as_str(), f);
+            }
+        }
+        let mut pending = vec![entry];
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(f) = functions.get(name) else { continue };
+            if let Some(group) = name.strip_suffix("__load") {
+                loaded.insert(group);
+            }
+            crate::codegen::visit_block(&f.body, &mut |expr| {
+                if let ExprKind::Call(path, _) = &expr.kind {
+                    if let [callee] = path.as_slice() {
+                        if let Some(next) = functions.get(callee.as_str()) {
+                            pending.push(&next.name);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    for st in &iface.structs {
+        if !loaded.contains(st.name.as_str()) {
+            let pos = program.items.iter().find_map(|item| match item {
+                Item::Struct(s) if s.name == st.name => Some(s.pos),
+                _ => None,
+            }).unwrap_or_default();
+            let help = if iface.instructions.is_empty() {
+                format!("call `{}::load(input)` from the entry point or use `#[instruction(N)]`", st.name)
+            } else {
+                format!("use `&{}` as the first parameter of an `#[instruction(N)]` handler", st.name)
+            };
+            warnings.push(Error::at(pos, format!("`#[accounts]` struct `{}` is never loaded, so its checks do not run", st.name)).help(help));
+        } else if iface.instructions.is_empty() {
+            // The dispatcher supplies argument seeds and runs __finish on
+            // success. The manual loader has neither of these steps.
+            for field in &st.fields {
+                let feature = if field.close.is_some() {
+                    "#[close]"
+                } else if field.realloc.is_some() {
+                    "#[realloc]"
+                } else if field.payer.is_some() {
+                    "#[init(payer = ..)]"
+                } else if field.seeds.iter().flatten().any(|s| matches!(s, Seed::Arg(_))) {
+                    "#[seeds(..)] with instruction arguments"
+                } else {
+                    continue;
+                };
+                return Err(Error::at(field.pos, format!("`{}` uses {feature}, which needs `#[instruction(N)]` dispatch", field.name)));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The value of a resolved `space`: a number, a constant, `T::SIZE`, and
 /// `+`, `-`, `*` of them.
 fn space_value(program: &crate::ast::Program, e: &crate::ast::Expr, depth: u32) -> Option<u64> {

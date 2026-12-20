@@ -76,6 +76,17 @@ const idlOk = idl.ok && idl.idl.instructions.map((i) => i.name).join() === "init
 console.log(`${idlOk ? "ok  " : "FAIL"} the IDL of amm_accounts.rt`);
 if (!idlOk) failed++;
 
+const annotated = compiler.compile("fn entrypoint() -> u64 requires { false } { 0 }");
+const imported = compiler.compileFiles("main.rt", {
+  "main.rt": "mod m; fn entrypoint() -> u64 { m::run() }",
+  "m.rt": "pub fn run() -> u64 ensures { false } { 0 }",
+});
+if (!annotated.ok || !annotated.warnings?.includes("requires") ||
+    !imported.ok || !imported.warnings?.includes("m.rt:1:21:") || !imported.warnings.includes("unchecked")) {
+  console.log("FAIL unchecked annotations must be visible in both compiler entry points");
+  failed++;
+}
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

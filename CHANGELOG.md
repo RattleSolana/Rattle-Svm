@@ -5,6 +5,12 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
 ## [Unreleased]
 
 ### Security
+- Unknown and misplaced attributes, ignored arguments, conflicting
+  declarations and duplicate account options are compile errors. An
+  instruction must take a declared account group. A manual loader cannot
+  use features that need dispatch, such as account closing. Previously
+  these declarations could compile without the intended effect. The
+  regression tests cover errors, diagnostics and execution in the VM.
 - Audit of 482d38e, R1: a constant address in the stack (0x2_0000_0000
   up to 0x2_0004_0000, its 64 frames), given to a builtin that reads or
   writes memory, a syscall taking addresses, `S::at` or `T::slice_at`, is
@@ -77,6 +83,14 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   followed. Found by the differential generator's new generic calls;
   tested failing first, with programs that must still be refused through
   one and two inner loops.
+
+### Build diagnostics
+- Unchecked specifications and unused account groups now produce located
+  warnings, including in imported files. `rattlec build --strict` treats
+  all warnings as errors before writing any outputs. The language server,
+  profiler and playground also show the warnings.
+- `build_files` returns the code, warnings and access to the IDL from one
+  compilation. See [which declarations run checks](docs/DECLARATIONS.md).
 
 ### Optimizer
 - Slots are private one by one, not a whole frame at a time. A function

@@ -6,8 +6,9 @@
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
+    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--strict] [--idl <output.json>]");
     eprintln!("                        [--idl-format rattle|anchor] [--address <program id>]");
+    eprintln!("                        --strict rejects warnings, including unchecked proof annotations");
     eprintln!("       rattlec annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     eprintln!("       rattlec fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
     eprintln!("       rattlec profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--asm] [--no-opt]");
@@ -49,6 +50,7 @@ fn run() -> ExitCode {
     let input = &args[1];
     let mut output = None;
     let mut emit_asm = false;
+    let mut policy = rattlec::WarningPolicy::Warn;
     let mut idl = None;
     let mut anchor = false;
     let mut address: Option<String> = None;
@@ -61,6 +63,7 @@ fn run() -> ExitCode {
                 i += 1;
             }
             "--emit-asm" => emit_asm = true,
+            "--strict" => policy = rattlec::WarningPolicy::Deny,
             "--idl" if i + 1 < args.len() => {
                 idl = Some(args[i + 1].clone());
                 i += 1;
@@ -90,7 +93,7 @@ fn run() -> ExitCode {
         }
     };
     let mut read = |name: &str| std::fs::read_to_string(name).ok();
-    let out = match rattlec::compile_files(input, &src, &mut read, options) {
+    let mut build = match rattlec::build_files(input, &src, &mut read, options, policy) {
         Ok(o) => o,
         Err(mut e) => {
             // Name the file, as `examples/x.rt:3:5: ...`.
@@ -102,14 +105,15 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    for mut w in rattlec::warnings_files(input, &src, &mut read) {
+    let out = &build.output;
+    for w in &mut build.warnings {
         w.file.get_or_insert_with(|| input.to_string());
         eprintln!("warning: {}", w.render());
     }
     if emit_asm {
-        print!("{}", rattlec::asm::listing_with_lines(&out));
+        print!("{}", rattlec::asm::listing_with_lines(out));
     }
-    let bytes = rattlec::elf::write(&out);
+    let bytes = rattlec::elf::write(out);
     if let Err(e) = std::fs::write(&output, &bytes) {
         eprintln!("rattlec: can't write {output}: {e}");
         return ExitCode::FAILURE;
@@ -117,21 +121,21 @@ fn run() -> ExitCode {
     eprintln!("rattlec: wrote {output} ({} instructions, {} bytes)", out.text.len(), bytes.len());
     if let Some(path) = idl {
         let name = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or("program");
+        let json = build.idl(name);
         let json = if anchor {
             let addr = address.clone().unwrap_or_else(|| {
                 eprintln!("rattlec: no --address given; the Anchor IDL names the system program's address in its place");
                 "11111111111111111111111111111111".to_string()
             });
-            rattlec::anchor_idl_files(input, &src, &mut read, name, &addr)
-        } else {
-            rattlec::idl_files(input, &src, &mut read, name)
-        };
-        let json = match json {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("{}", e.render());
-                return ExitCode::FAILURE;
+            match rattlec::anchor_idl::from_idl(&json, &addr, "0.1.0") {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("rattlec: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
+        } else {
+            json
         };
         if let Err(e) = std::fs::write(&path, json) {
             eprintln!("rattlec: can't write {path}: {e}");

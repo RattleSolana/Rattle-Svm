@@ -19,7 +19,7 @@ the compiler.
 - [Builtins](#builtins)
 - [Accounts and instructions](#accounts-and-instructions)
 - [Cross-program calls](#cross-program-calls)
-- [What the prover reads and rattlec sets aside](#what-the-prover-reads-and-rattlec-sets-aside)
+- [Unchecked specifications](#unchecked-specifications)
 - [Tools](#tools)
 - [Limits](#limits)
 - [What isn't supported yet](#what-isnt-supported-yet)
@@ -1414,6 +1414,27 @@ fn bump(a: &Bump, by: u64) -> u64 {
 }
 ```
 
+The dispatcher checks the accounts named by the handler's first
+parameter. With a custom entry point, call `S::load(input)` on each path
+that needs the checks. A declaration with no dispatch or reachable load
+produces a warning. This check follows calls, including helpers. It cannot
+tell whether a particular branch runs. Argument seeds, creation with a
+payer, resizing and closing require instruction dispatch.
+
+The compiler rejects unknown, misplaced and conflicting attributes.
+Only `#[constraint]` and `#[has_one]` may occur more than once on a
+field. Every such condition runs until one fails. Supply each option
+inside an attribute once. `#[mut]` and `#[writable]` name the same check.
+
+```rust,compile_fail
+// error: takes no arguments
+#[accounts]
+struct Access { #[signer(false)] user: Account }
+
+#[instruction(0)]
+fn run(a: &Access) -> u64 { 0 }
+```
+
 **`#[accounts] struct S { .. }`** declares the accounts an instruction takes,
 in order. Each field is an `Account` (any account) or an `Account<T>` (one
 whose data is a `T`), with attributes for what to check:
@@ -1921,16 +1942,23 @@ extensions with `no_extensions` (see `#[mint]` and `#[token]` above).
 at a program address; [`examples/token.rt`](../examples/token.rt) creates an
 SPL token mint and mints and transfers tokens.
 
-## What the prover reads and rattlec sets aside
+## Unchecked specifications
 
-rattlec reads the same file that Rattle's prover reads. It accepts and
-ignores what only the prover needs:
+rattlec accepts mathematical specifications alongside executable code.
+It does not invoke a prover, type-check the contents of proof blocks or
+generate runtime guards from them. Normal builds issue a warning at each
+site, including in imported files. `rattlec build input.rt --strict` fails
+on any warning before writing the program, assembly or IDL. Both modes
+compile the same executable code when the build succeeds.
 
-- inner attributes, such as `#![dialect(Rust)]` and `#![targets("x86_64-linux")]`;
-- outer attributes other than `#[entrypoint]`, such as `#[total]` and
-  `#[never_panics]`;
-- `requires { .. }` and `ensures [name] { .. }` clauses, which are written in
-  AnTT and may use its symbols (`≡`, `→`, `ℕ`, `x'`, ...);
+The following forms produce warnings.
+
+- `#![targets(..)]` describes a target for another tool. rattlec always emits
+  sBPF. The supported dialect marker `#![dialect(Rust)]` needs no warning.
+- `#[total]`, `#[never_panics]`, `#[partial]` and `#[unconfined]` on a function
+  or as file defaults such as `#![total]`.
+- `requires [name] { .. }` and `ensures [name] { .. }` clauses. The name
+  is optional. The body may use AnTT notation such as `≡`, `→`, `ℕ` and `x'`.
 - `ghost { .. };` items and statements, and `prove! { .. };` statements.
 
 ```rust
@@ -1953,9 +1981,11 @@ fn entrypoint() -> u64 {
 }
 ```
 
-rattlec doesn't check these clauses: they say what the prover would
-check, and a program compiled by rattlec alone has only its tests behind
-it.
+To reject an amount at runtime, write the condition in the handler
+(e.g. `if amount == 0 { return E::Empty; }`). Use
+[`#[constraint(..)]`](#accounts-and-instructions) for a condition on
+loaded accounts. See [which declarations are enforced](DECLARATIONS.md)
+for examples, test coverage and the build API.
 
 ## Tools
 

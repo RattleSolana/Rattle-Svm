@@ -51,9 +51,12 @@ struct Module {
 pub struct Files {
     pub names: Vec<String>,
     pub sources: Vec<String>,
+    /// The declaration in the root that brought in each file, including
+    /// transitive imports. Index zero is the root itself.
+    pub imports: Vec<Pos>,
     /// What each file's interface declarations add up to.
     pub interface: crate::accounts::Interface,
-    /// The root file's warnings (`Program::warnings`).
+    /// Warnings from every loaded source file.
     pub warnings: Vec<Error>,
 }
 
@@ -65,7 +68,13 @@ pub fn load(
     root: &str,
     read: &mut dyn FnMut(&str) -> Option<String>,
 ) -> (Result<Program, Error>, Files) {
-    let mut files = Files { names: vec![root_name.to_string()], sources: vec![root.to_string()], interface: Default::default(), warnings: Vec::new() };
+    let mut files = Files {
+        names: vec![root_name.to_string()],
+        sources: vec![root.to_string()],
+        imports: vec![Pos::default()],
+        interface: Default::default(),
+        warnings: Vec::new(),
+    };
     let result = load_in(&mut files, read).map_err(|e| annotate(e, &files));
     (result, files)
 }
@@ -95,6 +104,9 @@ fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> R
     let mut program = resolve(modules)?;
     program.interface = files.interface.clone();
     crate::accounts::check(&program)?;
+    crate::accounts::check_loading(&program, &mut files.warnings)?;
+    files.warnings.sort_by_key(|w| (w.pos.file, w.pos.line, w.pos.col));
+    program.warnings.clone_from(&files.warnings);
     crate::accounts::fill_discriminators(&mut program)?;
     // The dispatcher lists the instruction arguments for seeds only when
     // some struct's seeds use them.
@@ -179,6 +191,7 @@ fn collect(
                         for s in &mut parsed.interface.structs {
                             s.name = format!("{}::{}", child_path.join("::"), s.name);
                         }
+                        files.warnings.extend(parsed.warnings);
                         files.interface.extend(parsed.interface);
                         (parsed.items, dir)
                     }
@@ -226,6 +239,8 @@ fn load_file(
         if let Some(src) = read(name) {
             files.names.push(name.clone());
             files.sources.push(src);
+            let import = if m.pos.file == 0 { m.pos } else { files.imports[m.pos.file as usize] };
+            files.imports.push(import);
             return Ok(files.names.len() as u32 - 1);
         }
     }

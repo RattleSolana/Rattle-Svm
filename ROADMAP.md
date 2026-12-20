@@ -47,8 +47,11 @@ of work from here. Each step lands with tests, in small commits.
 10. **Launchpad.** Token metadata, graduation into an AMM pool through
     cross-program calls, and an audit-preparation document of every
     invariant and the test that checks it.
-11. **Proofs.** Run Rattle's prover on the contracts in our programs, so
-    their `ensures` clauses are checked, not just written.
+11. **Proofs.** Keep [specifications](docs/DECLARATIONS.md) separate from
+    executable rules. A future proof command should report which obligations
+    it proved, left open or could not translate. Before making any claim
+    about deployed code, establish how the proof covers sBPF arithmetic,
+    account memory and calls to the runtime.
 
 12. **0.5.0: generics, and structs and tuples by value.** Monomorphized
     generic functions and structs (`T::SIZE`, const parameters), and

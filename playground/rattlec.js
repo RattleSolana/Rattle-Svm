@@ -4,6 +4,7 @@
 //   const compiler = await loadCompiler(wasmBytes);
 //   const r = compiler.compile(source);
 //   r.ok ? r.so /* Uint8Array */ : r.error /* "line:col: message" */
+//   if (r.ok && r.warnings) console.warn(r.warnings);
 //
 // A program of several files (`mod cpi;`) compiles with compileFiles: the
 // root file's name, and every file by name, the root included.
@@ -49,8 +50,8 @@ export async function loadCompiler(wasmBytes) {
     let o = 20;
     const so = buf.slice(o, (o += soLen));
     const asm = dec.decode(buf.slice(o, (o += asmLen)));
-    const error = dec.decode(buf.slice(o, (o += errLen)));
-    return status === 0 ? { ok: true, so, asm, instructions } : { ok: false, error };
+    const diagnostics = dec.decode(buf.slice(o, o + errLen));
+    return status === 0 ? { ok: true, so, asm, instructions, warnings: diagnostics } : { ok: false, error: diagnostics };
   }
 
   return {

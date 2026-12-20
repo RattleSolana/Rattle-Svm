@@ -14,9 +14,13 @@ Prebuilt binaries for Linux, macOS and Windows, and the WebAssembly
 compiler, are on the [releases page](https://github.com/RattleSolana/rattlec/releases).
 
 ```console
-$ cargo run -- build examples/unlock.rt -o unlock.so
-rattlec: wrote unlock.so (47 instructions, 1200 bytes)
+$ cargo run -- build examples/amm_accounts.rt --strict -o amm_accounts.so
 ```
+
+**A successful build does not prove a contract.** A normal build warns at
+each unchecked annotation, including in imported modules. Add `--strict`
+to reject all warnings before writing output. See the
+[declaration guide](docs/DECLARATIONS.md) for the checks that run in the VM.
 
 ## Live on devnet
 
@@ -236,11 +240,12 @@ compiled by 0.1.0 (counter 3,192 B and 322 units, AMM swap 697); these
 numbers are from the compiler now. The swap cost 7,056 units before
 rattlec had `u128`, and 987 before its optimizer.
 
-## One file, two tools
+## Specifications and executable checks
 
-A Rattle program carries its own specification. rattlec reads the same
-`.rt` file that Rattle's prover reads: it compiles the code and sets aside
-the contracts (`requires`, `ensures`), `ghost` code and `prove!` blocks.
+Rattle source can carry a specification. The `ensures` below describes
+what the author expects. The expression `code == CODE` determines the
+result at runtime. rattlec warns about the specification and both proof
+attributes. It never invokes a prover.
 
 ```rust
 /// Whether `code` opens the lock: exactly when it equals `CODE`.
@@ -295,7 +300,7 @@ The full reference, with an example of every feature, is
 ```
 
 * [`lexer.rs`](compiler/src/lexer.rs): tokens; keeps AnTT's symbols so
-  contracts can be skipped whole.
+  contracts can carry mathematical notation.
 * [`parser.rs`](compiler/src/parser.rs): recursive descent with Rust's precedence.
 * [`codegen.rs`](compiler/src/codegen.rs): every local in its own stack slot,
   arguments in r1–r5, the result in r0, checked arithmetic.
@@ -339,8 +344,9 @@ rattle new my-amm --template amm && cd my-amm && rattle test
 ## Status and roadmap
 
 rattlec is new. It compiles the subset above, and its examples run in
-Solana's VM and on devnet. Its own output is not yet verified: the contracts
-in a program are checked by Rattle's prover, not by rattlec.
+Solana's VM and on devnet. Contracts remain unchecked in this toolchain.
+Comparing program bytes establishes a build match and says nothing about
+whether a specification holds.
 
 1. **Hello and unlock in the VM.** Done.
 2. **Unlock and the counter live on devnet.** Done.

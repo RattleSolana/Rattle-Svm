@@ -35,6 +35,7 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 kbd { font: 11px var(--mono); opacity: .7; margin-left: 4px; }
 .status { font-size: 13px; color: var(--muted); }
 .status.ok { color: var(--accent); }
+.status.warning { color: #f5c876; cursor: pointer; }
 .status.error { color: var(--danger); cursor: pointer; }
 .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
