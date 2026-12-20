@@ -57,7 +57,7 @@ impl Attribute {
 impl Parser {
     pub(super) fn unchecked(&mut self, pos: Pos, what: &str) {
         self.warnings.push(
-            Error::at(pos, format!("`{what}` is unchecked by rattlec")).help(
+            Error::at(pos, format!("`{what}` is unchecked by rattlec build")).help(
                 "no proof or runtime check is generated. Use executable code for a runtime check",
             ),
         );

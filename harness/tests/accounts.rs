@@ -110,6 +110,29 @@ fn declarations_guide_distinguishes_checks_from_specifications() {
     }
 }
 
+/// Check observable behavior separately from the pure source theorems.
+#[test]
+fn capacity_example_checks_the_signer_and_saturates_at_zero() {
+    let source = std::fs::read_to_string("../examples/capacity.rt").unwrap();
+    for optimize in [true, false] {
+        let out = rattlec::compile_with(&source, rattlec::Options { optimize }).unwrap();
+        let mut s = setup(optimize);
+        s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
+        let viewer = AccountMeta::new(s.user.pubkey(), true);
+        let unsigned = AccountMeta::new_readonly(s.pool, false);
+        let (err, _) = send(&mut s, vec![unsigned], data(0, 7, 3)).unwrap_err();
+        assert!(err.contains("Custom(2002)"), "{err}");
+        for capacity in [0u64, 1, 7, 1 << 63, u64::MAX - 1, u64::MAX] {
+            for used in [0, 1, 3, capacity, capacity.saturating_add(1), u64::MAX] {
+                let logs = send(&mut s, vec![viewer.clone()], data(0, capacity, used)).unwrap();
+                let left = capacity.saturating_sub(used);
+                let want = format!("Program log: {left:#x}, {capacity:#x}, {used:#x}, 0x0, 0x0");
+                assert!(logs.contains(&want), "optimize={optimize}, {want}: {logs:?}");
+            }
+        }
+    }
+}
+
 fn reserves(s: &Setup) -> (u64, u64, u64) {
     let d = s.svm.get_account(&s.pool).unwrap().data;
     let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());

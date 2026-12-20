@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+//! Log the number of free slots. Send tag 0 followed by capacity and
+//! used as little-endian u64s. One account must sign.
+//!
+//! Run `rattlec prove examples/capacity.rt` to check the two pure helpers.
+//! The account check and the log are exercised separately in the VM.
+
+#[total]
+fn remaining(capacity: u64, used: u64) -> u64
+    requires room { used ≤ capacity }
+    ensures exact { result ≡ capacity - used }
+    ensures bounded { result ≤ capacity }
+{
+    capacity - used
+}
+
+#[never_panics]
+fn free_slots(capacity: u64, used: u64) -> u64
+    ensures full { used ≥ capacity → result ≡ 0 }
+    ensures available { used < capacity → result + used ≡ capacity }
+{
+    if used > capacity {
+        0
+    } else {
+        remaining(capacity, used)
+    }
+}
+
+#[accounts]
+struct Show {
+    #[signer]
+    viewer: Account,
+}
+
+#[instruction(0)]
+fn show(a: &Show, capacity: u64, used: u64) -> u64 {
+    let free = free_slots(capacity, used);
+    sol::log_u64(free, capacity, used, 0, 0);
+    0
+}

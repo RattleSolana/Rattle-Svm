@@ -84,6 +84,16 @@ All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semanti
   tested failing first, with programs that must still be refused through
   one and two inner loops.
 
+### Source proofs
+- Added [`rattlec prove`](docs/PROOFS.md) and `prove::prove_files` for
+  pure `u64` and `bool` functions. Z3 checks the input domain, checked
+  operations, preconditions at calls and named postconditions, and
+  reports failing inputs. Select a function with `--function` or
+  export the standalone source with `--emit-smt2`.
+- Added a [capacity example](examples/capacity.rt) with a separate VM
+  test. Builds still warn about unchecked contracts. The source model
+  makes no claim about generated sBPF.
+
 ### Build diagnostics
 - Unchecked specifications and unused account groups now produce located
   warnings, including in imported files. `rattlec build --strict` treats

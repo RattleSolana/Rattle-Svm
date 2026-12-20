@@ -1,7 +1,7 @@
 # Which declarations run checks?
 
-A specification is a statement the author wants to hold. The Solana
-compiler does not prove it. For example, `requires { amount > 0 }` lets
+A specification is a statement the author wants to hold.
+`rattlec build` leaves it unchecked. For example, `requires { amount > 0 }` lets
 a zero amount reach the function body. For a rule that must hold at
 runtime, write an executable check.
 
@@ -46,7 +46,12 @@ writes new output on a warning. Check the exit status, since files from
 an earlier build can remain on disk. Strict compilation does not establish
 a proof.
 
-To keep a specification for a separate tool, use the normal build and
+Run [`rattlec prove`](PROOFS.md) separately for supported contracts on pure
+functions. It checks preconditions at reached calls inside the model
+and checks each postcondition for all inputs satisfying its assumptions.
+It leaves build warnings and runtime behavior unchanged.
+
+To retain specifications during a build, use the normal build and
 review the warnings. rattlec preserves the text of function contracts
 in the parsed syntax tree and skips the contents of proof blocks.
 It does not give mathematical notation a second meaning as machine

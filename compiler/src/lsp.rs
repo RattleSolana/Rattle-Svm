@@ -666,8 +666,8 @@ const FILE_ATTRIBUTES: &[(&str, &str)] = &[
 ];
 
 const PROOF_ATTRIBUTES: &[(&str, &str)] = &[
-    ("total", "unchecked by rattlec, no proof of termination or absence of panics"),
-    ("never_panics", "unchecked by rattlec, no proof of absence of panics"),
+    ("total", "unchecked by rattlec build. Use rattlec prove for supported pure functions"),
+    ("never_panics", "unchecked by rattlec build. Use rattlec prove for supported pure functions"),
     ("partial", "unchecked by rattlec, no proof is generated"),
     ("unconfined", "unchecked by rattlec, no proof is generated"),
 ];

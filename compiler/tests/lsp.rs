@@ -214,7 +214,7 @@ fn unchecked_annotations_are_warnings_in_the_editor() {
     assert_eq!(ds.len(), 1);
     assert_eq!(ds[0].get("severity").num(), Some(2.0));
     assert_eq!(ds[0].get("range").get("start").get("character").num(), Some(23.0));
-    assert!(ds[0].get("message").str().unwrap().contains("unchecked"));
+    assert!(ds[0].get("message").str().unwrap().contains("unchecked by rattlec build"));
 }
 
 #[test]

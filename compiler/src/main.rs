@@ -9,6 +9,8 @@ fn usage() -> ExitCode {
     eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--strict] [--idl <output.json>]");
     eprintln!("                        [--idl-format rattle|anchor] [--address <program id>]");
     eprintln!("                        --strict rejects warnings, including unchecked proof annotations");
+    eprintln!("       rattlec prove <input.rt> [--function module::name] [--emit-smt2 Proof.smt2]");
+    eprintln!("                        check pure source contracts with Z3");
     eprintln!("       rattlec annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     eprintln!("       rattlec fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
     eprintln!("       rattlec profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--asm] [--no-opt]");
@@ -31,6 +33,9 @@ pub fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("prove") {
+        return prove(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("annotate") {
         return annotate(&args[1..]);
     }
@@ -144,6 +149,34 @@ fn run() -> ExitCode {
         eprintln!("rattlec: wrote {path}");
     }
     ExitCode::SUCCESS
+}
+
+fn prove(args: &[String]) -> ExitCode {
+    let Some((input, flags)) = args.split_first() else { return usage() };
+    let Some(options) = rattlec::prove::Flags::parse(flags) else { return usage() };
+    let src = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rattlec: can't read {input}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut read = |name: &str| std::fs::read_to_string(name).ok();
+    match rattlec::prove::prove_files(input, &src, &mut read, options.function)
+        .map_err(|mut e| {
+            e.file.get_or_insert_with(|| input.to_string());
+            e.render()
+        })
+        .and_then(|r| r.render(options.emit_smt2)) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `rattlec annotate <input.rt> [log]`: the log (a file, or standard

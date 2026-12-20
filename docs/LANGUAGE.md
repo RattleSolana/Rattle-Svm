@@ -1945,7 +1945,7 @@ SPL token mint and mints and transfers tokens.
 ## Unchecked specifications
 
 rattlec accepts mathematical specifications alongside executable code.
-It does not invoke a prover, type-check the contents of proof blocks or
+`rattlec build` does not invoke a prover, type-check proof blocks or
 generate runtime guards from them. Normal builds issue a warning at each
 site, including in imported files. `rattlec build input.rt --strict` fails
 on any warning before writing the program, assembly or IDL. Both modes
@@ -1988,6 +1988,16 @@ loaded accounts. See [which declarations are enforced](DECLARATIONS.md)
 for examples, test coverage and the build API.
 
 ## Tools
+
+### Source proofs
+
+The separate native command
+`rattlec prove input.rt [--function module::name] [--emit-smt2 RattleProof.smt2]`
+uses Z3 to check supported pure `u64` and `bool` contracts. It verifies
+the domain, the success of checked arithmetic, preconditions at reached
+calls and each postcondition. The example above contains `ghost` and
+`prove!` blocks and is outside this subset. See the [proof guide](PROOFS.md)
+for the exact syntax, replay commands and limits.
 
 ### Formatting
 

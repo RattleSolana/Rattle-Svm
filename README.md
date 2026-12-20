@@ -21,6 +21,8 @@ $ cargo run -- build examples/amm_accounts.rt --strict -o amm_accounts.so
 each unchecked annotation, including in imported modules. Add `--strict`
 to reject all warnings before writing output. See the
 [declaration guide](docs/DECLARATIONS.md) for the checks that run in the VM.
+Use [`rattlec prove`](docs/PROOFS.md) to check pure source contracts
+separately with Z3.
 
 ## Live on devnet
 
@@ -244,8 +246,10 @@ rattlec had `u128`, and 987 before its optimizer.
 
 Rattle source can carry a specification. The `ensures` below describes
 what the author expects. The expression `code == CODE` determines the
-result at runtime. rattlec warns about the specification and both proof
-attributes. It never invokes a prover.
+result at runtime. `rattlec build` warns about the specification and both
+proof attributes. With the [Z3 solver](docs/PROOFS.md),
+`rattlec prove examples/unlock.rt --function opens` checks this helper
+and lists the entrypoint outside the selected scope.
 
 ```rust
 /// Whether `code` opens the lock: exactly when it equals `CODE`.
@@ -260,6 +264,9 @@ fn opens(code: u64) -> bool
 
 ## Examples
 
+* [`capacity.rt`](examples/capacity.rt) demonstrates a guarded call to
+  a function with a precondition. Run `rattlec prove examples/capacity.rt`
+  to check the two helpers and replay their proofs.
 * [`hello.rt`](examples/hello.rt): logs a line.
 * [`unlock.rt`](examples/unlock.rt): opens for one 8-byte code sent as
   instruction data; any other input fails with an error code.
@@ -344,7 +351,8 @@ rattle new my-amm --template amm && cd my-amm && rattle test
 ## Status and roadmap
 
 rattlec is new. It compiles the subset above, and its examples run in
-Solana's VM and on devnet. Contracts remain unchecked in this toolchain.
+Solana's VM. Several examples are also on devnet. The optional
+[source proofs](docs/PROOFS.md) cover a pure subset of the language.
 Comparing program bytes establishes a build match and says nothing about
 whether a specification holds.
 

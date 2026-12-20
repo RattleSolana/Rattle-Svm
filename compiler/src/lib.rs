@@ -21,6 +21,8 @@ pub mod modules;
 pub mod optimize;
 pub mod parser;
 pub mod profile;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod prove;
 pub mod sbpf;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

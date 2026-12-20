@@ -12,6 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked
+      - name: Check source contracts with Z3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          cargo test --locked --test prove -- --ignored --test-threads=1
       - name: Compile every example
         run: for f in examples/*.rt; do cargo run -q -- build "$f" -o "/tmp/$(basename "$f" .rt).so"; done
 
