@@ -11,6 +11,39 @@ Install [Z3](https://github.com/Z3Prover/z3) and check that `z3 -version`
 works from your shell. Use the native compiler from this checkout.
 
 ```sh
+cargo run --locked -- build examples/fees.rt --require-proofs -o fees.so
+```
+
+The [fee example](../examples/fees.rt) rounds a percentage up to a whole
+unit. It widens the multiplication to `u128` and checks the result before
+narrowing it to `u64`. The solver checks five obligations. At least one
+input satisfies the rate limit. Arithmetic succeeds and the abort arm is
+unreachable. The fee stays within the amount, covers the exact product
+when scaled, and is the smallest whole number that does so.
+
+Change `remainder > 0` to `remainder > 1` in a copy and rebuild it.
+The `covers` postcondition fails. One counterexample is an amount of 1
+at 1 basis point. The exact fee is 0.0001 units, so charging 0 instead
+of 1 violates the rounding rule. The solver may find another example.
+The [VM regression](../harness/tests/accounts.rs) runs both versions
+at that boundary and checks signatures, invalid rates and large amounts.
+
+```sh
+(cd harness && cargo test --release --locked --test accounts fee_quote)
+```
+
+The native `--require-proofs` policy checks **every annotated function**
+using the same parsed program as the binary and IDL. It fails on an
+empty proof scope, any unresolved obligation or any other warning.
+It never accepts a previous proof. Neither `--strict` nor a function
+selector can be combined with this policy. `--no-opt` is supported.
+The report goes to standard error so assembly remains on standard output.
+On a proof failure no assembly, executable or IDL is written. Existing
+files remain untouched. Always check the exit status before using them.
+
+For a standalone proof or a replayable export, run the following commands.
+
+```sh
 cargo run --locked -- prove examples/capacity.rt --emit-smt2 RattleProof.smt2
 cargo run --locked -- prove examples/unlock.rt --function opens
 ```
@@ -70,10 +103,12 @@ new file and never overwrites an existing one.
 
 | Part | Supported subset |
 |---|---|
-| Function types | `u64` and `bool` parameters and result |
+| Function types | `u64`, `u128` and `bool` parameters and result |
 | Executable expressions | Literals, immutable bindings, nested blocks with a final expression, `if` with `else`, pure calls, `!`, `&&`, `\|\|`, comparisons and checked `+ - * / %` |
-| Contract names | Original parameters, `result` only in `ensures`, same-module `u64` constants and `u64::MAX` |
-| Contract values | `true`, `false`, unsigned integer literals through 2⁶⁴, `2 ^ N` for literal N from 0 through 64, parenthesized expressions |
+| Casts | Unsigned casts between `u64` and `u128`. Widening preserves the value. Narrowing keeps the low 64 bits. |
+| Abort guards | `if condition { sol::abort(); }` with optional literal `sol::log` messages before the abort. The guard must evaluate safely and be false on every reached path. |
+| Contract names | Original parameters, `result` only in `ensures`, same-module `u64` and `u128` constants, `u64::MAX` and `u128::MAX` |
+| Contract values | `true`, `false`, unsigned literals through `u128::MAX`, `2 ^ N` for literal N from 0 through 128, parenthesized expressions |
 | Contract operations | From high to low precedence, `¬ !`, `* ·`, `+ -`, `< ≤ > ≥`, `≡ ≠`, `∧`, `∨`, `→`, `↔`. ASCII `<= >= == != && \|\|` also work. Implication associates to the right. |
 | Contract form | `requires [name] { proposition }` or `ensures [name] { proposition }` with an optional label and up to 256 tokens |
 
@@ -83,12 +118,18 @@ Equality on propositions means logical equivalence. Separate multiple
 bounds with `∧`. The proof grammar is a subset of the mathematical
 notation a build will preserve.
 
-Mutation, loops, recursion, explicit `return`, casts, references,
-account access, syscalls, wider integers and arbitrary proof scripts are
+Casting the product after multiplication cannot prevent an overflow.
+Use `a as u128 * b as u128` to widen both operands before multiplying.
+To check for loss on a narrowing cast, state a property such as
+`ensures { result == x }`. A guarantee that `x <= u64::MAX` must come
+from a precondition or the path to the cast.
+
+Mutation, loops, recursion, explicit `return`, references,
+account access, general syscalls, signed integers and arbitrary proof scripts are
 outside this model. The tool refuses unrelated build warnings even with
 a selector. That includes unused account groups, reserved stores,
 `ghost`, `prove!`, file defaults, `partial` and `unconfined`. A successful
-proof never changes the [strict build policy](DECLARATIONS.md).
+standalone proof leaves the [strict build policy](DECLARATIONS.md) unchanged.
 
 ## Inspect and replay
 

@@ -42,18 +42,22 @@ of work from here. Each step lands with tests, in small commits.
    GitHub Release with that version's changelog as notes; 0.1.0 is the
    first.
 
-## Later
+## Next
 
-10. **Proofs.** [`rattlec prove`](docs/PROOFS.md) checks a pure source
-    subset with Z3 and exports SMT-LIB. Next, extend the supported
-    expressions and establish how the model relates to sBPF arithmetic,
-    account memory and runtime calls. Keep [specifications](docs/DECLARATIONS.md)
-    separate from executable rules.
-
-11. **0.5.0: generics, and structs and tuples by value.** Monomorphized
-    generic functions and structs (`T::SIZE`, const parameters), and
-    values in the stack frame, passed in registers up to 4 words; the
-    design is in [`docs/DESIGN-0.5.md`](docs/DESIGN-0.5.md).
+- **Language.** Struct and tuple values are available. The remaining
+  [0.5 design](docs/DESIGN-0.5.md) covers generic functions, type
+  inference and constant parameters. Check each specialization in the
+  interpreter, the VM and the browser before extending this to structs.
+- **Proof coverage.** [Source checks](docs/PROOFS.md) cover pure arithmetic
+  and call preconditions. Extend them to more control flow and report
+  which assumptions still need to be established by instruction handlers.
+- **Translation validation.** Compare the checked source computation
+  with generated sBPF on the same typed inputs. Include both optimization
+  modes, traps and observable results. Memory, runtime calls and account
+  state need explicit models of their own.
+- **Reproducibility.** Record the compiler revision, settings, input
+  hashes and output hashes for a build. Check that a clean checkout
+  reproduces the executable and IDL across supported platforms.
 
 ## Not planned
 

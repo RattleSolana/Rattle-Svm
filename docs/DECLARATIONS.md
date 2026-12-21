@@ -46,13 +46,17 @@ writes new output on a warning. Check the exit status, since files from
 an earlier build can remain on disk. Strict compilation does not establish
 a proof.
 
+Use `rattlec build input.rt --require-proofs` to require a complete proof
+of supported annotations on the same inputs as the binary. All other
+warnings are errors. This mode requires Z3 and at least one annotated
+function. A failed proof stops the build before writing any outputs.
+
 Run [`rattlec prove`](PROOFS.md) separately for supported contracts on pure
 functions. It checks preconditions at reached calls inside the model
 and checks each postcondition for all inputs satisfying its assumptions.
 It leaves build warnings and runtime behavior unchanged.
 
-To retain specifications during a build, use the normal build and
-review the warnings. rattlec preserves the text of function contracts
+In normal builds, review the warnings. rattlec preserves the text of function contracts
 in the parsed syntax tree and skips the contents of proof blocks.
 It does not give mathematical notation a second meaning as machine
 arithmetic. No step in this build checks a proof against the emitted
@@ -67,8 +71,23 @@ group, calls the handler on success and finishes the account changes
 only if the handler returns zero. A manual entry point must call
 `Group::load(input)` before relying on those checks. The compiler follows
 calls from the entry point to find unused groups, including in imported
-files. A call inside a conditional counts as a use. The author must
-ensure that each path needing the checks actually reaches that call.
+files. A second diagnostic reports paths that may return success without
+loading **any** declared group. It follows helpers, returns, branches,
+short-circuit expressions and loop exits. Different branches may load
+different groups. A path that aborts or returns a known nonzero code can
+skip loading. Direct construction such as `Group::at(address)` also warns.
+
+For example, `if n > 0 { let a = Group::load(input); } 0` can return
+success when `n` is zero. Returning an explicit error for zero and then
+loading the group makes the intended paths clear. See the
+[compiler cases](../compiler/tests/declarations.rs) and
+[VM example](../harness/tests/accounts.rs).
+
+The analysis is conservative. It treats unknown values as possibly zero
+and may warn on an infeasible path or an intentionally account-free
+success. It cannot establish which group a business rule needs, the
+origin of the input pointer or the ordering of every raw memory access.
+Prefer generated dispatch when the required accounts depend on a tag.
 
 The [language reference](LANGUAGE.md#accounts-and-instructions) gives the
 syntax. The [error table](IDL.md#errors) maps codes to failed checks.
@@ -93,7 +112,9 @@ interface and cannot enforce it.
 
 Use [`build_files`](../compiler/src/lib.rs) with `WarningPolicy::Warn`
 to get the output and located warnings from the same compilation, or
-`WarningPolicy::Deny` to return a compile error on warnings. Use
+`WarningPolicy::Deny` to return a compile error on warnings.
+Native callers can select `WarningPolicy::RequireProofs` to receive
+the successful proof in `build.proof` and reject all other warnings. Use
 `build.idl(name)` for that compilation's interface. Byte-only
 helpers keep their existing signatures and discard diagnostics on
 success. `warnings_files` is available for callers needing only warnings.

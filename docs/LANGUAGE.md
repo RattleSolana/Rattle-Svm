@@ -1270,8 +1270,8 @@ fn entrypoint() -> u64 {
 
 As in Rattle's Rust dialect, arithmetic never silently wraps. When an
 operation's result doesn't fit its type, the program logs where it happened
-and aborts, and the transaction fails with no changes. In plain Rattle these
-are proof obligations, so a proved program never reaches them.
+and aborts, and the transaction fails with no changes. The source checker
+models supported operations under the declared preconditions.
 
 | Operation | Aborts when | Logs |
 |---|---|---|
@@ -1945,11 +1945,12 @@ SPL token mint and mints and transfers tokens.
 ## Unchecked specifications
 
 rattlec accepts mathematical specifications alongside executable code.
-`rattlec build` does not invoke a prover, type-check proof blocks or
-generate runtime guards from them. Normal builds issue a warning at each
-site, including in imported files. `rattlec build input.rt --strict` fails
-on any warning before writing the program, assembly or IDL. Both modes
-compile the same executable code when the build succeeds.
+Normal builds warn at each unchecked site, including in imported files.
+`rattlec build input.rt --strict` fails on any warning before writing the
+program, assembly or IDL. `rattlec build input.rt --require-proofs` invokes
+Z3 on every annotated function and fails on unrelated warnings or an
+empty proof scope. All three modes emit the same executable code when
+they succeed. Specifications never insert runtime guards.
 
 The following forms produce warnings.
 
@@ -1993,7 +1994,7 @@ for examples, test coverage and the build API.
 
 The separate native command
 `rattlec prove input.rt [--function module::name] [--emit-smt2 RattleProof.smt2]`
-uses Z3 to check supported pure `u64` and `bool` contracts. It verifies
+uses Z3 to check supported pure `u64`, `u128` and `bool` contracts. It verifies
 the domain, the success of checked arithmetic, preconditions at reached
 calls and each postcondition. The example above contains `ghost` and
 `prove!` blocks and is outside this subset. See the [proof guide](PROOFS.md)
@@ -2077,7 +2078,8 @@ there, else from disk.
 ## Limits
 
 - At most 32 words of arguments per function and per call.
-- A function returns at most one word or a `u128`, so not a `&str` or `&[u8]`.
+- A tuple carries up to four words. A 128-bit integer occupies two.
+  See [struct values](#struct-values) for the rules on returning structs.
 - Each function's locals and temporaries fit in its 4 KiB stack frame.
 - A function's code spans at most 32,767 instructions, the reach of a jump.
 - A program is at most 65,536 instructions, sBPF's limit.
@@ -2105,11 +2107,11 @@ Each of these is refused with an error that says so:
 |---|---|
 | enum variants with data | `` enum variants with data aren't supported yet `` |
 | `impl`, traits, generics, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
-| tuple parameters, struct values, arrays as values | `` a tuple can't be a parameter ``, `` struct values .. ``, `` `a` is an array .. `` |
+| arrays passed as values | `` `a` is an array .. `` |
 | `?`, loop labels, `if let` on anything but an `Option` | `` `if let` matches an `Option` `` and the like |
 | `type`, `static`, `unsafe` | `` type aliases aren't supported yet `` and the like |
 | macros such as `println!` | ``macro `println!` is not supported`` |
-| references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |
+| references to individual integers | `` `&T` is not supported yet `` |
 | other types | ``type `T` is not supported yet`` |
 | unary minus on an unsigned integer | `` `u64` is unsigned and can't be negated `` |
 | other methods | ``method `m` is not supported yet`` |
@@ -2132,8 +2134,8 @@ fn entrypoint() -> u64 {
 }
 ```
 
-Also not supported yet: structs by value (a field can hold one in place,
-or a reference to one), enum variants with data, local arrays of other
-than integers and `bool`s, arrays passed as values, tuples as parameters or fields, closures, traits, generics, `pub(crate)` and other restricted
-visibility, re-exports with `pub use`, and `unsafe`.
+Structs can be passed and returned by value. Tuples work as parameters
+and return values, but fields and array elements need a memory layout.
+Use a struct there. Visibility is private or `pub`. Restricted visibility
+and re-exports with `pub use` remain unsupported.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

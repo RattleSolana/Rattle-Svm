@@ -1,327 +1,144 @@
 # rattlec
 
-A compiler from [Rattle](https://github.com/anthropics/rattle) straight to
-**Solana sBPF v3**: the program format Solana mainnet deploys today. No rustc,
-no LLVM, and no dependencies: `.rt` source in, a deployable `.so` out.
+Compile [Rattle](https://github.com/anthropics/rattle) directly to
+**Solana sBPF v3**. The compiler emits a deployable ELF program, an
+instruction listing and a JSON interface for clients. It has no external
+Rust crate dependencies and generates sBPF without invoking LLVM.
 
-Prebuilt binaries for Linux, macOS and Windows, and the WebAssembly
-compiler, are on the [releases page](https://github.com/RattleSolana/rattlec/releases).
+[Language reference](docs/LANGUAGE.md) · [Examples](examples/) ·
+[Source proofs](docs/PROOFS.md) · [Benchmarks](benchmarks/) ·
+[Releases](https://github.com/RattleSolana/rattlec/releases)
 
-```console
-$ cargo run -- build examples/amm_accounts.rt --strict -o amm_accounts.so
+## Compile a program
+
+From a checkout with Rust installed, compile a program with typed accounts
+and generate its IDL.
+
+```sh
+cargo run --locked -- build examples/amm_accounts.rt --strict -o amm.so --idl amm.json
 ```
 
-**A successful build does not prove a contract.** A normal build warns at
-each unchecked annotation, including in imported modules. Add `--strict`
-to reject all warnings before writing output. See the
-[declaration guide](docs/DECLARATIONS.md) for the checks that run in the VM.
-Use [`rattlec prove`](docs/PROOFS.md) to check pure source contracts
-separately with Z3.
+Add `--emit-asm` to inspect the generated instructions. The compiler
+generates the dispatcher and executable account checks from the same
+declarations it uses for the [IDL](docs/IDL.md).
+[Prebuilt releases](https://github.com/RattleSolana/rattlec/releases)
+are available for Linux, macOS and Windows. The following proof workflow
+uses the current source checkout.
 
-## Live on devnet
+## Catch a one-unit rounding error
 
-The examples as compiled by rattlec 0.1.0, deployed on Solana devnet,
-with byte comparisons in the [browser playground](#runs-in-your-browser).
-
-| Example | Program |
-|---|---|
-| [`unlock.rt`](examples/unlock.rt) | [`AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC`](https://explorer.solana.com/address/AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC?cluster=devnet) |
-| [`counter.rt`](examples/counter.rt) | [`2Nxj6HWnyw6cjD7UMoTQgEgKguBGyoc2o4RMksbqmJPS`](https://explorer.solana.com/address/2Nxj6HWnyw6cjD7UMoTQgEgKguBGyoc2o4RMksbqmJPS?cluster=devnet) |
-| [`amm.rt`](examples/amm.rt) | [`BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq`](https://explorer.solana.com/address/BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq?cluster=devnet) |
-| [`bonding_curve.rt`](examples/bonding_curve.rt) | [`9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS`](https://explorer.solana.com/address/9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS?cluster=devnet) |
-
-The first deployments, below, were compiled by an earlier version of
-rattlec, before `u128`, the optimizer and structs; they still run, and
-their transactions show the programs at work, but their bytes no longer
-match today's compiler output.
-
-The unlock program, compiled by an earlier version, on devnet:
-
-* Program: [`7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8`](https://explorer.solana.com/address/7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8?cluster=devnet)
-* Right code, `unlocked`: [`3Rc7y67d…`](https://explorer.solana.com/tx/3Rc7y67dhttn5SFD5oeCfSLKGY2nzoZPexTcPbHL9HaoSM8JaTeqXkSEbZMYhdxXd313Gk2qseNQfMti7bukXRo?cluster=devnet)
-* Wrong code, error 1: [`2fhw8RwX…`](https://explorer.solana.com/tx/2fhw8RwXf2HRCAJ6b4BSKt6Byx4sqrb2e3tYFapNQc2Vc29QWsqfFB2fyeWUsHEwPoS1sxfoeLEhc9XTtQp3zdwR?cluster=devnet)
-
-```text
-Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 invoke [1]
-Program log: unlocked
-Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 consumed 164 of 200000 compute units
-Program 7cRrQcR4si2sNAsxYuvgzV5FTvnUCaJX5CiYq1d6LQJ8 success
-```
-
-The counter program, compiled by an earlier version, counting in an 8-byte
-account it owns:
-
-* Program: [`5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7`](https://explorer.solana.com/address/5kbvAcXT4Mr9jKdvx5MBMuSC6HCGFb2JvaFtHWKzhHW7?cluster=devnet)
-* Counter account: [`C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6`](https://explorer.solana.com/address/C7jwQWQ3tCWLpqBrPnwKGaMrsKa183JemgZcVf417KE6?cluster=devnet)
-* Count 1, 2, 3: [`3Lt9P6K7…`](https://explorer.solana.com/tx/3Lt9P6K7hDGWLWFTPtRVheonK8eMUXskoKVNXLQBzmGuwmgNatWe8kBhKnSmcTxEMGiFWXkmUAkXftp12spvvt9N?cluster=devnet), [`4tvAKjhx…`](https://explorer.solana.com/tx/4tvAKjhxDhgjJ1aX8uuu9hoZEGCAxMwLax7MFnR2ZqR3wTBJ1fSskQg8pR1o9Y28BK7D1LN7Znr6EvFCTAdGTWKY?cluster=devnet), [`2b6N9BjN…`](https://explorer.solana.com/tx/2b6N9BjNCgdtgMwfytVCX1RgJSitADCScidMJzeeWFx9HRMAHZVpHodi9S3hA2mcf3e43tLFQew93rFaTF5r3SEz?cluster=devnet)
-
-## A constant-product AMM, in Rattle, on devnet
-
-[`examples/amm.rt`](examples/amm.rt) is an x · y = k pool with a 0.3% fee,
-slippage protection, and a 128-bit `mul_div` written in Rattle itself
-(64 × 64 → 128-bit multiply, then long division), so swaps stay exact far past
-`u64`. Prices round down, so `k` never falls. Reserves are virtual in this
-version: it moves no tokens yet.
+The [fee example](examples/fees.rt) quotes a fee in basis points.
+It multiplies in `u128`, rounds up, and checks that the result fits
+in `u64`. Three postconditions specify what a correct quote means.
 
 ```rust
-/// What a swap pays out: the constant-product price, after the fee, rounded
-/// down, so that the product of the reserves never falls.
-#[total]
-fn amount_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64
-    requires { reserve_in > 0 ∧ reserve_out > 0 }
-    ensures k_never_falls { (reserve_in + amount_in) * (reserve_out - result) ≥ reserve_in * reserve_out }
-{
-    let fee = amount_in / 1000 * FEE_PER_THOUSAND + (amount_in % 1000) * FEE_PER_THOUSAND / 1000;
-    let in_after_fee = amount_in - fee;
-    mul_div(reserve_out, in_after_fee, reserve_in + in_after_fee)
-}
+fn fee(amount: u64, rate: u64) -> u64
+    requires valid_rate { rate <= SCALE }
+    ensures bounded { result <= amount }
+    ensures covers { result * SCALE >= amount * rate }
+    ensures minimal { (result - 1) * SCALE < amount * rate }
 ```
 
-Live on devnet, with its pool (compiled by an earlier version, before
-`u128`; the 0.1.0 build is [`BJVFp5v9…`](https://explorer.solana.com/address/BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq?cluster=devnet)):
+With [Z3](https://github.com/Z3Prover/z3) on your path, build the program
+and run the VM test.
 
-* Program: [`9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7`](https://explorer.solana.com/address/9DfNnunAT3s8DGVSPeCqSXyQgEiFgSpXMnKUaqP3WWn7?cluster=devnet)
-* Pool: [`4FxXAbfjARRoGobaKrnbX5RhVrKDYmiL4V95P1Qh2thY`](https://explorer.solana.com/address/4FxXAbfjARRoGobaKrnbX5RhVrKDYmiL4V95P1Qh2thY?cluster=devnet)
-* Init, 1,000,000 X and 5,000,000 Y: [`5RGAGLkF…`](https://explorer.solana.com/tx/5RGAGLkF4Bx2KRRa9P1C9sNDg4novSmWFvGzhHFwvpDS8G5GzjF9dwCRg4qTCW1tWEHKg3ia7ZS468aycUYoCDYU?cluster=devnet)
-* Swap 10,000 X for 49,357 Y (5,000,000 · 9,970 / 1,009,970, rounded down; 6,853 compute units): [`4ag2Ce7M…`](https://explorer.solana.com/tx/4ag2Ce7MRMqGkTy6H1XQESmYuAtAGzZ5EUaW5zH9eA4xehi8g6BCeCNSdKgFCXqonFr9s3dwFwT4P4Ct9iiTTTNB?cluster=devnet)
-* Swap 50,000 Y for 10,068 X: [`5AA6xXDf…`](https://explorer.solana.com/tx/5AA6xXDfQg2EAmDScmqZ2AD3hb3iFBXtsHzCUu2qPqUKXN16W6KBSz2MfTeHnBuQzM21x1oapwWWuSUy6dYQsHS4?cluster=devnet)
+```sh
+cargo run --locked -- build examples/fees.rt --require-proofs -o fees.so
+(cd harness && cargo test --release --locked --test accounts fee_quote)
+```
 
-In Solana's VM, 300 random swaps match a 128-bit Rust reference to the unit,
-`k` never falls, and swaps with reserves near `u64::MAX` stay exact.
+Change `remainder > 0` to `remainder > 1` in a copy. The compiler refuses
+to write the program because `covers` fails. One possible counterexample
+is `amount = 1, rate = 1`. The fee should round up to one unit. The
+changed code charges zero.
+
+| Command | Behavior |
+|---|---|
+| `build` | Warn at each unchecked specification and emit executable code. |
+| `build --strict` | Reject all warnings, including unchecked specifications. |
+| `build --require-proofs` | Check every annotated function, reject empty scope and other warnings, then emit the program. |
+| `prove` | Check source properties separately. Select a helper with `--function` or export the queries with `--emit-smt2`. |
+
+The solver checks a [source model](docs/PROOFS.md) of pure `u64`, `u128`
+and `bool` functions. Callers outside the model must establish the
+preconditions. In this example the handler rejects excessive rates and
+the dispatcher checks the viewer's signature. The VM tests exercise
+those checks and the compiled arithmetic. A source proof does not verify
+the emitted bytecode or deployment.
+
+## Write programs
+
+| Task | Start here |
+|---|---|
+| Declare accounts, instruction arguments, errors and events | [Account checks](docs/DECLARATIONS.md) and [typed AMM](examples/amm_accounts.rt) |
+| Work with structs, tuples, slices, lists and checked integers | [Language reference](docs/LANGUAGE.md) |
+| Make cross-program calls and use program-derived addresses | [CPI helpers](lib/cpi.rt) and [SPL token example](examples/token.rt) |
+| Prove a call meets its callee's preconditions | [Capacity example](examples/capacity.rt) |
+| Inspect past deployments and their program bytes | [Devnet examples](docs/DEVNET.md) |
+
+[Rattler](https://github.com/RattleSolana/Rattler) packages the compiler
+with project templates, a standard library, generated TypeScript clients,
+VM tests and deployment tools.
+
+```sh
+cargo install --locked --git https://github.com/RattleSolana/Rattler rattle-cli
+rattle new my-counter --template counter
+cd my-counter
+rattle test
+```
 
 ## Runs in your browser
 
-rattlec has no dependencies, so the compiler itself builds to
-WebAssembly. [`playground/`](playground) is a web page that runs it: write
-Rattle, compile it to an sBPF program for Solana, read the listing, download
-the `.so`, and deploy it to devnet with your wallet. Nothing is sent to a
-server, and there's nothing to install.
+The [playground](playground/) runs a WebAssembly build of the compiler.
+Edit a single-file example, inspect the listing and download its `.so`.
+Compilation runs locally. Comparing deployed bytes requires a devnet RPC
+connection. Source proofs use the native compiler and Z3.
 
-To be clear about what runs where: the *compiler* runs in the browser as
-WebAssembly. The *programs* it compiles are still sBPF, for Solana.
-
-**Verify by address.** Paste a program's address and the page fetches its
-bytes from devnet, compiles the source in the editor, and compares the two.
-A match means the program on chain is exactly that source. rattlec is
-deterministic and has no toolchain to pin, so anyone can do this check in
-a browser tab. When the compiler's output changes, a program matches again
-once it is redeployed, so the examples were redeployed for 0.1.0; the
-earlier ids (`7cRrQcR4…`, `5kbvAcXT…`, `9DfNnunA…`, `DBKYSX2a…`) are
-programs compiled by an earlier version. The compiler has changed since
-0.1.0 and makes smaller, faster code, so the page keeps a copy of the 0.1.0
-compiler (`rattle_svm-0.1.0.wasm`): when the current one doesn't match, it
-tries 0.1.0 and says which version matched. The check, with 0.1.0:
-
-```console
-$ node playground/verify-devnet.mjs
-match    unlock AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC: all 1200 bytes match
-match    counter 2Nxj6HWnyw6cjD7UMoTQgEgKguBGyoc2o4RMksbqmJPS: all 3192 bytes match
-match    amm BJVFp5v9PL6UNFA9y3cWFicgdS76M1dU7QtN3FMxEPsq: all 10200 bytes match
-match    bonding_curve 9omF6fdqVGj82BwMiZXsLF4191y3AVqG5ZDFUtsR6QQS: all 26632 bytes match
+```sh
+python3 -m http.server 8080
 ```
 
-**Same output, native or WebAssembly.** [`playground/test.mjs`](playground/test.mjs)
-compiles every example with both builds and checks that the programs are
-byte-identical.
-
-How it fits together:
-
-* [`compiler/src/wasm.rs`](compiler/src/wasm.rs): the compiler's interface as
-  WebAssembly, plain C-ABI functions over linear memory, with no bindings
-  generator.
-* [`scripts/build-wasm.sh`](scripts/build-wasm.sh): builds `playground/rattlec.wasm`
-  (about 210 KB; 90 KB gzipped), built for size and run through wasm-opt.
-* [`playground/rattlec.js`](playground/rattlec.js): loads it and
-  compiles from JavaScript, in a browser or in Node.
-* [`playground/deploy.js`](playground/deploy.js) and [`verify.js`](playground/verify.js):
-  deploys with the upgradeable loader; fetches and compares deployed bytes.
-
-To run it, serve the repository's root and open `/playground/`:
-
-```console
-python3 -m http.server 8080    # then open http://localhost:8080/playground/
-```
-
-Links can load an example and verify a program: `/playground/?example=unlock&verify=AFTvzSSvefzUSKLEouedr2RBiitVyoeoAx5h16n6JnkC`.
-
-## Cross-program invocation and real SPL tokens
-
-rattlec programs can call other programs and sign for their own program
-addresses, through `sol::invoke_signed`, `sol::try_find_program_address`
-and `sol::create_program_address`. [`lib/cpi.rt`](lib/cpi.rt) is a library
-module that builds the runtime's C-ABI structs; programs import it with
-`#[path = "../lib/cpi.rt"] mod cpi; use cpi::*;`.
-
-[`examples/token.rt`](examples/token.rt) creates an SPL Token mint at one of
-its program addresses, with another program address as the mint authority,
-so only the program can mint. It mints and transfers real tokens, and checks
-that the system and token program accounts are the real programs.
-
-Live on devnet:
-
-* Program: [`FUKbnVB42cTaw2qQ7Lv19FsNiZq7EHvah7Q2DW4HgNUc`](https://explorer.solana.com/address/FUKbnVB42cTaw2qQ7Lv19FsNiZq7EHvah7Q2DW4HgNUc?cluster=devnet)
-* Mint: [`5KZZUkVkeVvvDue521dEVLo9NW5yMboUG3NpzfcwM6q7`](https://explorer.solana.com/address/5KZZUkVkeVvvDue521dEVLo9NW5yMboUG3NpzfcwM6q7?cluster=devnet)
-* Create the mint: [`65wJz7A8…`](https://explorer.solana.com/tx/65wJz7A83q54kdxKiEBgYYDxYuUZzXnJz1sua1EfUjSY1DufqrQ1pKKXCsZKGP1sJ1woDsrgRLhBCTsucJLJqMES?cluster=devnet),
-  mint 1,000: [`4Lu8RVuk…`](https://explorer.solana.com/tx/4Lu8RVuknMmAGSP5fW8iJe3P3FQ1YbtdkJGSwZNDBsjMeNcn8G83JWLvCEfPZMNMewwqnV4GrCys7f8RSoMwULhz?cluster=devnet),
-  transfer 250: [`3QGpMxgw…`](https://explorer.solana.com/tx/3QGpMxgwbiu5unqVyRgczrs7jxj9nBMELqRxuySAxADLkS9xU2UYYnnQSqji77S9VYe5bqUVSvEh8VxdYhqifmDd?cluster=devnet)
-
-In Solana's VM ([`harness/tests/cpi.rs`](harness/tests/cpi.rs)): SOL moves
-through the system program only with the payer's signature; the program
-creates an account at its own address and refuses any other; the mint's
-authority is the program's address; minting with another authority or a
-fake token program is refused, as is a transfer without the owner's
-signature.
+Open [the fee example](http://localhost:8080/playground/?example=fees).
+The [playground tests](playground/test.mjs) compare the WebAssembly output
+with native builds for every example.
 
 ## Benchmarks
 
-hello, counter and an AMM, each written in Rattle, Anchor, standard Rust
-(solana-program) and minimal Rust (pinocchio, `no_std`), all built for sBPF
-v3 and run in Solana's VM; all four agree on every one of 113 calls before
-anything is measured. [Full results, method and caveats](benchmarks/).
+The [benchmark suite](benchmarks/) compares four implementations of the
+same three programs. It checks their behavior across 113 calls before
+measuring size and compute units. These figures come from the
+[recorded run](benchmarks/results.json) and include logging.
 
-| | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
+| Measurement | Rattle | Rust (pinocchio) | Rust (solana-program) | Anchor |
 |---|---:|---:|---:|---:|
-| hello: size | **736 B** | 3,456 B | 10,552 B | 50,088 B |
-| counter: size | **2,256 B** | 4,832 B | 11,000 B | 83,568 B |
-| counter: compute units | **254** | 256 | 607 | 1,510 |
-| AMM swap: compute units | **545** | 743 | 1,111 | 2,100 |
-| counter, without log syscalls | **54** | 56 | 407 | 1,210 |
-| AMM swap, without log syscalls | **345** | 543 | 911 | 1,800 |
+| Hello, bytes | 736 | 3,456 | 10,552 | 50,088 |
+| Counter, bytes | 2,256 | 4,832 | 11,000 | 83,568 |
+| Counter, compute units | 254 | 256 | 607 | 1,510 |
+| AMM swap, compute units | 545 | 743 | 1,111 | 2,100 |
 
-All four implementations log the same lines (Anchor also logs each
-instruction's name), and each log call costs 100 units, so the last two
-rows take those out on every side: the swap's two log calls are 200 of
-Rattle's 545 units. [Like for like](benchmarks/#logging-like-for-like).
-
-Rattle makes the smallest programs of the four, so they're the cheapest to
-deploy. On compute it beats all three on the AMM swap and ties minimal Rust
-on the counter (254 vs 256 units), with every addition still checked unless
-the optimizer proves it can't overflow. The devnet programs above were
-compiled by 0.1.0 (counter 3,192 B and 322 units, AMM swap 697); these
-numbers are from the compiler now. The swap cost 7,056 units before
-rattlec had `u128`, and 987 before its optimizer.
-
-## Specifications and executable checks
-
-Rattle source can carry a specification. The `ensures` below describes
-what the author expects. The expression `code == CODE` determines the
-result at runtime. `rattlec build` warns about the specification and both
-proof attributes. With the [Z3 solver](docs/PROOFS.md),
-`rattlec prove examples/unlock.rt --function opens` checks this helper
-and lists the entrypoint outside the selected scope.
-
-```rust
-/// Whether `code` opens the lock: exactly when it equals `CODE`.
-#[total]
-#[never_panics]
-fn opens(code: u64) -> bool
-    ensures { result ≡ (code ≡ CODE) }
-{
-    code == CODE
-}
-```
-
-## Examples
-
-* [`capacity.rt`](examples/capacity.rt) demonstrates a guarded call to
-  a function with a precondition. Run `rattlec prove examples/capacity.rt`
-  to check the two helpers and replay their proofs.
-* [`hello.rt`](examples/hello.rt): logs a line.
-* [`unlock.rt`](examples/unlock.rt): opens for one 8-byte code sent as
-  instruction data; any other input fails with an error code.
-* [`bonding_curve.rt`](examples/bonding_curve.rt): a fixed-point arithmetic example with [VM tests](harness/tests/bonding_curve.rs).
-* [`amm.rt`](examples/amm.rt): a constant-product AMM; see above.
-* [`counter.rt`](examples/counter.rt): adds 1 to a `u64` in an account, after
-  checking there is one account, that it's writable, that the program owns
-  it and that it holds 8 bytes; adding past `u64::MAX` aborts.
-
-[`harness/tests/vm.rs`](harness/tests/vm.rs) compiles each example and runs it
-in Solana's VM ([litesvm](https://github.com/LiteSVM/litesvm), with mainnet's
-features). Among its 20 tests: the unlock program opens for its code and for
-none of 10,000 random others, and the counter counts, keeps the rest of the
-account's data, refuses accounts it shouldn't touch, and leaves the account
-unchanged when it would overflow.
-
-## What it compiles today
-
-The full reference, with an example of every feature, is
-[docs/LANGUAGE.md](docs/LANGUAGE.md). In short:
-
-
-* Functions, calls between them, recursion; `const` items.
-* `u8`, `u16`, `u32`, `u64`, `bool`, `&str`, `&[u8]`.
-* `let`, `let mut`, assignment and compound assignment, `if`/`else`,
-  `while`, `loop`, `break`, `continue`, `return`.
-* Arithmetic, bitwise, shift and comparison operators, with Rattle's checks:
-  overflow, division by zero, oversized shifts and out-of-bounds indexing
-  log where they happened and abort the program.
-* `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `min`, `max`, `len`, indexing.
-* Builtins in `sol::`: `log`, `log_u64`, `abort`, `load_u8`, `load_u64`,
-  `store_u8`, `store_u64`.
+See [method and caveats](benchmarks/#method) for the toolchain versions,
+account layouts and the effect of logging on each result.
 
 ## How it works
 
-```text
-.rt ──lex──▶ tokens ──parse──▶ syntax tree ──codegen──▶ sBPF v3 ──▶ ELF (.so)
+The [lexer](compiler/src/lexer.rs) and [parser](compiler/src/parser.rs)
+produce a syntax tree. The [resolver](compiler/src/modules.rs) loads
+modules and resolves names. The [code generator](compiler/src/codegen.rs)
+and [optimizer](compiler/src/optimize.rs) produce sBPF instructions.
+The [ELF writer](compiler/src/elf.rs) packages them with read-only data.
+
+```sh
+cargo test --locked
+cargo test --locked --test prove -- --ignored --test-threads=1
+(cd harness && cargo test --release --locked)
+node playground/test.mjs
 ```
 
-* [`lexer.rs`](compiler/src/lexer.rs): tokens; keeps AnTT's symbols so
-  contracts can carry mathematical notation.
-* [`parser.rs`](compiler/src/parser.rs): recursive descent with Rust's precedence.
-* [`codegen.rs`](compiler/src/codegen.rs): every local in its own stack slot,
-  arguments in r1–r5, the result in r0, checked arithmetic.
-* [`elf.rs`](compiler/src/elf.rs): the strict v3 layout: a read-only segment
-  at 0x0 and the bytecode at 0x1_0000_0000, plus a symbol table.
-* [`asm.rs`](compiler/src/asm.rs): `--emit-asm` prints what was generated.
-
-## Building, testing, deploying
-
-```console
-cargo test                                # the compiler
-cd harness && cargo test --release        # the examples, in Solana's VM
-```
-
-Older Solana CLIs can't read sBPF v3 files, so [`deploy/`](deploy) has a small
-tool that deploys with the upgradeable loader and lets the cluster verify the
-program, and one that calls it:
-
-```console
-cd deploy
-cargo run --release --bin rattle-svm-deploy -- program.so program-keypair.json payer.json https://api.devnet.solana.com
-cargo run --release --bin call -- <program-id> payer.json https://api.devnet.solana.com 2121454c54544152
-cargo run --release --bin counter -- <program-id> counter-keypair.json payer.json https://api.devnet.solana.com
-cargo run --release --bin amm -- <program-id> pool-keypair.json payer.json https://api.devnet.solana.com <tag> <a> <b>
-```
-
-## Writing programs: Rattler
-
-rattlec is the compiler. To write, test, deploy and verify programs, use
-[**Rattler**](https://github.com/RattleSolana/Rattler), the framework built
-on it: a `rattle` command (`new`, `build`, `test`, `deploy`, `verify`,
-`client`), a standard library (accounts, program addresses, calls to the
-system program and SPL Token, rounding maths), TypeScript clients from the
-IDL, and templates.
-
-```console
-cargo install --locked --git https://github.com/RattleSolana/Rattler rattle-cli
-rattle new my-amm --template amm && cd my-amm && rattle test
-```
-
-## Status and roadmap
-
-rattlec is new. It compiles the subset above, and its examples run in
-Solana's VM. Several examples are also on devnet. The optional
-[source proofs](docs/PROOFS.md) cover a pure subset of the language.
-Comparing program bytes establishes a build match and says nothing about
-whether a specification holds.
-
-1. **Hello and unlock in the VM.** Done.
-2. **Unlock and the counter live on devnet.** Done.
-3. Accounts and instruction data as types, instead of raw offsets.
-4. **Constant-product AMM swap math, live on devnet.** Done. Next: real
-   SPL token transfers through cross-program invocation.
-5. Translation validation: check each compiled program against its source.
+The [differential tests](harness/tests/differential.rs) run generated
+programs in both the [reference interpreter](compiler/src/interp.rs)
+and the Solana VM. See the [roadmap](ROADMAP.md) for open work, including
+how to relate a proved source expression to its generated instructions.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+[Apache-2.0](LICENSE)
