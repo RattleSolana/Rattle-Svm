@@ -22,6 +22,8 @@ pub mod mono;
 pub mod optimize;
 pub mod parser;
 pub mod profile;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod prove;
 pub mod sbpf;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
@@ -76,15 +78,87 @@ pub fn compile_with(src: &str, options: Options) -> Result<codegen::Output, Erro
 /// Compiles the program whose root file `root_name` holds `root`; `read`
 /// gives the source of any other file it loads with `mod`, by its name
 /// relative to the same directory as `root_name` (`lib/cpi.rt`), or `None`.
+/// For warnings and strict builds use [`build_files`].
 pub fn compile_files(
     root_name: &str,
     root: &str,
     read: &mut dyn FnMut(&str) -> Option<String>,
     options: Options,
 ) -> Result<codegen::Output, Error> {
-    let (program, files) = modules::load(root_name, root, read);
-    let name_file = |e: Error| modules::annotate(e, &files);
-    let program = program?;
+    build_files(root_name, root, read, options, WarningPolicy::Warn).map(|build| build.output)
+}
+
+/// How a build handles diagnostics such as unchecked proof annotations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WarningPolicy {
+    /// Accept the program and return the diagnostics to the caller.
+    #[default]
+    Warn,
+    /// Reject the program if it has any warnings.
+    Deny,
+    /// Require a nonempty, complete source proof and reject all other warnings.
+    #[cfg(not(target_arch = "wasm32"))]
+    RequireProofs,
+}
+
+/// A program and the warnings from the same source snapshot.
+#[must_use]
+pub struct Build {
+    pub output: codegen::Output,
+    pub warnings: Vec<Error>,
+    /// Present only after a successful build with required proofs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub proof: Option<prove::Report>,
+    program: ast::Program,
+}
+
+impl Build {
+    /// The interface of this exact build, even if a module on disk changes.
+    pub fn idl(&self, name: &str) -> String {
+        accounts::idl(&self.program, name)
+    }
+}
+
+/// Compile once and return source diagnostics alongside the generated code.
+/// Use this entry point for user-facing builds. The byte-only helpers discard
+/// warnings. Only the native `RequireProofs` policy invokes the solver.
+/// Contracts never add runtime checks.
+pub fn build_files(
+    root_name: &str,
+    root: &str,
+    read: &mut dyn FnMut(&str) -> Option<String>,
+    options: Options,
+    policy: WarningPolicy,
+) -> Result<Build, Error> {
+    let (program, mut files) = modules::load(root_name, root, read);
+    let build = build_loaded(program?, &mut files, options, policy)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if policy == WarningPolicy::RequireProofs {
+        // All warnings must correspond to checked annotations. The proof
+        // uses this exact program, including the already loaded modules.
+        let report = prove::check_loaded(root_name, &files, &build, options, None).map_err(|e| *e)?;
+        return Ok(Build { proof: Some(report), warnings: Vec::new(), ..build });
+    }
+    Ok(build)
+}
+
+fn build_loaded(
+    program: ast::Program,
+    files: &mut modules::Files,
+    options: Options,
+    policy: WarningPolicy,
+) -> Result<Build, Error> {
+    let mut warnings = std::mem::take(&mut files.warnings);
+    let name_file = |e: Error| modules::annotate(e, files);
+    if policy == WarningPolicy::Deny {
+        warnings.truncate(error::MAX_ERRORS);
+        for w in &mut warnings {
+            w.message = format!("strict build rejected a warning: {}", w.message);
+        }
+        if let Some(err) = Error::several(std::mem::take(&mut warnings)) {
+            return Err(name_file(err));
+        }
+    }
     let mut out = codegen::compile(&program).map_err(name_file)?;
     if options.optimize {
         // With small functions inlined, when that compiles too.
@@ -93,7 +167,13 @@ pub fn compile_files(
         }
         optimize::optimize(&mut out);
     }
-    Ok(out)
+    Ok(Build {
+        output: out,
+        warnings: warnings.into_iter().map(name_file).collect(),
+        #[cfg(not(target_arch = "wasm32"))]
+        proof: None,
+        program,
+    })
 }
 
 /// What compiles in the program but is likely a mistake, each with its
@@ -109,7 +189,8 @@ pub fn warnings_files(root_name: &str, root: &str, read: &mut dyn FnMut(&str) ->
 /// A profile of a run of the program whose root file `root_name` holds
 /// `root`, from its register trace (see `profile`), as text: the `top`
 /// costliest lines, the functions, and an annotated listing. `reported` is
-/// the units the VM reported for the run, if known.
+/// the units the VM reported for the run, if known. Source warnings follow
+/// the report and do not change the compute unit totals.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn profile_files(
     root_name: &str,
@@ -121,23 +202,19 @@ pub fn profile_files(
     top: usize,
     asm: bool,
 ) -> Result<(String, u64), String> {
-    let mut names = Vec::new();
-    let mut sources = Vec::new();
-    let mut reader = |name: &str| {
-        let s = read(name);
-        if let Some(text) = &s {
-            names.push(name.to_string());
-            sources.push(text.clone());
-        }
-        s
-    };
-    let out = compile_files(root_name, root, &mut reader, options).map_err(|e| e.render())?;
-    let (_, files) = modules::load(root_name, root, &mut |n| sources.iter().zip(&names).find(|x| x.1 == n).map(|x| x.0.clone()));
+    let (program, mut files) = modules::load(root_name, root, read);
+    let build = program.and_then(|p| build_loaded(p, &mut files, options, WarningPolicy::Warn))
+        .map_err(|e| e.render())?;
+    let out = build.output;
     let p = profile::profile(&out, trace, reported)?;
     let mut text = profile::report(&out, &p, &files.names, &files.sources, top);
     if asm {
         text.push_str("\nInstructions\n\n");
         text.push_str(&profile::report_asm(&out, &p));
+    }
+    for mut warning in build.warnings {
+        warning.file.get_or_insert_with(|| root_name.to_string());
+        text.push_str(&format!("\nwarning: {}\n", warning.render()));
     }
     Ok((text, p.total))
 }

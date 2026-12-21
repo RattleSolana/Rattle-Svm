@@ -1,7 +1,7 @@
 //! Parses the Rattle subset into a syntax tree.
 //!
-//! Rattle's proof-only syntax is accepted and set aside, so one `.rt` file can
-//! go both to Rattle's prover and to rattlec:
+//! Preserve contract text for inspection and warn about each unchecked
+//! annotation. This compiler neither runs a prover nor generates code for it.
 //!
 //! * inner attributes such as `#![dialect(Rust)]` and `#![targets(..)]`;
 //! * outer attributes such as `#[total]` and `#[never_panics]` (their names
@@ -14,13 +14,12 @@ use crate::ast::*;
 use crate::error::{Error, Pos};
 use crate::lexer::{Tok, Token};
 
-/// A number as written in an attribute: decimal or `0x` hex, with `_`s.
+mod attributes;
+
+/// The lexer has already converted hex and removed digit separators.
+/// Never strip underscores here, since `_1` is an identifier.
 fn parse_number(text: &str) -> Option<u64> {
-    let t = text.trim().replace('_', "");
-    match t.strip_prefix("0x") {
-        Some(h) => u64::from_str_radix(h, 16).ok(),
-        None => t.parse().ok(),
-    }
+    text.parse().ok()
 }
 
 /// The deepest the syntax tree may be. Real programs stay far below it.
@@ -53,9 +52,8 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
     if let Some(e) = stack_addresses(&items, &p.made_at) {
         return Err(e);
     }
-    let mut warnings = Vec::new();
     if !p.interface.instructions.is_empty() || !p.interface.structs.is_empty() {
-        warnings = reserved_stores(&items, &p.made_at);
+        p.warnings.extend(reserved_stores(&items, &p.made_at));
     }
     // Sizes of the structs held in place, as far as this file knows them;
     // `modules::load` finishes the job.
@@ -79,7 +77,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Error> {
         src.push_str(&accounts::dispatcher(&p.interface.instructions, &p.interface.errors, &structs)?);
         items.extend(p.generated(&src, pos)?);
     }
-    Ok(Program { items, interface: p.interface, files: Vec::new(), warnings })
+    Ok(Program { items, interface: p.interface, files: Vec::new(), warnings: p.warnings })
 }
 
 /// A call in the program's own code of one of the builtins only the
@@ -256,6 +254,8 @@ struct Parser {
     matches: usize,
     /// Errors in items already skipped, to report with any later ones.
     errors: Vec<Error>,
+    /// Proof annotations in source order, including ones erased from the AST.
+    warnings: Vec<Error>,
     /// The inline modules the parser is in, outermost first.
     mod_path: Vec<String>,
 }
@@ -263,7 +263,7 @@ struct Parser {
 impl Parser {
     fn new(tokens: Vec<Token>) -> Parser {
         let enums = scan_enums(&tokens);
-        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), mod_path: Vec::new(), made_at: Vec::new(), array_len: None, array_len_name: None, generic_names: Vec::new() }
+        Parser { tokens, i: 0, depth: 0, pending: Vec::new(), helpers: Vec::new(), top_helpers: false, interface: Default::default(), enums, matches: 0, errors: Vec::new(), warnings: Vec::new(), mod_path: Vec::new(), made_at: Vec::new(), array_len: None, array_len_name: None, generic_names: Vec::new() }
     }
 
     fn is_enum(&self, name: &str) -> bool {
@@ -280,6 +280,7 @@ impl Parser {
         }
         let mut p = Parser::new(tokens);
         let items = p.items(false)?;
+        self.warnings.extend(p.warnings);
         match Error::several(p.errors) {
             Some(e) => Err(e),
             None => Ok(items),
@@ -459,43 +460,6 @@ impl Parser {
         }
     }
 
-    /// Outer attributes: `#[name(..)]`. Inner ones, `#![..]`, are skipped.
-    fn attributes(&mut self) -> Result<Vec<String>, Error> {
-        let mut names = Vec::new();
-        while self.is_punct("#") {
-            self.bump();
-            let inner = self.eat_punct("!");
-            if !self.is_punct("[") {
-                return Err(self.unexpected("`[`"));
-            }
-            let text = self.skip_group()?;
-            if !inner {
-                let name = text.trim_start_matches('[').trim().split([' ', '(']).next().unwrap_or("");
-                if name == "repr" && text.contains("packed") {
-                    names.push("repr_packed".to_string());
-                }
-                // `#[path = "file.rt"]`, kept as `path=file.rt`.
-                if name == "path" {
-                    if let (Some(a), Some(b)) = (text.find('"'), text.rfind('"')) {
-                        if b > a {
-                            names.push(format!("path={}", &text[a + 1..b]));
-                        }
-                    }
-                }
-                if name == "instruction" {
-                    let inside = text.split_once('(').and_then(|(_, r)| r.rsplit_once(')')).map(|(n, _)| n.trim().to_string());
-                    let tag = inside.as_deref().and_then(parse_number).filter(|n| *n <= 255);
-                    match tag {
-                        Some(n) => names.push(format!("instruction={n}")),
-                        None => return Err(Error::at(self.pos(), "`#[instruction(N)]` takes a number from 0 to 255")),
-                    }
-                }
-                names.push(name.to_string());
-            }
-        }
-        Ok(names)
-    }
-
     /// Items up to the end of the file, or to a `}` when `inner`.
     fn items(&mut self, inner: bool) -> Result<Vec<Item>, Error> {
         let base = self.depth;
@@ -538,6 +502,7 @@ impl Parser {
         }
         // `ghost { .. };` exists only for the prover.
         if self.is_ident("ghost") {
+            self.unchecked(self.pos(), "ghost");
             self.bump();
             self.skip_group()?;
             self.eat_punct(";");
@@ -675,7 +640,9 @@ impl Parser {
         let mut next: u128 = if error { 6000 } else { 0 };
         while !self.eat_punct("}") {
             let doc = self.tokens[self.i].doc.clone();
-            self.attributes()?;
+            if self.is_punct("#") {
+                return Err(Error::at(self.pos(), "`#[..]` attributes aren't supported on enum variants").help("use a `///` comment for an error message"));
+            }
             let vpos = self.pos();
             let v = self.ident()?;
             if let Some(d) = doc.filter(|_| error) {
@@ -745,7 +712,7 @@ impl Parser {
     /// Records an `#[instruction(N)]` function: its first parameter is its
     /// `#[accounts]` struct, the rest its arguments.
     fn instruction(&mut self, f: &FnDef, tag: u8) -> Result<(), Error> {
-        if self.helpers.len() != 1 {
+        if self.helpers.len() != 1 || f.pos.file != 0 {
             return Err(Error::at(f.pos, "`#[instruction]` functions belong at the top level of the root file"));
         }
         let Some(Type::Struct(accounts, _)) = f.params.first().map(|p| p.ty) else {
@@ -758,29 +725,6 @@ impl Parser {
         let shapes = f.params[1..].iter().map(|p| p.shape.clone()).collect();
         self.interface.instructions.push(accounts::Instr { tag, name: f.name.clone(), accounts: accounts.to_string(), args, shapes, pos: f.pos });
         Ok(())
-    }
-
-    /// `#[name(args)]` attributes of an `#[accounts]` field: name, the text
-    /// inside the parentheses, and where.
-    fn field_attributes(&mut self) -> Result<Vec<(String, String, Pos)>, Error> {
-        let mut out = Vec::new();
-        while self.is_punct("#") {
-            let pos = self.pos();
-            self.bump();
-            if !self.is_punct("[") {
-                return Err(self.unexpected("`[`"));
-            }
-            let text = self.skip_group()?;
-            let inner = text.trim();
-            let inner = inner.strip_prefix('[').unwrap_or(inner);
-            let inner = inner.strip_suffix(']').unwrap_or(inner).trim();
-            let (name, args) = match inner.split_once('(') {
-                Some((n, rest)) => (n.trim().to_string(), rest.trim_end().strip_suffix(')').unwrap_or(rest).trim().to_string()),
-                None => (inner.to_string(), String::new()),
-            };
-            out.push((name, args, pos));
-        }
-        Ok(out)
     }
 
     /// `#[accounts] struct S { #[signer] user: Account, pool: Account<Pool>, .. }`,
@@ -954,6 +898,7 @@ impl Parser {
                         f.mint = true;
                         f.no_extensions = true;
                     }
+                    "mint" => return Err(Error::at(apos, "`#[mint]` only takes `no_extensions`")),
                     "token" => {
                         let mut check = accounts::TokenCheck::default();
                         for part in split_args(&args) {
@@ -969,7 +914,7 @@ impl Parser {
                     }
                     other => {
                         return Err(Error::at(apos, format!("an `#[accounts]` field has no `#[{other}]`"))
-                            .maybe_help(crate::error::did_you_mean(other, ["signer", "writable", "owner", "address", "discriminator", "init", "seeds", "token", "mint", "close", "has_one", "constraint", "realloc"])));
+                            .maybe_help(crate::error::did_you_mean(other, attributes::FIELDS.iter().copied())));
                     }
                 }
             }
@@ -1088,6 +1033,7 @@ impl Parser {
         // Contracts: `requires { .. }`, `ensures { .. }`, `ensures name { .. }`.
         let mut contracts = Vec::new();
         while self.is_ident("requires") || self.is_ident("ensures") {
+            let site = self.pos();
             let kind = self.ident()?;
             let label = if let Tok::Ident(w) = self.peek().clone() {
                 self.bump();
@@ -1095,7 +1041,11 @@ impl Parser {
             } else {
                 String::new()
             };
+            if !self.is_punct("{") {
+                return Err(self.unexpected("a contract in `{ .. }`"));
+            }
             let text = self.skip_group()?;
+            self.unchecked(site, &format!("{kind}{label}"));
             contracts.push(format!("{kind}{label} {text}"));
         }
         let mut body = self.block()?;
@@ -1498,12 +1448,14 @@ impl Parser {
             }
             // `ghost { .. };` and `prove! { .. };` exist only for the prover.
             if self.is_ident("ghost") && matches!(self.peek_at(1), Tok::Punct("{")) {
+                self.unchecked(self.pos(), "ghost");
                 self.bump();
                 self.skip_group()?;
                 self.eat_punct(";");
                 continue;
             }
             if self.is_ident("prove") && matches!(self.peek_at(1), Tok::Punct("!")) {
+                self.unchecked(self.pos(), "prove!");
                 self.bump();
                 self.bump();
                 self.skip_group()?;

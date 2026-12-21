@@ -75,6 +75,104 @@ fn init_accounts(s: &Setup) -> Vec<AccountMeta> {
     vec![AccountMeta::new(s.user.pubkey(), true), AccountMeta::new(s.pool, true)]
 }
 
+/// Run the guide's actual example, then replace the amount guard with a
+/// specification. The signature check should still run in both versions.
+#[test]
+fn declarations_guide_distinguishes_checks_from_specifications() {
+    let guide = include_str!("../../docs/DECLARATIONS.md");
+    let checked = guide.split_once("```rust\n").unwrap().1.split_once("```").unwrap().0;
+    let specified = checked.replace(
+        "-> u64 {\n    if amount == 0 { return PaymentError::ZeroAmount; }",
+        "-> u64 requires { amount > 0 } ensures { false } {",
+    );
+    for (source, guard) in [(checked, true), (specified.as_str(), false)] {
+        for optimize in [true, false] {
+            let build = rattlec::build_files(
+                "pay.rt", source, &mut |_| None, rattlec::Options { optimize }, rattlec::WarningPolicy::Warn,
+            ).unwrap();
+            assert_eq!(build.warnings.len(), if guard { 0 } else { 2 });
+            let mut s = setup(optimize);
+            s.svm.add_program(s.id, &rattlec::elf::write(&build.output)).unwrap();
+            let payer = AccountMeta::new(s.user.pubkey(), true);
+            let unsigned = AccountMeta::new_readonly(s.pool, false);
+            let pay = |n: u64| [vec![0], n.to_le_bytes().to_vec()].concat();
+            send(&mut s, vec![payer.clone()], pay(1)).unwrap();
+            let (e, _) = send(&mut s, vec![unsigned], pay(1)).unwrap_err();
+            assert!(e.contains("Custom(2002)"), "{e}");
+            let zero = send(&mut s, vec![payer], pay(0));
+            if guard {
+                let (e, _) = zero.unwrap_err();
+                assert!(e.contains("Custom(6000)"), "{e}");
+            } else {
+                zero.unwrap();
+            }
+        }
+    }
+}
+
+/// Run the same one-unit boundary as the source proof and exercise the
+/// runtime checks that are outside the solver's model.
+#[test]
+fn fee_quote_rounds_up_and_rejects_invalid_requests() {
+    let source = include_str!("../../examples/fees.rt");
+    for optimize in [false, true] {
+        let mut s = setup(optimize);
+        let viewer = AccountMeta::new(s.user.pubkey(), true);
+        let unsigned = AccountMeta::new_readonly(s.pool, false);
+        let run = |s: &mut Setup, src: &str| {
+            let out = rattlec::compile_with(src, rattlec::Options { optimize }).unwrap();
+            s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
+        };
+        run(&mut s, source);
+        let (err, _) = send(&mut s, vec![unsigned], data(0, 1, 1)).unwrap_err();
+        assert!(err.contains("Custom(2002)"), "{err}");
+        for rate in [10_001, u64::MAX] {
+            let (err, _) = send(&mut s, vec![viewer.clone()], data(0, u64::MAX, rate)).unwrap_err();
+            assert!(err.contains("Custom(6000)"), "{err}");
+        }
+        for amount in [0u64, 1, 2, 9_999, 10_000, 10_001, 1 << 63, u64::MAX] {
+            for rate in [0, 1, 25, 5_000, 9_999, 10_000] {
+                let logs = send(&mut s, vec![viewer.clone()], data(0, amount, rate)).unwrap();
+                let fee = (u128::from(amount) * u128::from(rate)).div_ceil(10_000) as u64;
+                let net = amount - fee;
+                let want = format!("Program log: {fee:#x}, {net:#x}, {amount:#x}, {rate:#x}, 0x0");
+                assert!(logs.contains(&want), "optimize={optimize}, {want}: {logs:?}");
+            }
+        }
+
+        // An ordinary build can still emit this deliberately incorrect
+        // version. Its logged fee differs on the smallest positive input.
+        let mut broken = setup(optimize);
+        run(&mut broken, &source.replace("remainder > 0", "remainder > 1"));
+        let signer = AccountMeta::new(broken.user.pubkey(), true);
+        let logs = send(&mut broken, vec![signer], data(0, 1, 1)).unwrap();
+        assert!(logs.iter().any(|s| s == "Program log: 0x0, 0x1, 0x1, 0x1, 0x0"), "{logs:?}");
+    }
+}
+
+/// Check observable behavior separately from the pure source theorems.
+#[test]
+fn capacity_example_checks_the_signer_and_saturates_at_zero() {
+    let source = std::fs::read_to_string("../examples/capacity.rt").unwrap();
+    for optimize in [true, false] {
+        let out = rattlec::compile_with(&source, rattlec::Options { optimize }).unwrap();
+        let mut s = setup(optimize);
+        s.svm.add_program(s.id, &rattlec::elf::write(&out)).unwrap();
+        let viewer = AccountMeta::new(s.user.pubkey(), true);
+        let unsigned = AccountMeta::new_readonly(s.pool, false);
+        let (err, _) = send(&mut s, vec![unsigned], data(0, 7, 3)).unwrap_err();
+        assert!(err.contains("Custom(2002)"), "{err}");
+        for capacity in [0u64, 1, 7, 1 << 63, u64::MAX - 1, u64::MAX] {
+            for used in [0, 1, 3, capacity, capacity.saturating_add(1), u64::MAX] {
+                let logs = send(&mut s, vec![viewer.clone()], data(0, capacity, used)).unwrap();
+                let left = capacity.saturating_sub(used);
+                let want = format!("Program log: {left:#x}, {capacity:#x}, {used:#x}, 0x0, 0x0");
+                assert!(logs.contains(&want), "optimize={optimize}, {want}: {logs:?}");
+            }
+        }
+    }
+}
+
 fn reserves(s: &Setup) -> (u64, u64, u64) {
     let d = s.svm.get_account(&s.pool).unwrap().data;
     let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
@@ -178,6 +276,39 @@ fn the_generated_checks_refuse_what_they_should() {
         accounts.push(AccountMeta::new_readonly(foreign, false));
         let want = amount_out(1000, before.1, before.2);
         send(&mut s, accounts, data(1, 1000, want)).unwrap();
+    }
+}
+
+#[test]
+fn a_manual_success_path_must_load_its_accounts() {
+    let src = r#"
+#[accounts]
+struct View { #[signer] viewer: Account }
+
+fn check(input: u64) { let a = View::load(input); }
+fn entrypoint(input: u64) -> u64 {
+    if sol::load_u64(input) == 0 { return 1; }
+    check(input);
+    0
+}
+"#;
+    for optimize in [false, true] {
+        let build = |program: &str| rattlec::build_files(
+            "view.rt", program, &mut |_| None, rattlec::Options { optimize }, rattlec::WarningPolicy::Deny,
+        );
+        let missed = src.replace("return 1;", "return 0;");
+        let error = build(&missed).err().unwrap();
+        assert!(error.message.contains("return success without loading"), "{error}");
+        let out = build(src).unwrap();
+        let mut s = setup(optimize);
+        s.svm.add_program(s.id, &rattlec::elf::write(&out.output)).unwrap();
+        let viewer = AccountMeta::new(s.user.pubkey(), true);
+        let unsigned = AccountMeta::new_readonly(s.pool, false);
+        let (error, _) = send(&mut s, vec![], vec![]).unwrap_err();
+        assert!(error.contains("Custom(1)"), "{error}");
+        let (_, logs) = send(&mut s, vec![unsigned], vec![]).unwrap_err();
+        assert!(logs.iter().any(|line| line.contains("failed their checks")), "{logs:?}");
+        send(&mut s, vec![viewer], vec![]).unwrap();
     }
 }
 

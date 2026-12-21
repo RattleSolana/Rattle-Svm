@@ -38,20 +38,23 @@ fn unoptimized(src: &str, data: &[u8]) -> Vec<String> {
     logs.iter().filter_map(|l| l.strip_prefix("Program log: ").map(str::to_string)).collect()
 }
 
-const TYPES: &str = "use sol::*;
-
+#[test]
+fn account_discriminators_are_const_arguments() {
+    let src = r#"
 #[repr(C)]
-struct Point { x: u64, y: u64 }
-
-#[repr(C)]
-struct Mixed { a: u8, b: u32, c: u16, d: u128, e: bool, f: i8 }
-
-#[repr(C)]
-struct Line { from: Point, to: Point, tag: u16 }
-
-#[repr(C)]
-struct Big { key: [u8; 32], n: u64, l: Line, m: Mixed }
-";
+struct Position { value: u64 }
+const TAG: u64 = Position::DISCRIMINATOR;
+fn pass<const V: usize>() -> u64 { V }
+fn entrypoint() -> u64 {
+    sol::log_u64(pass::<TAG>(), TAG, Position::DISCRIMINATOR, 0, 0);
+    0
+}
+"#;
+    let tag = rattlec::accounts::discriminator("Position");
+    let expected = format!("{tag:#x}, {tag:#x}, {tag:#x}, 0x0, 0x0");
+    let actual = logs(src);
+    assert!(actual.iter().any(|line| line.ends_with(&expected)), "{actual:?}");
+}
 
 #[test]
 fn inferred_and_written() {

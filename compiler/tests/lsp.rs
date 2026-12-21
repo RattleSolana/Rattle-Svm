@@ -181,6 +181,10 @@ fn a_session() {
     with(&MAIN.replace("#[entrypoint]", "#[sig"), &mut c);
     let got = labels(&c.request("textDocument/completion", &at(&uri, 18, 5)));
     assert_eq!(got, ["signer"]);
+    with("#![", &mut c);
+    let got = labels(&c.request("textDocument/completion", &at(&uri, 0, 3)));
+    assert!(got.iter().any(|s| s == "dialect") && got.iter().any(|s| s == "total"), "{got:?}");
+    assert!(!got.iter().any(|s| s == "accounts" || s == "signer"), "{got:?}");
     with(&MAIN.replace("    util::half(total)", "    pool.\n    util::half(total)"), &mut c);
     let got = labels(&c.request("textDocument/completion", &at(&uri, 22, 9)));
     assert!(got.starts_with(&["flag".to_string(), "reserve".to_string(), "owner".to_string()]), "{got:?}");
@@ -201,6 +205,35 @@ fn a_session() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn unchecked_annotations_are_warnings_in_the_editor() {
+    let mut server = rattlec::lsp::Server::default();
+    let open = Json::parse(r#"{"method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///demo.rt","text":"fn entrypoint() -> u64 ensures { false } { 0 }"}}}"#).unwrap();
+    let output = server.handle(&open);
+    let ds = output[0].get("params").get("diagnostics").arr();
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].get("severity").num(), Some(2.0));
+    assert_eq!(ds[0].get("range").get("start").get("character").num(), Some(23.0));
+    assert!(ds[0].get("message").str().unwrap().contains("unchecked by rattlec build"));
+}
+
+#[test]
+fn imported_diagnostics_point_to_the_right_module_even_with_path() {
+    let mut server = rattlec::lsp::Server::default();
+    let mut open = |file: &str, src: &str| {
+        let msg = format!(r#"{{"method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///{file}","text":{}}}}}}}"#, quote(src));
+        server.handle(&Json::parse(&msg).unwrap())
+    };
+    open("lib/inner.rt", "pub fn f() -> u64 ensures { false } { 0 }");
+    open("lib/code.rt", "pub mod inner;");
+    let out = open("main.rt", "// Main\n#[path = \"lib/code.rt\"]\nmod util;\nfn entrypoint() -> u64 { util::inner::f() }");
+    let ds = out[0].get("params").get("diagnostics").arr();
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert_eq!(ds[0].get("severity").num(), Some(2.0), "{ds:?}");
+    assert_eq!(ds[0].get("range").get("start").get("line").num(), Some(2.0));
+    assert!(ds[0].get("message").str().unwrap().contains("lib/inner.rt:1:19:"));
+}
+
 /// Every request at every place in the examples answers, without a panic.
 #[test]
 fn every_place_in_the_examples() {
@@ -213,7 +246,10 @@ fn every_place_in_the_examples() {
         let uri = format!("file://{}", path.display());
         let open = Json::parse(&format!(r#"{{"method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","text":{}}}}}}}"#, quote(&src))).unwrap();
         let diags = server.handle(&open);
-        assert_eq!(diags[0].get("params").get("diagnostics").arr().len(), 0, "{}: {}", path.display(), diags[0].text());
+        let ds = diags[0].get("params").get("diagnostics").arr();
+        assert!(ds.iter().all(|d| d.get("severity").num() == Some(2.0)
+            && d.get("message").str().unwrap().contains("unchecked")), "{}: {}", path.display(), diags[0].text());
+        assert_eq!(ds.len(), rattlec::warnings_files(&path.to_string_lossy(), &src, &mut |name| std::fs::read_to_string(name).ok()).len());
         for (line, text) in src.lines().enumerate() {
             for col in (0..text.encode_utf16().count() as u32 + 1).step_by(3) {
                 for method in ["textDocument/hover", "textDocument/definition", "textDocument/completion"] {

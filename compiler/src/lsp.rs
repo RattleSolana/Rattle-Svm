@@ -356,6 +356,8 @@ struct Analysis {
     decls: Vec<Vec<Decl>>,
     program: Option<Program>,
     errors: Vec<Error>,
+    warnings: Vec<Error>,
+    imports: Vec<Pos>,
 }
 
 fn analyze(path: &str, src: &str, read: &mut dyn FnMut(&str) -> Option<String>) -> Analysis {
@@ -399,7 +401,7 @@ fn analyze(path: &str, src: &str, read: &mut dyn FnMut(&str) -> Option<String>) 
     let tokens: Vec<Vec<Token>> =
         sources.iter().enumerate().map(|(k, s)| lexer::lex_file(s, k as u32).unwrap_or_default()).collect();
     let decls = tokens.iter().map(|t| declarations(t)).collect();
-    Analysis { names, sources, tokens, decls, program, errors: all }
+    Analysis { names, sources, tokens, decls, program, errors: all, warnings: files.warnings, imports: files.imports }
 }
 
 impl Analysis {
@@ -628,16 +630,17 @@ const KEYWORDS: [&str; 26] = [
     "mut", "pub", "return", "self", "struct", "super", "true", "use", "while", "crate", "emit!",
 ];
 
-const TYPES: [&str; 15] =
-    ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "bool", "Pubkey", "Account", "Signer", "str"];
+const TYPES: [&str; 14] =
+    ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "bool", "Pubkey", "Account", "str"];
 
 /// Attributes, each with what it does.
-const ATTRIBUTES: [(&str, &str); 26] = [
-    ("accounts", "a struct of the accounts an instruction takes"),
+const ATTRIBUTES: &[(&str, &str)] = &[
+    ("accounts", "checks run through instruction dispatch or an explicit load"),
+    ("entrypoint", "the program's entry point"),
     ("instruction(0)", "an instruction handler, by its discriminator"),
     ("error", "an enum of error codes (from 6000)"),
     ("event", "a struct that `emit!` logs as an event"),
-    ("account", "account data with a discriminator"),
+    ("discriminator(1)", "the first eight bytes of account data must match this number"),
     ("repr(C)", "C layout"),
     ("repr(C, packed)", "C layout without padding"),
     ("signer", "the account signed the transaction"),
@@ -646,7 +649,7 @@ const ATTRIBUTES: [(&str, &str); 26] = [
     ("owner(program)", "the account belongs to this program"),
     ("address(\"..\")", "the account has this key"),
     ("seeds(\"..\", ..)", "the account is the program address of these seeds"),
-    ("init", "create the account"),
+    ("init", "require fresh account data and write its discriminator"),
     ("init(payer = p, space = N)", "create the account, paid for by `p`"),
     ("close(to = d)", "close the account into `d` after the instruction"),
     ("has_one(f)", "the data's key field `f` is account `f`'s key"),
@@ -654,12 +657,25 @@ const ATTRIBUTES: [(&str, &str); 26] = [
     ("realloc(space = N, payer = p)", "resize the account"),
     ("token(mint = m, authority = a)", "a token account of this mint and authority"),
     ("mint", "a token mint"),
-    ("executable", "the account is a program"),
-    ("program", "the account is a program"),
-    ("total", "the function always returns"),
     ("path = \"file.rt\"", "the file a module is in"),
-    ("inline", "inline the function"),
 ];
+
+const FILE_ATTRIBUTES: &[(&str, &str)] = &[
+    ("dialect(Rust)", "the Rust dialect of Rattle"),
+    ("targets(..)", "unchecked by rattlec, which always targets Solana sBPF"),
+];
+
+const PROOF_ATTRIBUTES: &[(&str, &str)] = &[
+    ("total", "unchecked by rattlec build. Use rattlec prove for supported pure functions"),
+    ("never_panics", "unchecked by rattlec build. Use rattlec prove for supported pure functions"),
+    ("partial", "unchecked by rattlec, no proof is generated"),
+    ("unconfined", "unchecked by rattlec, no proof is generated"),
+];
+
+fn attributes(inner: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    let attrs = if inner { FILE_ATTRIBUTES } else { ATTRIBUTES };
+    attrs.iter().chain(PROOF_ATTRIBUTES)
+}
 
 /// The protocol's URI of a path, and back.
 fn path_of(uri: &str) -> String {
@@ -722,32 +738,25 @@ impl Server {
     fn diagnostics(&self, uri: &str) -> Json {
         let mut list = Vec::new();
         if let Some(a) = self.analyze(uri) {
-            for e in &a.errors {
-                if e.pos.file != 0 {
-                    // In a module's file: shown at its `mod` line.
-                    continue;
-                }
+            let errors = a.errors.iter().map(|e| (e, 1));
+            let warnings = a.warnings.iter().map(|w| (w, 2));
+            for (e, severity) in errors.chain(warnings) {
                 let mut message = e.message.clone();
+                let mut at = e.pos;
+                if e.pos.file != 0 {
+                    // Report a loaded file's diagnostic at its module declaration.
+                    let Some(name) = a.names.get(e.pos.file as usize) else { continue };
+                    at = a.imports[e.pos.file as usize];
+                    message = format!("{name}:{}:{}: {message}", e.pos.line, e.pos.col);
+                }
                 if let Some(h) = &e.help {
                     message.push_str(&format!("\n{h}"));
                 }
                 list.push(obj(vec![
-                    ("range", token_range(&a.sources[0], e.pos)),
-                    ("severity", n(1)),
+                    ("range", token_range(&a.sources[0], at)),
+                    ("severity", n(severity)),
                     ("source", s("rattlec")),
                     ("message", s(message)),
-                ]));
-            }
-            // Errors in files it loads, at the `mod` that loads them.
-            for e in a.errors.iter().filter(|e| e.pos.file != 0) {
-                let Some(name) = a.names.get(e.pos.file as usize) else { continue };
-                let stem = name.rsplit('/').next().unwrap_or(name).trim_end_matches(".rt");
-                let at = a.decls[0].iter().find(|d| d.kind == Kind::Mod && d.name == stem).map(|d| d.pos).unwrap_or(Pos { line: 1, col: 1, file: 0 });
-                list.push(obj(vec![
-                    ("range", token_range(&a.sources[0], at)),
-                    ("severity", n(1)),
-                    ("source", s("rattlec")),
-                    ("message", s(format!("{name}:{}:{}: {}", e.pos.line, e.pos.col, e.message))),
                 ]));
             }
         }
@@ -796,9 +805,16 @@ impl Server {
             }
         }
         if text.is_empty() {
-            if let Some((_, what)) = ATTRIBUTES.iter().find(|x| x.0.split('(').next() == Some(name.as_str())) {
-                if punct(toks.get(i.wrapping_sub(1)), "[") {
-                    text = format!("`#[{name}]`: {what}");
+            if let Some(w) = a.warnings.iter().find(|w| w.pos == t.pos) {
+                text = w.message.clone();
+                if let Some(help) = &w.help {
+                    text.push_str(&format!("\n\n{help}"));
+                }
+            } else if punct(toks.get(i.wrapping_sub(1)), "[") {
+                let inner = punct(toks.get(i.wrapping_sub(2)), "!");
+                if let Some((_, what)) = attributes(inner).find(|x| x.0.split(['(', ' ']).next() == Some(name.as_str())) {
+                    let prefix = if inner { "#!" } else { "#" };
+                    text = format!("`{prefix}[{name}]`: {what}");
                 }
             }
         }
@@ -913,7 +929,7 @@ impl Server {
         let item = |label: &str, kind: u32, detail: &str| obj(vec![("label", s(label)), ("kind", n(kind)), ("detail", s(detail))]);
         let mut items = Vec::new();
         if head.trim_end().ends_with("#[") || head.trim_end().ends_with("#![") {
-            for (attr, what) in ATTRIBUTES {
+            for &(attr, what) in attributes(head.trim_end().ends_with("#![")) {
                 let label = attr.split('(').next().unwrap_or(attr).split(' ').next().unwrap_or(attr);
                 items.push(obj(vec![("label", s(label)), ("kind", n(14)), ("detail", s(what)), ("insertText", s(attr))]));
             }

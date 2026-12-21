@@ -4270,12 +4270,7 @@ fn breaks(b: &Block) -> bool {
 }
 
 /// Every constant's value, each evaluated after the constants it names.
-/// Every constant's value and type, for `mono`.
-pub(crate) fn const_values(program: &Program) -> Result<HashMap<String, (u128, Type)>, Error> {
-    eval_consts(program)
-}
-
-fn eval_consts(program: &Program) -> Result<HashMap<String, (u128, Type)>, Error> {
+pub(crate) fn eval_consts(program: &Program) -> Result<HashMap<String, (u128, Type)>, Error> {
     let mut defs: HashMap<&str, &ConstDef> = HashMap::new();
     for item in &program.items {
         if let Item::Const(c) = item {

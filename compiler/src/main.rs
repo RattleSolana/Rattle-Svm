@@ -6,13 +6,18 @@
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--idl <output.json>]");
+    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--strict|--require-proofs] [--idl <output.json>]");
     eprintln!("                        [--idl-format rattle|anchor] [--address <program id>]");
+    eprintln!("                        --strict rejects warnings, including unchecked proof annotations");
+    eprintln!("                        --require-proofs checks all source contracts with Z3 and rejects other warnings");
+    eprintln!("       rattlec prove <input.rt> [--function module::name] [--emit-smt2 Proof.smt2]");
+    eprintln!("                        check pure source contracts with Z3");
     eprintln!("       rattlec annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
     eprintln!("       rattlec fmt [--check] <file.rt>..   format files in place (--check: list those that aren't)");
     eprintln!("       rattlec profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--asm] [--no-opt]");
     eprintln!("                                              compute units by source line, from a register trace");
     eprintln!("       rattlec lsp                         a language server, on standard input and output");
+    eprintln!("       rattlec --version                   print the compiler version");
     ExitCode::from(2)
 }
 
@@ -30,6 +35,13 @@ pub fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("rattlec {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("prove") {
+        return prove(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("annotate") {
         return annotate(&args[1..]);
     }
@@ -49,19 +61,24 @@ fn run() -> ExitCode {
     let input = &args[1];
     let mut output = None;
     let mut emit_asm = false;
+    let mut policy = rattlec::WarningPolicy::Warn;
     let mut idl = None;
     let mut anchor = false;
     let mut address: Option<String> = None;
     let mut options = rattlec::Options::default();
     let mut i = 2;
     while i < args.len() {
+        // A missing value must never consume a build-policy switch.
+        let has_value = args.get(i + 1).is_some_and(|v| !v.is_empty() && !v.starts_with("--"));
         match args[i].as_str() {
-            "-o" if i + 1 < args.len() => {
+            "-o" if has_value => {
                 output = Some(args[i + 1].clone());
                 i += 1;
             }
             "--emit-asm" => emit_asm = true,
-            "--idl" if i + 1 < args.len() => {
+            "--strict" if policy == rattlec::WarningPolicy::Warn => policy = rattlec::WarningPolicy::Deny,
+            "--require-proofs" if policy == rattlec::WarningPolicy::Warn => policy = rattlec::WarningPolicy::RequireProofs,
+            "--idl" if has_value => {
                 idl = Some(args[i + 1].clone());
                 i += 1;
             }
@@ -70,7 +87,7 @@ fn run() -> ExitCode {
                 anchor = args[i + 1] == "anchor";
                 i += 1;
             }
-            "--address" if i + 1 < args.len() => {
+            "--address" if has_value => {
                 address = Some(args[i + 1].clone());
                 i += 1;
             }
@@ -90,7 +107,7 @@ fn run() -> ExitCode {
         }
     };
     let mut read = |name: &str| std::fs::read_to_string(name).ok();
-    let out = match rattlec::compile_files(input, &src, &mut read, options) {
+    let mut build = match rattlec::build_files(input, &src, &mut read, options, policy) {
         Ok(o) => o,
         Err(mut e) => {
             // Name the file, as `examples/x.rt:3:5: ...`.
@@ -102,14 +119,24 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    for mut w in rattlec::warnings_files(input, &src, &mut read) {
+    let out = &build.output;
+    if let Some(proof) = &build.proof {
+        match proof.render(None) {
+            Ok(text) => eprint!("{text}"),
+            Err(err) => {
+                eprintln!("rattlec: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    for w in &mut build.warnings {
         w.file.get_or_insert_with(|| input.to_string());
         eprintln!("warning: {}", w.render());
     }
     if emit_asm {
-        print!("{}", rattlec::asm::listing_with_lines(&out));
+        print!("{}", rattlec::asm::listing_with_lines(out));
     }
-    let bytes = rattlec::elf::write(&out);
+    let bytes = rattlec::elf::write(out);
     if let Err(e) = std::fs::write(&output, &bytes) {
         eprintln!("rattlec: can't write {output}: {e}");
         return ExitCode::FAILURE;
@@ -117,21 +144,21 @@ fn run() -> ExitCode {
     eprintln!("rattlec: wrote {output} ({} instructions, {} bytes)", out.text.len(), bytes.len());
     if let Some(path) = idl {
         let name = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or("program");
+        let json = build.idl(name);
         let json = if anchor {
             let addr = address.clone().unwrap_or_else(|| {
                 eprintln!("rattlec: no --address given; the Anchor IDL names the system program's address in its place");
                 "11111111111111111111111111111111".to_string()
             });
-            rattlec::anchor_idl_files(input, &src, &mut read, name, &addr)
-        } else {
-            rattlec::idl_files(input, &src, &mut read, name)
-        };
-        let json = match json {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("{}", e.render());
-                return ExitCode::FAILURE;
+            match rattlec::anchor_idl::from_idl(&json, &addr, "0.1.0") {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("rattlec: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
+        } else {
+            json
         };
         if let Err(e) = std::fs::write(&path, json) {
             eprintln!("rattlec: can't write {path}: {e}");
@@ -140,6 +167,34 @@ fn run() -> ExitCode {
         eprintln!("rattlec: wrote {path}");
     }
     ExitCode::SUCCESS
+}
+
+fn prove(args: &[String]) -> ExitCode {
+    let Some((input, flags)) = args.split_first() else { return usage() };
+    let Some(options) = rattlec::prove::Flags::parse(flags) else { return usage() };
+    let src = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rattlec: can't read {input}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut read = |name: &str| std::fs::read_to_string(name).ok();
+    match rattlec::prove::prove_files(input, &src, &mut read, options.function)
+        .map_err(|mut e| {
+            e.file.get_or_insert_with(|| input.to_string());
+            e.render()
+        })
+        .and_then(|r| r.render(options.emit_smt2)) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `rattlec annotate <input.rt> [log]`: the log (a file, or standard

@@ -19,7 +19,7 @@ the compiler.
 - [Builtins](#builtins)
 - [Accounts and instructions](#accounts-and-instructions)
 - [Cross-program calls](#cross-program-calls)
-- [What the prover reads and rattlec sets aside](#what-the-prover-reads-and-rattlec-sets-aside)
+- [Unchecked specifications](#unchecked-specifications)
 - [Tools](#tools)
 - [Limits](#limits)
 - [What isn't supported yet](#what-isnt-supported-yet)
@@ -390,8 +390,10 @@ Program 7xKX.. failed: custom program error: 0x7d3
    = error 2003: NotWritable
 ```
 
-A panic in a module's file names the file relative to the root file's
-directory, so a program never carries where it was built.
+Panic locations use paths relative to the root source directory.
+If `src/main.rt` loads `../shared/math.rt`, the log names
+`../shared/math.rt` wherever the checkout lives. Build diagnostics
+still use the path the compiler read.
 
 ## Types
 
@@ -1367,8 +1369,8 @@ fn entrypoint() -> u64 {
 
 As in Rattle's Rust dialect, arithmetic never silently wraps. When an
 operation's result doesn't fit its type, the program logs where it happened
-and aborts, and the transaction fails with no changes. In plain Rattle these
-are proof obligations, so a proved program never reaches them.
+and aborts, and the transaction fails with no changes. The source checker
+models supported operations under the declared preconditions.
 
 | Operation | Aborts when | Logs |
 |---|---|---|
@@ -1509,6 +1511,27 @@ fn bump(a: &Bump, by: u64) -> u64 {
     log_u64(a.counter.count, a.counter_info.lamports, 0, 0, 0);
     0
 }
+```
+
+The dispatcher checks the accounts named by the handler's first
+parameter. With a custom entry point, call `S::load(input)` on each path
+that needs the checks. A declaration with no dispatch or reachable load
+produces a warning. This check follows calls, including helpers. It cannot
+tell whether a particular branch runs. Argument seeds, creation with a
+payer, resizing and closing require instruction dispatch.
+
+The compiler rejects unknown, misplaced and conflicting attributes.
+Only `#[constraint]` and `#[has_one]` may occur more than once on a
+field. Every such condition runs until one fails. Supply each option
+inside an attribute once. `#[mut]` and `#[writable]` name the same check.
+
+```rust,compile_fail
+// error: takes no arguments
+#[accounts]
+struct Access { #[signer(false)] user: Account }
+
+#[instruction(0)]
+fn run(a: &Access) -> u64 { 0 }
 ```
 
 **`#[accounts] struct S { .. }`** declares the accounts an instruction takes,
@@ -2018,16 +2041,24 @@ extensions with `no_extensions` (see `#[mint]` and `#[token]` above).
 at a program address; [`examples/token.rt`](../examples/token.rt) creates an
 SPL token mint and mints and transfers tokens.
 
-## What the prover reads and rattlec sets aside
+## Unchecked specifications
 
-rattlec reads the same file that Rattle's prover reads. It accepts and
-ignores what only the prover needs:
+rattlec accepts mathematical specifications alongside executable code.
+Normal builds warn at each unchecked site, including in imported files.
+`rattlec build input.rt --strict` fails on any warning before writing the
+program, assembly or IDL. `rattlec build input.rt --require-proofs` invokes
+Z3 on every annotated function and fails on unrelated warnings or an
+empty proof scope. All three modes emit the same executable code when
+they succeed. Specifications never insert runtime guards.
 
-- inner attributes, such as `#![dialect(Rust)]` and `#![targets("x86_64-linux")]`;
-- outer attributes other than `#[entrypoint]`, such as `#[total]` and
-  `#[never_panics]`;
-- `requires { .. }` and `ensures [name] { .. }` clauses, which are written in
-  AnTT and may use its symbols (`≡`, `→`, `ℕ`, `x'`, ...);
+The following forms produce warnings.
+
+- `#![targets(..)]` describes a target for another tool. rattlec always emits
+  sBPF. The supported dialect marker `#![dialect(Rust)]` needs no warning.
+- `#[total]`, `#[never_panics]`, `#[partial]` and `#[unconfined]` on a function
+  or as file defaults such as `#![total]`.
+- `requires [name] { .. }` and `ensures [name] { .. }` clauses. The name
+  is optional. The body may use AnTT notation such as `≡`, `→`, `ℕ` and `x'`.
 - `ghost { .. };` items and statements, and `prove! { .. };` statements.
 
 ```rust
@@ -2050,11 +2081,23 @@ fn entrypoint() -> u64 {
 }
 ```
 
-rattlec doesn't check these clauses: they say what the prover would
-check, and a program compiled by rattlec alone has only its tests behind
-it.
+To reject an amount at runtime, write the condition in the handler
+(e.g. `if amount == 0 { return E::Empty; }`). Use
+[`#[constraint(..)]`](#accounts-and-instructions) for a condition on
+loaded accounts. See [which declarations are enforced](DECLARATIONS.md)
+for examples, test coverage and the build API.
 
 ## Tools
+
+### Source proofs
+
+The separate native command
+`rattlec prove input.rt [--function module::name] [--emit-smt2 RattleProof.smt2]`
+uses Z3 to check supported pure `u64`, `u128` and `bool` contracts. It verifies
+the domain, the success of checked arithmetic, preconditions at reached
+calls and each postcondition. The example above contains `ghost` and
+`prove!` blocks and is outside this subset. See the [proof guide](PROOFS.md)
+for the exact syntax, replay commands and limits.
 
 ### Formatting
 
@@ -2134,7 +2177,8 @@ there, else from disk.
 ## Limits
 
 - At most 32 words of arguments per function and per call.
-- A function returns at most one word or a `u128`, so not a `&str` or `&[u8]`.
+- A tuple carries up to four words. A 128-bit integer occupies two.
+  See [struct values](#struct-values) for the rules on returning structs.
 - Each function's locals and temporaries fit in its 4 KiB stack frame.
 - A function's code spans at most 32,767 instructions, the reach of a jump.
 - A program is at most 65,536 instructions, sBPF's limit.
@@ -2162,11 +2206,11 @@ Each of these is refused with an error that says so:
 |---|---|
 | enum variants with data | `` enum variants with data aren't supported yet `` |
 | `impl`, traits, generic structs, closures | `` `impl` blocks aren't supported yet `` and the like, each with what to write instead |
-| arrays as values | `` `a` is an array .. `` |
+| arrays passed as values | `` `a` is an array .. `` |
 | `?`, loop labels, `if let` on anything but an `Option` | `` `if let` matches an `Option` `` and the like |
 | `type`, `static`, `unsafe` | `` type aliases aren't supported yet `` and the like |
 | macros such as `println!` | ``macro `println!` is not supported`` |
-| references other than `&str` and `&[u8]` | `` `&T` is not supported yet `` |
+| references to individual integers | `` `&T` is not supported yet `` |
 | other types | ``type `T` is not supported yet`` |
 | unary minus on an unsigned integer | `` `u64` is unsigned and can't be negated `` |
 | other methods | ``method `m` is not supported yet`` |
@@ -2189,8 +2233,8 @@ fn entrypoint() -> u64 {
 }
 ```
 
-Also not supported yet: enum variants with data, local arrays of other
-than integers and `bool`s, arrays passed as values, tuples as fields,
-closures, traits, generic structs, `pub(crate)` and other restricted
-visibility, re-exports with `pub use`, and `unsafe`.
+Structs can be passed and returned by value. Tuples work as parameters
+and return values, but fields and array elements need a memory layout.
+Use a struct there. Visibility is private or `pub`. Restricted visibility
+and re-exports with `pub use` remain unsupported.
 [ROADMAP.md](../ROADMAP.md) says what comes next.

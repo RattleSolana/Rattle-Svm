@@ -179,6 +179,14 @@ fn account_discriminators(program: &crate::ast::Program) -> std::collections::Ha
 /// generated checks use for an `Account<S>`, so a program never copies it
 /// by hand (and can't drift from it).
 pub fn fill_discriminators(program: &mut crate::ast::Program) -> Result<(), Error> {
+    replace_discriminators(program, |item| matches!(item, crate::ast::Item::Fn(_) | crate::ast::Item::Const(_)))
+}
+
+pub(crate) fn fill_discriminator_constants(program: &mut crate::ast::Program) -> Result<(), Error> {
+    replace_discriminators(program, |item| matches!(item, crate::ast::Item::Const(_)))
+}
+
+fn replace_discriminators(program: &mut crate::ast::Program, include: impl Fn(&crate::ast::Item) -> bool) -> Result<(), Error> {
     use crate::ast::{Expr, ExprKind, Item, Stmt};
     let discs = account_discriminators(program);
     let structs: Vec<String> = program.items.iter().filter_map(|i| match i {
@@ -256,6 +264,7 @@ pub fn fill_discriminators(program: &mut crate::ast::Program) -> Result<(), Erro
         Ok(())
     };
     for item in &mut program.items {
+        if !include(item) { continue; }
         match item {
             Item::Fn(f) => block(&mut f.body, &mut fill)?,
             Item::Const(c) => walk(&mut c.value, &mut fill)?,
@@ -1599,6 +1608,62 @@ pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> 
     })?;
     let Type::Struct(full, _) = f.params.first()?.ty else { return None };
     program.interface.structs.iter().find(|s| s.name == full)
+}
+
+mod loading;
+
+/// A custom dispatcher must use the generated loaders itself. Check which
+/// groups are referenced and whether any success path can miss all of them.
+pub(crate) fn check_loading(program: &crate::ast::Program, warnings: &mut Vec<Error>) -> Result<(), Error> {
+    use crate::ast::Item;
+    use std::collections::HashSet;
+
+    let iface = &program.interface;
+    let mut loaded = HashSet::new();
+    for ins in &iface.instructions {
+        let st = instruction_struct(program, ins).ok_or_else(|| {
+            Error::at(ins.pos, format!("`{}` needs an `#[accounts]` struct as its first parameter", ins.name))
+        })?;
+        loaded.insert(st.name.as_str());
+    }
+    if iface.structs.is_empty() || loaded.len() == iface.structs.len() {
+        return Ok(());
+    }
+    if iface.instructions.is_empty() {
+        loaded = loading::manual(program, warnings);
+    }
+    for st in &iface.structs {
+        if !loaded.contains(st.name.as_str()) {
+            let pos = program.items.iter().find_map(|item| match item {
+                Item::Struct(s) if s.name == st.name => Some(s.pos),
+                _ => None,
+            }).unwrap_or_default();
+            let help = if iface.instructions.is_empty() {
+                format!("call `{}::load(input)` from the entry point or use `#[instruction(N)]`", st.name)
+            } else {
+                format!("use `&{}` as the first parameter of an `#[instruction(N)]` handler", st.name)
+            };
+            warnings.push(Error::at(pos, format!("`#[accounts]` struct `{}` is never loaded, so its checks do not run", st.name)).help(help));
+        } else if iface.instructions.is_empty() {
+            // The dispatcher supplies argument seeds and runs __finish on
+            // success. The manual loader has neither of these steps.
+            for field in &st.fields {
+                let feature = if field.close.is_some() {
+                    "#[close]"
+                } else if field.realloc.is_some() {
+                    "#[realloc]"
+                } else if field.payer.is_some() {
+                    "#[init(payer = ..)]"
+                } else if field.seeds.iter().flatten().any(|s| matches!(s, Seed::Arg(_))) {
+                    "#[seeds(..)] with instruction arguments"
+                } else {
+                    continue;
+                };
+                return Err(Error::at(field.pos, format!("`{}` uses {feature}, which needs `#[instruction(N)]` dispatch", field.name)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The value of a resolved `space`: a number, a constant, `T::SIZE`, and

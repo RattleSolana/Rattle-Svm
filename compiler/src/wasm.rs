@@ -7,8 +7,8 @@
 //!    `result_len()` bytes long, laid out as little-endian u32s and bytes:
 //!
 //!    ```text
-//!    status (0 ok, 1 error) | so_len | asm_len | error_len | instructions
-//!    | .so bytes | asm listing (UTF-8) | error text (UTF-8)
+//!    status (0 ok, 1 error) | so_len | asm_len | diagnostics_len | instructions
+//!    | .so bytes | asm listing (UTF-8) | warnings on success or error text (UTF-8)
 //!    ```
 //!
 //!    An error's text starts with `line:col: ` and goes on with the source
@@ -55,7 +55,7 @@ pub unsafe extern "C" fn compile(ptr: *const u8, len: usize) -> *const u8 {
     let src = std::slice::from_raw_parts(ptr, len);
     let result = match std::str::from_utf8(src) {
         Err(_) => Err("1:1: source is not valid UTF-8".to_string()),
-        Ok(src) => crate::compile_to_output(src).map_err(|e| e.render()),
+        Ok(src) => compile_source("main.rt", src, &mut |_| None),
     };
     finish(result)
 }
@@ -95,7 +95,7 @@ pub unsafe extern "C" fn compile_files(ptr: *const u8, len: usize) -> *const u8 
         None => Err("1:1: malformed file list (or a file that is not valid UTF-8)".to_string()),
         Some(files) => {
             let mut read = |name: &str| files.iter().find(|f| f.0 == name).map(|f| f.1.clone());
-            crate::compile_files(&files[0].0, &files[0].1, &mut read, crate::Options::default()).map_err(|e| e.render())
+            compile_source(&files[0].0, &files[0].1, &mut read)
         }
     };
     finish(result)
@@ -129,12 +129,18 @@ pub unsafe extern "C" fn idl(ptr: *const u8, len: usize) -> *const u8 {
     })
 }
 
+fn compile_source(name: &str, src: &str, read: &mut dyn FnMut(&str) -> Option<String>) -> Result<crate::Build, String> {
+    crate::build_files(name, src, read, crate::Options::default(), crate::WarningPolicy::Warn).map_err(|e| e.render())
+}
+
 /// Lays out a compile's result in `RESULT` and returns its address.
-fn finish(result: Result<crate::codegen::Output, String>) -> *const u8 {
+fn finish(result: Result<crate::Build, String>) -> *const u8 {
     let (status, so, asm, err, count) = match result {
-        Ok(out) => {
+        Ok(build) => {
+            let out = build.output;
             let so = crate::elf::write(&out);
-            (0u32, so, crate::asm::listing(&out), String::new(), out.text.len())
+            let warnings = build.warnings.iter().map(crate::Error::render).collect::<Vec<_>>().join("\n\n");
+            (0u32, so, crate::asm::listing(&out), warnings, out.text.len())
         }
         Err(e) => (1, Vec::new(), String::new(), e, 0),
     };

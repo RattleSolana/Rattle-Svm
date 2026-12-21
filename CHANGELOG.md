@@ -1,174 +1,78 @@
 # Changelog
 
-All notable changes to rattlec (rattle-svm until 0.4.0). Versions follow semantic versioning.
+Notable changes to rattlec. Versions follow semantic versioning.
 
 ## [Unreleased]
 
-### Security
-- Audit of 482d38e, R1: a constant address in the stack (0x2_0000_0000
-  up to 0x2_0004_0000, its 64 frames), given to a builtin that reads or
-  writes memory, a syscall taking addresses, `S::at` or `T::slice_at`, is
-  an error. The stack is the compiler's own, and since the optimizer keeps
-  more slots in registers a store there could be lost or change a local.
-  A computed stack address stays undefined behaviour (documented). Tested.
-  Only arguments that are addresses are checked: a value stored, a length
-  or a byte that happens to be in that range is a number (found by the
-  differential test: `store_u64(heap, 8589934592)` was refused). Tested.
-- Audit of 76af404..17ae5b5, bug 1: that change stopped checking
-  `memcmp`'s fourth argument, where it writes its result (and
-  `try_find_program_address`'s bump), so `memcmp(a, b, 8, 0x2_0000_0ff8)`
-  compiled. Which arguments are addresses now comes from one table beside
-  the builtins' signatures (`codegen::address_args`), and a test requires
-  an entry for every builtin. Tested failing first.
-- Audit of 76af404..17ae5b5, bug 2: a reference into a struct value in a
-  stack frame could outlive it, returned (`&mut p`, through a `let`, or
-  in a tuple), given out of the block declaring the value, or stored in
-  memory directly or by a function its parameter is passed to, and then
-  pointed at reused stack. Each is now an error, as Rust's E0515 and
-  E0597 are (the reference rules in docs/LANGUAGE.md). Tested failing
-  first.
-- Re-check of that rule: a block whose value was a local declared in it
-  (`{ let r = &mut p; r }`, and so an `if`, `if let` or `match` arm
-  ending that way) lost what the reference pointed into, as the block's
-  names were gone by the time it was asked, so every one of the rules
-  could be got round. What a block's value points into is now worked out
-  while its names are in scope. Tested failing first, with each reported
-  form and 600 random nests of blocks, `if`s, `if let`s, `match`es,
-  tuples and calls at each place a reference could escape (all refused),
-  and the same nests around memory (all compile).
-- A second re-check: the rule followed a loop's body once, so a variable
-  read before the assignment that, on the previous pass, gave it a
-  reference into the frame (`while .. { s = r; r = &mut p; }`) slipped
-  by, also into memory and through a function's parameters. Each loop's
-  assignments are now followed until what each variable can point into
-  stops growing. Tested failing first, with the reported forms and 400
-  random chains of variables, assigned in random orders, in loops and
-  loops in loops. That following stopped after 64 passes and went on with what
-  it had, so a chain of 65 or more variables, linked in reverse, still
-  slipped by; it now goes on until nothing grows, which always ends.
-  Tested failing first with chains of 63 to 200 links, and a 200-link
-  one that is fine compiling quickly.
-- The interpreter refused list methods on a `mut` struct value parameter
-  (`fn f(mut b: Bag) { b.items.push(1); }`), which compiles; it now runs
-  them. The differential generator's value helpers now change their
-  copy's lists, and a VM test covers it.
-- An instruction whose padded struct arguments fill its dispatcher's 4 KiB
-  frame now gets an error naming them, with their sizes, and suggesting
-  `#[repr(C, packed)]`, instead of "this function needs more than its 4
-  KiB stack frame". A test also checks that a padded argument reads the
-  same after its handler calls another program.
-- Audit of 482d38e, R2: a test that the optimizer's range analysis never
-  removes a local array's index check while the index can be out of bounds
-  (`harness/tests/bounds.rs`: eight programs over every byte of input,
-  in the VM and the interpreter).
-- Audit of 482d38e, R3: each syscall given an address in a stack frame
-  (the rent and clock sysvars, `sha256`'s slice) is checked, when it is
-  compiled, to reach no more bytes than the region made for it; a test
-  holds those sizes to the runtime's `Rent` and `Clock`.
-- Following assignments round a loop didn't always end, as the entry above
-  said it would: a variable declared inside the loop starts again each
-  time it is looked at, so assigning it anything that points into the
-  frame (`let mut w = P { .. }; w = same(w);`) counted as growing every
-  time, and the compiler never finished. Only what outlives a look at the
-  loop now counts: its variables from before the loop, and what its
-  blocks give. A loop inside it is looked at until it settles, counting
-  what outlives one look at that inner loop, so a reference carried
-  round an inner loop through an outer loop's own variable is still
-  followed. Found by the differential generator's new generic calls;
-  tested failing first, with programs that must still be refused through
-  one and two inner loops.
+### Source contracts
 
-### Optimizer
-- Slots are private one by one, not a whole frame at a time. A function
-  that indexes a local array, passes more than five words of arguments, or
-  reads a sysvar or hash into its frame used to keep every local in
-  memory and remember nothing about its slots across a call or a store.
-  The code generator now says which frame bytes it lets pointers reach
-  (`Output::exposed`); the optimizer leaves those alone and treats the
-  rest as before, so such functions keep their locals in r6..r9 and lose
-  their dead stores (0.5.0's first step to struct and tuple values in the
-  frame). Tested: the register use, and a VM program with every kind of
-  pointer into its frame, optimizer on and off.
+- `rattlec build --require-proofs` checks every annotated function with Z3
+  before emitting a program. The proof, executable and IDL share one
+  source snapshot. Missing solvers, empty scopes, inconclusive results
+  and unrelated warnings fail the build. No new runtime checks are added.
+- [`rattlec prove`](docs/PROOFS.md) checks pure functions over `u64`,
+  `u128` and `bool`. It reports input witnesses and counterexamples,
+  follows calls under their preconditions and checks arithmetic, casts
+  and abort guards. Select a helper with `--function` or export replayable
+  SMT-LIB with `--emit-smt2`.
+- The [fee example](examples/fees.rt) and [VM tests](harness/tests/accounts.rs)
+  reproduce a one-unit rounding error. The [capacity example](examples/capacity.rt)
+  demonstrates how a caller can establish a precondition.
 
-### Struct values
-- A struct can be a value in the stack frame, not only a reference to
-  memory: `let p = Point { x: 1, y: 2 }`, `Point::zeroed()`, `let mut`,
-  field reads and writes, copies (`let q = p`, `q = p`), `*r` to read the
-  struct a reference points at and `*r = v` to write one over it, a value
-  given to a field holding that struct in place, values passed
-  (`fn f(p: Point)`, `mut p`) and returned (`-> Point`), `&mut p`, and a
-  value where a `&Point` is expected. A literal's padding is zero, never
-  what the stack held before (found by the differential test: copied out,
-  it would have put old stack bytes in memory; tested with a frame left
-  dirty by an earlier call). Up to 256 bytes; copies are exact,
-  unrolled up to 64 bytes and `sol_memcpy_` past that. Tuples and
-  `Option`s of values, comparing values and logging them are refused with
-  errors. In the interpreter too. Tested: VM programs (literals, copies,
-  nesting, bytes fields of the wrong length, passing and returning, copies
-  in and out of the heap that don't alias, a value replaced by one built
-  from it), errors for misuse, and the differential generator, which now
-  makes value blocks and value helpers (100k cases agree).
-- A statement that starts with `if`, a loop, `match` or a block ends with
-  it, as in Rust: `if c { .. }` followed by `*r = v` on the next line is
-  two statements, not a multiplication. `{ .. }.f = v` still parses as
-  one.
-- `mut` on a parameter is kept for struct values (it was accepted and
-  ignored).
+### Declarations and diagnostics
 
-### Instruction arguments
-- Audit L1's follow-up: a struct argument with padding, of up to 256
-  bytes, is copied into a struct value in the dispatcher's stack frame,
-  not the heap at `0x3_0000_7000`, so no store the program makes can
-  change it after its checks. A larger one keeps the heap copy (and the
-  warning). Tested failing first: an instruction that writes over the old
-  copy area, with a padded argument and an `Option` of one.
+- Normal builds report unchecked specifications and unused account groups
+  at their source locations, including in imported modules. Use `--strict`
+  to reject all warnings. The language server, profiler and browser
+  playground also surface these diagnostics.
+- Manual dispatchers warn when a path may return success without loading
+  a declared group. The analysis follows helpers and allows error exits
+  and different groups on different branches. Constructing an account
+  group directly also produces a warning.
+- Unknown or misplaced attributes, ignored arguments, conflicting
+  declarations and duplicate account options now fail compilation.
+  Instruction handlers require a declared account group. Features that
+  depend on generated dispatch cannot be used through a manual loader.
+- Native library callers can use `build_files` with
+  `WarningPolicy::RequireProofs` and read `build.proof`. The CLI now
+  reports the compiler version with `--version`.
 
-### Tuple values
-- A tuple can be a parameter (`fn f(t: (u64, bool))`), passed in
-  registers as its elements would be, and a `let mut` tuple's elements
-  can be assigned (`t.0 += 1`), as can the whole of it (`t = (a, b)`).
-  A struct field can't be a tuple (an error says to use a struct: a tuple
-  has no layout in memory), nor can an array element, as before.
-- `mut` on any parameter makes it the function's own copy to change, as
-  in Rust (it was accepted and ignored).
-- Tested: a VM program (pairs, a 128-bit element, a `&mut` element, a
-  tuple among more than five words of arguments, `mut` parameters) in the
-  VM and the interpreter, optimizer on and off; errors for misuse; the
-  differential generator makes tuple functions that take a tuple of their
-  own type and change or return it, and `let mut` tuples assigned by
-  element and whole (100k cases agree). The generator's coverage test
-  now looks at 3000 programs.
+### Language and code generation
 
-### Generic functions
+- [Generic functions](docs/LANGUAGE.md#generic-functions) accept type and
+  constant parameters. The compiler specializes each concrete use before
+  code generation and interpretation. Proofs can follow a specialization
+  through a concrete wrapper. Generic structs remain unsupported.
+- [Struct values](docs/LANGUAGE.md#struct-values) support literals, zero
+  initialization, copying, field updates, mutable borrows, function
+  arguments and returns. A mutable value parameter changes its own copy.
+- [Tuples](docs/LANGUAGE.md#tuples) can be passed as parameters and assigned
+  by element or as a whole. Each tuple holds up to four words.
+- `S::DISCRIMINATOR` gives the eight-byte tag used by account checks and
+  both IDLs as a `u64` constant. Conflicting tags produce an error.
+- The optimizer tracks which stack slots can be reached by pointers.
+  It can keep unrelated locals in registers and eliminate dead stores.
+- Padded instruction arguments up to 256 bytes use the dispatcher's
+  stack. A frame overflow now identifies the arguments and their sizes.
 
-- `fn f<T, U, const N: usize>(..)`: type and const parameters, without
-  traits or bounds. Each set of generic arguments a program uses makes an
-  instance (`largest<u64>`), compiled like any function, so what a body
-  does with `T` is checked for each type (an error names the instance and
-  the call). Arguments are told from the call's (`T`, `&T`, `&[T]`, in an
-  `Option` or tuple) or written, `f::<u8>(..)`, `n::<{ K + 1 }>()`. `T::SIZE`,
-  `T::MAX`, `T::MIN`, `T::at`, `T::zeroed`; `&[T; N]` checks its length.
-  At most 64 instances of a function, made at most 8 deep. A
-  `#[instruction]` function or the entry point can't be generic.
-- `&[u64; N]` and other integer arrays are now parameters (a slice whose
-  length is checked when the function starts), as struct arrays were.
-- `rattlec fmt` lays out `fn f<T>(..)` and `f::<u64>(..)` without spaces.
-- The differential generator writes generic functions (`gsel`, `gmax`,
-  `gpick`, `gswap`, `gsize`, `gcount`) and calls them with types, structs
-  and constants, the arguments written or told.
+### Correctness fixes
 
-### Account discriminators
+- Keep build directories out of compiled panic messages for imports
+  such as `#[path = "../shared/math.rt"]`. The same source now emits
+  identical program bytes when built from different checkout paths.
+- Reject references that outlive their stack storage, including through
+  nested blocks, loops and calls. The analysis follows loop-carried
+  references until stable and terminates for loop-local declarations.
+- Reject constant stack addresses passed to memory operations and
+  validate the sizes of compiler-managed regions passed to syscalls.
+  Computed raw stack addresses remain outside the supported model.
+- The interpreter now supports list operations on mutable struct value
+  parameters. New differential and VM tests exercise value copies,
+  array bounds, argument layout and optimizer behavior.
 
-- `S::DISCRIMINATOR`: the 8-byte discriminator an `Account<S>`'s data is
-  checked for, as a `u64` (a `#[discriminator(N)]` its accounts give, or
-  the one its name gives), usable in expressions and `const`s, so a
-  program needn't copy it by hand. An error where `S`'s accounts give
-  different ones. Tested against the generated checks (an account that
-  starts with it loads, others are refused) and both IDLs.
-
-### Docs
-- `docs/DESIGN-0.5.md`: the plan for 0.5.0's generics (monomorphized)
-  and structs and tuples by value, and the roadmap entry for it.
+See [declaration behavior](docs/DECLARATIONS.md) for the migration guide.
+The solver checks the source model. The emitted bytecode, external callers
+and account state still need separate validation.
 
 ## [0.4.0] - 2026-12-19
 

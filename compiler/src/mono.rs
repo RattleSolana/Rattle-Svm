@@ -47,7 +47,7 @@ pub fn expand(program: &mut Program) -> Result<(), Error> {
         }
     }
     program.items = items;
-    let consts = crate::codegen::const_values(program)?;
+    let consts = crate::codegen::eval_consts(program)?;
     let mut m = Mono { templates, consts, sigs: HashMap::new(), structs: HashMap::new(), made: HashMap::new(), count: HashMap::new(), new: Vec::new() };
     for item in &program.items {
         match item {

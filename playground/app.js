@@ -39,9 +39,12 @@ function compile() {
   const status = $("status");
   if (r.ok) {
     last = r;
-    status.className = "status ok";
-    status.textContent = `✓ ${r.instructions} instructions, ${r.so.length.toLocaleString()} bytes, in ${ms} ms`;
-    $("asm").textContent = r.asm.trimStart();
+    const stats = `${r.instructions} instructions, ${r.so.length.toLocaleString()} bytes, in ${ms} ms`;
+    status.className = r.warnings ? "status warning" : "status ok";
+    status.textContent = r.warnings ? `Warning at ${r.warnings.split("\n")[0]}` : `✓ ${stats}`;
+    status.title = r.warnings ? "Click to go to the first warning" : "";
+    const notes = r.warnings ? `${stats}\n\n${r.warnings}\n\n` : "";
+    $("asm").textContent = notes + r.asm.trimStart();
   } else {
     last = null;
     status.className = "status error";
@@ -51,12 +54,13 @@ function compile() {
     status.title = "Click to go to the error";
     $("asm").textContent = r.error;
   }
+  if (!r.ok || r.warnings) $("asm").scrollTop = 0;
   $("download").disabled = !r.ok;
   $("deploy").disabled = !r.ok || !wallet;
   return r;
 }
 
-/** Selects the line named by an error's "line:col: " prefix. */
+/** Selects the first warning or error in the source. */
 function goToError() {
   const m = $("status").textContent.match(/(\d+):(\d+):/);
   if (!m) return;
