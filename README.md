@@ -1,11 +1,5 @@
 # rattlec
 
-> **Renamed.** This project was called *rattle-svm* (repository `Rattle-Svm`). It is a
-> compiler, not a virtual machine, so it is now **rattlec**: the crate, the binary
-> and the release archives. Releases up to v0.3.0 ship the binary as `rattle-svm`;
-> from v0.4.0 it is `rattlec`, and v0.4.0 still ships a `rattle-svm` that says so on
-> standard error and otherwise works the same. The old repository URLs redirect here.
-
 A compiler from [Rattle](https://github.com/anthropics/rattle) straight to
 **Solana sBPF v3**: the program format Solana mainnet deploys today. No rustc,
 no LLVM, and no dependencies: `.rt` source in, a deployable `.so` out.
