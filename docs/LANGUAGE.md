@@ -293,8 +293,10 @@ Program 7xKX.. failed: custom program error: 0x7d3
    = error 2003: NotWritable
 ```
 
-A panic in a module's file names the file relative to the root file's
-directory, so a program never carries where it was built.
+Panic locations use paths relative to the root source directory.
+If `src/main.rt` loads `../shared/math.rt`, the log names
+`../shared/math.rt` wherever the checkout lives. Build diagnostics
+still use the path the compiler read.
 
 ## Types
 

@@ -536,6 +536,40 @@ fn entrypoint() -> u64 {
     }
 }
 
+/// Importing sideways through a parent directory must produce identical
+/// ELF bytes on different build machines, including the panic locations.
+#[test]
+fn sibling_module_paths_are_portable() {
+    let root = "#[path = \"../shared/mod.rt\"] mod shared;\nfn entrypoint() -> u64 { shared::run(sol::load_u64(0x3_0000_0000)) }";
+    let module = "mod math; pub fn run(x: u64) -> u64 { math::divide(x) }";
+    let math = "pub fn divide(x: u64) -> u64 {\n    10 / x\n}";
+    for optimize in [true, false] {
+        let mut previous = None;
+        for (path, prefix) in [
+            ("/build/checkout/src/main.rt", "/build/checkout/shared/"),
+            ("/other/tree/./src/main.rt", "/other/tree/shared/"),
+            ("./src/main.rt", "shared/"),
+            ("main.rt", "../shared/"),
+        ] {
+            let mut read = |name: &str| match name.strip_prefix(prefix)? {
+                "mod.rt" => Some(module.to_string()),
+                "math.rt" => Some(math.to_string()),
+                _ => None,
+            };
+            let out = rattlec::compile_files(path, root, &mut read, rattlec::Options { optimize }).unwrap();
+            let so = rattlec::elf::write(&out);
+            assert!(!so.windows(7).any(|w| w == b"/build/" || w == b"/other/"));
+            if let Some(prev) = previous.replace(so.clone()) {
+                assert!(so == prev, "bytes depend on the build directory for {path}");
+            }
+            let log = run(&so, &[]).logs.join("\n");
+            assert!(log.contains("panicked at ../shared/math.rt:2:"), "{log}");
+            let text = rattlec::annotate_files(path, root, &mut read, &log).unwrap();
+            assert!(text.contains("shared::math::divide") && text.contains("|     10 / x"), "{text}");
+        }
+    }
+}
+
 /// A panic in a module's file names the file (relative to the root, never
 /// a full path), and `annotate` turns the VM's log into source lines and
 /// error names.

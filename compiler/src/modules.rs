@@ -93,14 +93,28 @@ pub fn annotate(mut e: Error, files: &Files) -> Error {
     e
 }
 
+/// Keep the path used to read a file separate from its name in the
+/// program. Normalizing a sibling import like ../lib/math.rt against the
+/// host directory first would lose the prefix needed to remove it.
+struct Loader<'a> {
+    read: &'a mut dyn FnMut(&str) -> Option<String>,
+    root_dir: String,
+    names: Vec<String>,
+}
+
 fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> Result<Program, Error> {
     let tokens = crate::lexer::lex_file(&files.sources[0], 0)?;
     let root = crate::parser::parse(tokens)?;
     files.interface = root.interface;
     files.warnings = root.warnings;
     let mut modules = Vec::new();
-    let root_dir = dir_of(&files.names[0]);
-    collect(&mut modules, files, read, root.items, Vec::new(), None, &root_dir)?;
+    let root_name = files.names[0].replace('\\', "/");
+    let mut loader = Loader {
+        read,
+        root_dir: dir_of(&root_name),
+        names: vec![root_name.rsplit('/').next().unwrap_or_default().to_string()],
+    };
+    collect(&mut modules, files, &mut loader, root.items, Vec::new(), None, "")?;
     let mut program = resolve(modules)?;
     program.interface = files.interface.clone();
     crate::accounts::check(&program)?;
@@ -118,13 +132,7 @@ fn load_in(files: &mut Files, read: &mut dyn FnMut(&str) -> Option<String>) -> R
             }
         }
     }
-    // Relative to the root file's directory, so that a panic message
-    // never carries where the files were on the machine that built them.
-    let dir = match files.names[0].rfind('/') {
-        Some(i) => &files.names[0][..=i],
-        None => "",
-    };
-    program.files = files.names.iter().map(|n| n.strip_prefix(dir).unwrap_or(n).to_string()).collect();
+    program.files = loader.names;
     Ok(program)
 }
 
@@ -156,7 +164,7 @@ fn normalize(path: &str) -> String {
 fn collect(
     modules: &mut Vec<Module>,
     files: &mut Files,
-    read: &mut dyn FnMut(&str) -> Option<String>,
+    loader: &mut Loader<'_>,
     items: Vec<Item>,
     path: Vec<String>,
     parent: Option<usize>,
@@ -183,8 +191,8 @@ fn collect(
                 let (child_items, child_dir) = match &m.items {
                     Some(items) => (items.clone(), format!("{dir}{}/", m.name)),
                     None => {
-                        let file = load_file(files, read, m, dir)?;
-                        let dir = dir_of(&files.names[file as usize]);
+                        let file = load_file(files, loader, m, dir)?;
+                        let dir = dir_of(&loader.names[file as usize]);
                         let tokens = crate::lexer::lex_file(&files.sources[file as usize], file)?;
                         let mut parsed = crate::parser::parse(tokens)?;
                         // Its structs by their paths from the root.
@@ -196,7 +204,7 @@ fn collect(
                         (parsed.items, dir)
                     }
                 };
-                let child = collect(modules, files, read, child_items, child_path, Some(me), &child_dir)?;
+                let child = collect(modules, files, loader, child_items, child_path, Some(me), &child_dir)?;
                 modules[me].defs.insert(m.name.clone(), Target::Module(child, m.public));
                 continue;
             }
@@ -224,7 +232,7 @@ fn collect(
 /// Reads the file for `mod name;`, declared in a file in `dir`.
 fn load_file(
     files: &mut Files,
-    read: &mut dyn FnMut(&str) -> Option<String>,
+    loader: &mut Loader<'_>,
     m: &ModDef,
     dir: &str,
 ) -> Result<u32, Error> {
@@ -232,19 +240,23 @@ fn load_file(
         Some(p) => vec![normalize(&format!("{dir}{p}"))],
         None => vec![normalize(&format!("{dir}{}.rt", m.name)), normalize(&format!("{dir}{}/mod.rt", m.name))],
     };
-    for name in &candidates {
-        if files.names.contains(name) {
+    let mut tried = Vec::new();
+    for relative in candidates {
+        let name = normalize(&format!("{}{relative}", loader.root_dir));
+        if files.names.contains(&name) {
             return Err(Error::at(m.pos, format!("`{name}` is loaded twice")));
         }
-        if let Some(src) = read(name) {
-            files.names.push(name.clone());
+        if let Some(src) = (loader.read)(&name) {
+            loader.names.push(relative);
+            files.names.push(name);
             files.sources.push(src);
             let import = if m.pos.file == 0 { m.pos } else { files.imports[m.pos.file as usize] };
             files.imports.push(import);
             return Ok(files.names.len() as u32 - 1);
         }
+        tried.push(format!("`{name}`"));
     }
-    let tried = candidates.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" or ");
+    let tried = tried.join(" or ");
     Err(Error::at(m.pos, format!("can't find module `{}`: no file {tried}", m.name)))
 }
 

@@ -53,6 +53,9 @@ Notable changes to rattlec. Versions follow semantic versioning.
 
 ### Correctness fixes
 
+- Keep build directories out of compiled panic messages for imports
+  such as `#[path = "../shared/math.rt"]`. The same source now emits
+  identical program bytes when built from different checkout paths.
 - Reject references that outlive their stack storage, including through
   nested blocks, loops and calls. The analysis follows loop-carried
   references until stable and terminates for loop-local declarations.
