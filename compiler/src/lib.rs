@@ -95,6 +95,9 @@ pub enum WarningPolicy {
     Warn,
     /// Reject the program if it has any warnings.
     Deny,
+    /// Require a nonempty, complete source proof and reject all other warnings.
+    #[cfg(not(target_arch = "wasm32"))]
+    RequireProofs,
 }
 
 /// A program and the warnings from the same source snapshot.
@@ -102,6 +105,9 @@ pub enum WarningPolicy {
 pub struct Build {
     pub output: codegen::Output,
     pub warnings: Vec<Error>,
+    /// Present only after a successful build with required proofs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub proof: Option<prove::Report>,
     program: ast::Program,
 }
 
@@ -114,7 +120,8 @@ impl Build {
 
 /// Compile once and return source diagnostics alongside the generated code.
 /// Use this entry point for user-facing builds. The byte-only helpers discard
-/// warnings. Neither mode proves contracts or translates them to runtime checks.
+/// warnings. Only the native `RequireProofs` policy invokes the solver.
+/// Contracts never add runtime checks.
 pub fn build_files(
     root_name: &str,
     root: &str,
@@ -123,7 +130,15 @@ pub fn build_files(
     policy: WarningPolicy,
 ) -> Result<Build, Error> {
     let (program, mut files) = modules::load(root_name, root, read);
-    build_loaded(program?, &mut files, options, policy)
+    let build = build_loaded(program?, &mut files, options, policy)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if policy == WarningPolicy::RequireProofs {
+        // All warnings must correspond to checked annotations. The proof
+        // uses this exact program, including the already loaded modules.
+        let report = prove::check_loaded(root_name, &files, &build, options, None).map_err(|e| *e)?;
+        return Ok(Build { proof: Some(report), warnings: Vec::new(), ..build });
+    }
+    Ok(build)
 }
 
 fn build_loaded(
@@ -151,7 +166,13 @@ fn build_loaded(
         }
         optimize::optimize(&mut out);
     }
-    Ok(Build { output: out, warnings: warnings.into_iter().map(name_file).collect(), program })
+    Ok(Build {
+        output: out,
+        warnings: warnings.into_iter().map(name_file).collect(),
+        #[cfg(not(target_arch = "wasm32"))]
+        proof: None,
+        program,
+    })
 }
 
 /// What compiles in the program but is likely a mistake, each with its

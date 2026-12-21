@@ -32,6 +32,9 @@ impl Obligation {
                 Type::U64 => {
                     value.parse::<u64>().ok()?;
                 }
+                Type::U128 => {
+                    value.parse::<u128>().ok()?;
+                }
                 Type::Bool if matches!(value, "true" | "false") => {}
                 _ => return None,
             }

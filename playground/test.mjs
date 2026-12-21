@@ -87,6 +87,15 @@ if (!annotated.ok || !annotated.warnings?.includes("requires") ||
   failed++;
 }
 
+const manual = compiler.compile(`
+#[accounts] struct A { #[signer] viewer: Account }
+fn entrypoint(input: u64) -> u64 { if input > 0 { let a = A::load(input); } 0 }
+`);
+if (!manual.ok || !manual.warnings?.includes("return success without loading")) {
+  console.log("FAIL conditional account loading should produce a warning");
+  failed++;
+}
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

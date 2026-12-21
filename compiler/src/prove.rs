@@ -1,5 +1,5 @@
 //! Optional source proofs for a deliberately small, pure subset of Rattle.
-//! Normal compilation and its warning policy are independent of this module.
+//! Used by the proof command and builds that explicitly require proofs.
 
 mod expr;
 mod solver;
@@ -61,7 +61,7 @@ impl<'a> Flags<'a> {
 }
 
 /// Checked source properties and their replayable SMT-LIB queries.
-/// The ELF digest identifies the ordinary optimized build from the same
+/// The ELF digest identifies the selected build from the same
 /// inputs. The solver checks the source model only.
 #[derive(Debug)]
 #[must_use]
@@ -75,6 +75,7 @@ pub struct Report {
     /// Annotated functions outside the selected call graph.
     pub outside: Vec<String>,
     pub elf_sha256: String,
+    elf_label: &'static str,
 }
 
 impl Report {
@@ -115,8 +116,9 @@ impl Report {
             "Source model only. External callers, account checks and compiled sBPF remain unverified.\n",
         );
         text.push_str(&format!(
-            "SMT-LIB SHA-256 {}\nOptimized ELF SHA-256 (reference only) {}\n",
+            "SMT-LIB SHA-256 {}\n{} ELF SHA-256 (reference only) {}\n",
             sha256(self.smt2.as_bytes()),
+            self.elf_label,
             self.elf_sha256
         ));
         Ok(text)
@@ -206,8 +208,8 @@ impl Module {
             actual.push(format!("(a{k} Eval{ty})"));
             values.push(format!("(val{ty} a{k})"));
             valid.push(format!("(ok{ty} a{k})"));
-            if p.ty == Type::U64 {
-                assumptions.push(format!("(fits x{k})"));
+            if matches!(p.ty, Type::U64 | Type::U128) {
+                assumptions.push(format!("(fits x{k} {})", p.ty.max()));
             }
         }
         let pre: Vec<_> = clauses.iter().filter(|c| c.requires).collect();
@@ -273,6 +275,9 @@ impl Module {
 
         let safe = format!("(ok{ret} result)");
         let mut checks = vec!["arithmetic safety"];
+        if body.abort_guards {
+            checks.push("abort guards");
+        }
         if !body.calls.is_empty() {
             checks.push("callee preconditions");
         }
@@ -403,6 +408,7 @@ fn generate(
     program: &Program,
     files: &Files,
     selected: Option<&str>,
+    elf_label: &str,
     elf_sha256: &str,
 ) -> Checked<(Module, Vec<String>)> {
     let start = Pos {
@@ -449,7 +455,7 @@ fn generate(
             .push_str(&format!("; Input {i} SHA-256 {}\n", sha256(src.as_bytes())));
     }
     module.source.push_str(&format!(
-        "; Optimized ELF SHA-256 (reference only) {elf_sha256}\n"
+        "; {elf_label} ELF SHA-256 (reference only) {elf_sha256}\n"
     ));
     let mut included = vec![false; definitions.len()];
     for (i, _) in &order {
@@ -506,15 +512,26 @@ pub fn prove_files(
     selected: Option<&str>,
 ) -> Result<Report, Box<Error>> {
     let (program, mut files) = modules::load(root_name, root, read);
-    let build = crate::build_loaded(
-        program?,
-        &mut files,
-        crate::Options::default(),
-        crate::WarningPolicy::Warn,
-    )?;
+    let options = crate::Options::default();
+    let build = crate::build_loaded(program?, &mut files, options, crate::WarningPolicy::Warn)?;
+    check_loaded(root_name, &files, &build, options, selected)
+}
+
+pub(crate) fn check_loaded(
+    root_name: &str,
+    files: &Files,
+    build: &crate::Build,
+    options: crate::Options,
+    selected: Option<&str>,
+) -> Checked<Report> {
+    let elf_label = if options.optimize {
+        "Optimized"
+    } else {
+        "Unoptimized"
+    };
     let elf_sha256 = sha256(&crate::elf::write(&build.output));
     let annotate = |e: Box<Error>| {
-        let mut err = modules::annotate(*e, &files);
+        let mut err = modules::annotate(*e, files);
         err.file.get_or_insert_with(|| root_name.to_string());
         for other in &mut err.more {
             other.file.get_or_insert_with(|| root_name.to_string());
@@ -522,7 +539,7 @@ pub fn prove_files(
         Box::new(err)
     };
     let (module, outside) =
-        generate(&build.program, &files, selected, &elf_sha256).map_err(annotate)?;
+        generate(&build.program, files, selected, elf_label, &elf_sha256).map_err(annotate)?;
     let (solver_version, proved) =
         solver::check(&module.source, &module.goals).map_err(annotate)?;
     Ok(Report {
@@ -532,5 +549,6 @@ pub fn prove_files(
         helpers: module.helpers,
         outside,
         elf_sha256,
+        elf_label,
     })
 }

@@ -6,11 +6,11 @@ use crate::error::Pos;
 
 pub(super) fn sort(ty: Type, pos: Pos) -> Checked<&'static str> {
     match ty {
-        Type::U64 => Ok("Int"),
+        Type::U64 | Type::U128 => Ok("Int"),
         Type::Bool => Ok("Bool"),
         _ => Err(unsupported(
             pos,
-            format!("type `{}` (expected u64 or bool)", ty.name()),
+            format!("type `{}` (expected u64, u128 or bool)", ty.name()),
         )),
     }
 }
@@ -18,6 +18,7 @@ pub(super) fn sort(ty: Type, pos: Pos) -> Checked<&'static str> {
 pub(super) struct Model {
     pub term: String,
     pub calls: Vec<usize>,
+    pub abort_guards: bool,
 }
 
 pub(super) fn model(f: &FnDef, constants: &Constants, functions: &Functions<'_>) -> Checked<Model> {
@@ -26,6 +27,7 @@ pub(super) fn model(f: &FnDef, constants: &Constants, functions: &Functions<'_>)
         constants,
         functions,
         calls: Vec::new(),
+        abort_guards: false,
     };
     for (i, p) in f.params.iter().enumerate() {
         sort(p.ty, p.pos)?;
@@ -47,13 +49,14 @@ pub(super) fn model(f: &FnDef, constants: &Constants, functions: &Functions<'_>)
         ctx.names
             .push((&p.name, p.ty, format!("({constructor} x{i} true)")));
     }
-    let (ty, term) = ctx.block(&f.body)?;
+    let (ty, term) = ctx.block(&f.body, Some(f.ret))?;
     if ty != f.ret {
         return Err(unsupported(f.pos, "result type"));
     }
     Ok(Model {
         term,
         calls: ctx.calls,
+        abort_guards: ctx.abort_guards,
     })
 }
 
@@ -62,10 +65,52 @@ struct Context<'a> {
     constants: &'a Constants,
     functions: &'a Functions<'a>,
     calls: Vec<usize>,
+    abort_guards: bool,
 }
 
 impl<'a> Context<'a> {
-    fn block(&mut self, block: &'a Block) -> Checked<(Type, String)> {
+    // Like codegen, take a literal's width from either operand before the
+    // outer context. Do not guess through shadowing bindings. A mismatch at
+    // an operator, binding, call or return always rejects the proof.
+    fn hint(&self, expr: &Expr) -> Option<Type> {
+        use ExprKind::*;
+        match &expr.kind {
+            Int(_, ty) => *ty,
+            Cast(_, ty) => Some(*ty),
+            Path(p) if p.len() == 1 => self
+                .names
+                .iter()
+                .rev()
+                .find(|(name, _, _)| *name == p[0])
+                .map(|(_, t, _)| *t)
+                .or_else(|| self.constants.get(&p[0]).map(|c| c.1)),
+            Path(p) => Type::assoc_const(p).map(|c| c.1),
+            Call(p, _) if p.len() == 1 => self.functions.get(p[0].as_str()).map(|(_, f)| f.ret),
+            Binary(op, a, b) if !op.is_comparison() => self.hint(a).or_else(|| self.hint(b)),
+            Block(b) | If(_, b, _) if b.stmts.is_empty() => self.hint(b.tail.as_deref()?),
+            _ => None,
+        }
+    }
+
+    // The only effectful arm we model must be unreachable on every valid
+    // input. Recognize the builtins by their resolved names, including
+    // unqualified imports only when no user function shadows them.
+    fn aborts(&self, block: &Block) -> bool {
+        let builtin = |path: &[String], name: &str| match path {
+            [n] => n == name && !self.functions.contains_key(name),
+            [module, n] => module == "sol" && n == name,
+            _ => false,
+        };
+        let Some((Stmt::Expr(last), before)) = block.stmts.split_last() else {
+            return false;
+        };
+        block.tail.is_none()
+            && matches!(&last.kind, ExprKind::Call(p, args) if builtin(p, "abort") && args.is_empty())
+            && before.iter().all(|s| matches!(s, Stmt::Expr(Expr { kind: ExprKind::Call(p, args), .. })
+                if builtin(p, "log") && matches!(args.as_slice(), [Expr { kind: ExprKind::Str(_), .. }])))
+    }
+
+    fn block(&mut self, block: &'a Block, expected: Option<Type>) -> Checked<(Type, String)> {
         let base = self.names.len();
         let mut bindings = Vec::new();
         for stmt in &block.stmts {
@@ -77,6 +122,20 @@ impl<'a> Context<'a> {
                     init,
                     pos,
                 } => (name, mutable, ty, init, pos),
+                Stmt::Expr(Expr {
+                    kind: ExprKind::If(test, body, None),
+                    ..
+                }) if self.aborts(body) => {
+                    self.abort_guards = true;
+                    let (ty, cond) = self.term(test, Some(Type::Bool))?;
+                    if ty != Type::Bool {
+                        return Err(unsupported(test.pos, "abort condition"));
+                    }
+                    let local = format!("guard{}", bindings.len());
+                    let valid = format!("(and (okBool {local}) (not (valBool {local})))");
+                    bindings.push((local, cond, valid));
+                    continue;
+                }
                 Stmt::Expr(e) => {
                     return Err(unsupported(
                         e.pos,
@@ -87,33 +146,40 @@ impl<'a> Context<'a> {
             if *mutable {
                 return Err(unsupported(*pos, "mutable local"));
             }
-            let (inferred, term) = self.term(init)?;
+            let (inferred, term) = self.term(init, *ty)?;
             if ty.is_some_and(|t| t != inferred) {
                 return Err(unsupported(*pos, "local type"));
             }
             let local = format!("v{}", self.names.len());
-            bindings.push((local.clone(), term, sort(inferred, *pos)?));
+            let valid = format!("(ok{} {local})", sort(inferred, *pos)?);
+            bindings.push((local.clone(), term, valid));
             self.names.push((name, inferred, local));
         }
         let tail = block
             .tail
             .as_deref()
             .ok_or_else(|| unsupported(block.pos, "block without a final expression"))?;
-        let (ty, mut term) = self.term(tail)?;
+        let (ty, mut term) = self.term(tail, expected)?;
         let ret = sort(ty, tail.pos)?;
         self.names.truncate(base);
-        for (name, init, ty) in bindings.into_iter().rev() {
-            term = format!("(let (({name} {init})) (after{ret} (ok{ty} {name}) {term}))");
+        for (name, init, valid) in bindings.into_iter().rev() {
+            term = format!("(let (({name} {init})) (after{ret} {valid} {term}))");
         }
         Ok((ty, term))
     }
 
-    fn term(&mut self, e: &'a Expr) -> Checked<(Type, String)> {
+    fn term(&mut self, e: &'a Expr, expected: Option<Type>) -> Checked<(Type, String)> {
         use ExprKind::*;
-        use Type::{Bool as B, U64 as N};
-        let literal = |n: u128| (N, format!("(intResult {n} true)"));
+        use Type::{Bool as B, U128 as W, U64 as N};
+        let literal = |n: u128, ty: Type| (ty, format!("(intResult {n} true)"));
         match &e.kind {
-            Int(n, None | Some(N)) if *n <= u64::MAX as u128 => Ok(literal(*n)),
+            Int(n, suffix) => {
+                let ty = suffix.or(expected.filter(|t| t.is_int())).unwrap_or(N);
+                if !matches!(ty, N | W) || *n > ty.max() {
+                    return Err(unsupported(e.pos, "integer literal width"));
+                }
+                Ok(literal(*n, ty))
+            }
             Bool(value) => Ok((B, format!("(boolResult {value} true)"))),
             Path(path) => {
                 if let [name] = path.as_slice() {
@@ -122,38 +188,57 @@ impl<'a> Context<'a> {
                     {
                         return Ok((*ty, local.clone()));
                     }
-                    if let Some((n, N)) = self.constants.get(name) {
-                        return Ok(literal(*n));
+                    if let Some(&(n, ty @ (N | W))) = self.constants.get(name) {
+                        return Ok(literal(n, ty));
                     }
                 }
-                if let Some((n, N)) = Type::assoc_const(path) {
-                    return Ok(literal(n));
+                if let Some((n, ty @ (N | W))) = Type::assoc_const(path) {
+                    return Ok(literal(n, ty));
                 }
                 Err(unsupported(e.pos, format!("name `{}`", path.join("::"))))
             }
             Unary(UnOp::Not, x) => {
-                let (ty, a) = self.term(x)?;
+                let (ty, a) = self.term(x, Some(B))?;
                 if ty != B {
                     return Err(unsupported(e.pos, "bitwise negation"));
                 }
                 Ok((B, format!("(negate {a})")))
             }
+            Cast(x, to @ (N | W)) => {
+                // A cast cannot widen the arithmetic that precedes it.
+                let (from, a) = self.term(x, None)?;
+                match (from, to) {
+                    (W, N) => Ok((N, format!("(low64 {a})"))),
+                    (N | W, _) => Ok((*to, a)),
+                    _ => Err(unsupported(e.pos, "cast from a non-integer")),
+                }
+            }
             Binary(op, lhs, rhs) => {
-                let (ty, a) = self.term(lhs)?;
-                let (other, b) = self.term(rhs)?;
+                let operand = self
+                    .hint(lhs)
+                    .or_else(|| self.hint(rhs))
+                    .or(if op.is_comparison() { None } else { expected });
+                let (ty, a) = self.term(lhs, operand)?;
+                let (other, b) = self.term(rhs, Some(ty))?;
                 if ty != other {
                     return Err(unsupported(e.pos, "mixed operand types"));
                 }
                 use BinOp::*;
                 let result = match (ty, op) {
-                    (N, Add) => (N, format!("(add64 {a} {b})")),
-                    (N, Sub) => (N, format!("(sub64 {a} {b})")),
-                    (N, Mul) => (N, format!("(mul64 {a} {b})")),
-                    (N, Div) => (N, format!("(div64 {a} {b})")),
-                    (N, Rem) => (N, format!("(rem64 {a} {b})")),
+                    (N | W, Add | Sub | Mul | Div | Rem) => {
+                        let operation = match op {
+                            Add => "addInt",
+                            Sub => "subInt",
+                            Mul => "mulInt",
+                            Div => "divInt",
+                            Rem => "remInt",
+                            _ => unreachable!(),
+                        };
+                        (ty, format!("({operation} {a} {b} {})", ty.max()))
+                    }
                     (B, And) => (B, format!("(chooseBool {a} {b} (boolResult false true))")),
                     (B, Or) => (B, format!("(chooseBool {a} (boolResult true true) {b})")),
-                    (_, Eq | Ne) | (N, Lt | Le | Gt | Ge) => {
+                    (_, Eq | Ne) | (N | W, Lt | Le | Gt | Ge) => {
                         let relation = match op {
                             Eq => "=",
                             Ne => "distinct",
@@ -178,9 +263,9 @@ impl<'a> Context<'a> {
                 Ok(result)
             }
             If(c, yes, Some(no)) => {
-                let (ct, cond) = self.term(c)?;
-                let (yt, left) = self.block(yes)?;
-                let (nt, right) = self.term(no)?;
+                let (ct, cond) = self.term(c, Some(B))?;
+                let (yt, left) = self.block(yes, expected)?;
+                let (nt, right) = self.term(no, Some(yt))?;
                 if ct != B || yt != nt {
                     return Err(unsupported(e.pos, "conditional types"));
                 }
@@ -189,7 +274,7 @@ impl<'a> Context<'a> {
                     format!("(choose{} {cond} {left} {right})", sort(yt, e.pos)?),
                 ))
             }
-            Block(b) => self.block(b),
+            Block(b) => self.block(b, expected),
             Call(path, args) => {
                 // The resolver gives user functions one fully qualified segment.
                 let callee = match path.as_slice() {
@@ -210,7 +295,7 @@ impl<'a> Context<'a> {
                 }
                 let mut values = Vec::new();
                 for (arg, p) in args.iter().zip(&f.params) {
-                    let (ty, value) = self.term(arg)?;
+                    let (ty, value) = self.term(arg, Some(p.ty))?;
                     if ty != p.ty {
                         return Err(unsupported(arg.pos, "argument type"));
                     }
@@ -221,7 +306,7 @@ impl<'a> Context<'a> {
             }
             _ => Err(unsupported(
                 e.pos,
-                "expression outside the pure u64 and bool subset",
+                "expression outside the pure u64, u128 and bool subset",
             )),
         }
     }

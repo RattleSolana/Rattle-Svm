@@ -7,6 +7,22 @@ use std::process::{Command, Output};
 struct Fixture(PathBuf);
 
 impl Fixture {
+    fn build(&self, src: &str, args: &[&str]) -> Command {
+        fs::write(self.0.join("main.rt"), src).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rattlec"));
+        cmd.current_dir(&self.0)
+            .args([
+                "build",
+                "main.rt",
+                "--require-proofs",
+                "--idl",
+                "main.json",
+                "--emit-asm",
+            ])
+            .args(args);
+        cmd
+    }
+
     fn new(name: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("rattlec-proof-{}-{name}", std::process::id()));
@@ -23,6 +39,135 @@ impl Fixture {
             .output()
             .unwrap()
     }
+}
+
+#[test]
+fn a_policy_switch_cannot_be_consumed_as_a_path() {
+    let f = Fixture::new("policy");
+    fs::write(
+        f.0.join("main.rt"),
+        "fn entrypoint() -> u64 ensures { false } { 0 }",
+    )
+    .unwrap();
+    for key in ["-o", "--idl", "--address"] {
+        for flag in ["--require-proofs", "--strict"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_rattlec"))
+                .current_dir(&f.0)
+                .args(["build", "main.rt", key, flag])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{key} {flag}");
+            assert!(!f.0.join(flag).exists() && !f.0.join("main.so").exists());
+        }
+    }
+}
+
+#[test]
+fn required_proofs_reject_incomplete_or_conflicting_requests_before_writing() {
+    let f = Fixture::new("required");
+    let valid = "fn entrypoint() -> u64 ensures { result == 0 } { 0 }";
+    for (src, opts, why) in [
+        ("fn entrypoint() -> u64 { 0 }", &[][..], "no proof obligations"),
+        ("ghost { anything }; fn entrypoint() -> u64 ensures { true } { 0 }", &[], "ghost"),
+        ("#[accounts] struct S { #[signer] a: Account } fn entrypoint() -> u64 ensures { true } { 0 }", &[], "never loaded"),
+        (valid, &["--strict"], "usage:"),
+        (valid, &["--require-proofs"], "usage:"),
+        (valid, &["--function", "entrypoint"], "usage:"),
+        (valid, &[], "Z3"),
+    ] {
+        let out = f.build(src, opts).env("PATH", &f.0).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{src} {opts:?}: {err}");
+        assert!(out.stdout.is_empty() && !f.0.join("main.so").exists() && !f.0.join("main.json").exists());
+    }
+}
+
+#[test]
+#[ignore = "needs Z3"]
+fn proof_required_build_checks_every_contract_and_preserves_outputs_on_failure() {
+    let f = Fixture::new("all");
+    let src = include_str!("../../examples/capacity.rt");
+    for args in [&[][..], &["--no-opt"]] {
+        let ok = f.build(src, args).output().unwrap();
+        let report = String::from_utf8(ok.stderr).unwrap();
+        assert!(
+            ok.status.success()
+                && report.contains("8 source obligations checked")
+                && !report.contains("warning:"),
+            "{report}"
+        );
+        let elf = fs::read(f.0.join("main.so")).unwrap();
+        let idl = fs::read(f.0.join("main.json")).unwrap();
+        let digest: String = rattlec::sha256::digest(&elf)
+            .iter()
+            .map(|n| format!("{n:02x}"))
+            .collect();
+        assert!(
+            report.contains(&digest) && !ok.stdout.is_empty(),
+            "{report}"
+        );
+        let ordinary = rattlec::compile_with(
+            src,
+            rattlec::Options {
+                optimize: args.is_empty(),
+            },
+        )
+        .unwrap();
+        assert_eq!(elf, rattlec::elf::write(&ordinary));
+        for (bad, why) in [
+            (
+                "fn unused(x: u64) -> u64 ensures exact { result > x } { x }",
+                "ensures exact",
+            ),
+            (
+                "fn impossible(x: u64) -> u64 requires { x < 0 } { x }",
+                "witness",
+            ),
+            (
+                "fn read(x: u64) -> u64 ensures { true } { sol::load_u64(x) }",
+                "unsupported",
+            ),
+        ] {
+            let out = f.build(&format!("{src}\n{bad}"), args).output().unwrap();
+            let msg = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && msg.contains(why) && out.stdout.is_empty(),
+                "{msg}"
+            );
+            assert_eq!(fs::read(f.0.join("main.so")).unwrap(), elf);
+            assert_eq!(fs::read(f.0.join("main.json")).unwrap(), idl);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs Z3"]
+fn required_proof_and_artifacts_share_one_module_read() {
+    let mut reads = 0;
+    let root = "mod helper; fn entrypoint(x: u64) -> u64 { helper::value(x) }";
+    let src = "pub fn value(x: u64) -> u64 ensures { result == x } { x }";
+    let build = rattlec::build_files(
+        "main.rt",
+        root,
+        &mut |_| {
+            reads += 1;
+            Some(if reads == 1 {
+                src.into()
+            } else {
+                src.replace("{ x }", "{ 0 }")
+            })
+        },
+        Default::default(),
+        rattlec::WarningPolicy::RequireProofs,
+    )
+    .unwrap();
+    assert_eq!(reads, 1);
+    assert!(build.warnings.is_empty());
+    let proof = build.proof.unwrap();
+    let expected =
+        rattlec::prove::prove_files("main.rt", root, &mut |_| Some(src.into()), None).unwrap();
+    assert_eq!(proof.smt2, expected.smt2);
+    assert!(proof.outside.is_empty());
 }
 
 impl Drop for Fixture {
@@ -99,8 +244,8 @@ fn rejects_bad_contracts_before_calling_the_solver() {
     let f = Fixture::new("clauses");
     for (clause, why) in [
         ("ensures { true false }", "unexpected token"),
-        ("ensures { result ≤ 2 ^ 65 }", "power"),
-        ("ensures { result ≤ 18446744073709551617 }", "literal"),
+        ("ensures { result ≤ 2 ^ 129 }", "power"),
+        ("ensures { result ≤ 2 ^ x }", "power"),
         ("ensures { true + x ≡ x }", "operand types"),
         ("ensures { x ∧ true }", "operand types"),
         ("ensures { result = 0 }", "unexpected token"),
@@ -535,7 +680,7 @@ fn rejects_unsupported_code_even_when_the_postcondition_is_true() {
             "fn foo(x: u64) -> u64 ensures { true } { while false {} x }",
             "statement",
         ),
-        ("fn foo(x: u128) -> u128 ensures { true } { x }", "u128"),
+        ("fn foo(x: i128) -> i128 ensures { true } { x }", "i128"),
         (
             "fn foo(result: u64) -> u64 ensures { true } { result }",
             "ambiguous",
@@ -577,6 +722,156 @@ fn proves_nonempty_domains_and_refuses_vacuous_claims() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+#[ignore = "needs Z3"]
+fn fee_rounding_and_a_one_unit_counterexample() {
+    let f = Fixture::new("fees");
+    let src = include_str!("../../examples/fees.rt");
+    let out = f.build(src, &[]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("5 source obligations checked"),
+        "{text}"
+    );
+    let bad = src.replace("remainder > 0", "remainder > 1");
+    let err = f.run(&bad, &[]);
+    let text = String::from_utf8_lossy(&err.stderr);
+    assert!(
+        !err.status.success()
+            && text.contains("ensures covers")
+            && text.contains("counterexample:"),
+        "{text}"
+    );
+    // Different solver versions can choose different witnesses.
+    let one = bad.replace("rate <= SCALE", "amount == 1 && rate == 1");
+    let err = f.run(&one, &[]);
+    let text = String::from_utf8_lossy(&err.stderr);
+    assert!(text.contains("amount = 1, rate = 1"), "{text}");
+}
+
+#[test]
+#[ignore = "needs Z3"]
+fn wide_literals_checked_operations_and_truncating_casts() {
+    let f = Fixture::new("wide");
+    let src = r#"
+const TOP: u128 = u128::MAX;
+fn exact(a: u64, b: u64) -> u128
+    ensures { result == a * b && result < 2 ^ 128 }
+{ a as u128 * b as u128 }
+fn take(v: u128) -> u64
+    requires { v <= u64::MAX }
+    ensures { result == v }
+{
+    if v > u64::MAX as u128 { sol::log("too large"); sol::abort(); }
+    v as u64
+}
+fn maximum(x: u128) -> u128
+    requires { x == 340282366920938463463374607431768211455 }
+    ensures { result == TOP && result == u128::MAX }
+{
+    let one: u128 = 1;
+    let high = 1 + (x - one);
+    if 0 < high { high } else { 0 }
+}
+fn low(x: u128) -> u64
+    requires { x == 2 ^ 64 + 7 }
+    ensures { result == 7 }
+{ x as u64 }
+fn contextual() -> u128 ensures { result == 2 ^ 64 } { 18446744073709551615 + 1 }
+fn entrypoint() -> u64 { 0 }
+"#;
+    let out = f.run(src, &[]);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && report.contains(&format!("x = {}", u128::MAX)),
+        "{report} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (decl, why) in [
+        ("fn bad(x: u128) -> u64 requires { x == 2 ^ 64 } ensures { result == x } { x as u64 }", "x = 18446744073709551616"),
+        ("fn bad(x: u128) -> u128 requires { x == u128::MAX } ensures { true } { x + 1 }", "x = 340282366920938463463374607431768211455"),
+        ("fn bad(x: u128) -> u128 requires { x == 0 } ensures { true } { 1 / x }", "arithmetic safety"),
+        ("fn bad(x: u64) -> u128 requires { x == u64::MAX } ensures { true } { (x + 1) as u128 }", "arithmetic safety"),
+        ("fn bad(x: u128) -> u64 requires { x > u64::MAX } ensures { true } { if x > u64::MAX as u128 { sol::abort(); } x as u64 }", "arithmetic safety"),
+        ("fn bad(x: u128) -> u64 ensures { true } { if x / 0 > 7 { sol::abort(); } 0 }", "arithmetic safety"),
+        ("fn bad(x: u128) -> u128 requires { x >= 2 ^ 128 } { x }", "no witness"),
+        ("fn bad(x: u128) -> u64 ensures { true } { if x > 0 { sol::store_u64(0, 1); sol::abort(); } 0 }", "unsupported"),
+        ("fn abort() {} fn bad(x: u128) -> u64 ensures { true } { if x > 0 { abort(); } 0 }", "unsupported"),
+    ] {
+        let out = f.run(&format!("{decl} fn entrypoint() -> u64 {{ 0 }}"), &[]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && text.contains(why), "{decl}: {text}");
+    }
+}
+
+#[test]
+#[ignore = "needs Z3"]
+fn wide_model_matches_interpreter_at_word_boundaries() {
+    use rattlec::interp::{self, Stop};
+    let boundary = 1u128 << 64;
+    for (x, y) in [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (boundary - 1, 1),
+        (boundary, 2),
+        (boundary, boundary),
+        (boundary + 1, boundary - 1),
+        (1 << 127, 2),
+        (u128::MAX, u128::MAX),
+        (u128::MAX, 1),
+    ] {
+        for body in [
+            "x + y",
+            "x - y",
+            "x * y",
+            "x / y",
+            "x % y",
+            "if x >= y { x - y } else { y - x }",
+            "if y == 0 || x % y == 0 { x } else { x + 1 }",
+            "(x as u64 + y as u64) as u128",
+            "let a = x + 1; y",
+        ] {
+            // Observe both words through a comparison before returning a
+            // single word from the interpreter's entry point.
+            let program = |spec: &str, result: &str| {
+                format!(
+                    "fn wide(x: u128, y: u128) -> u128 {spec} {{ {body} }}
+                 fn entrypoint() -> u64 {{ let v = wide({x}u128, {y}u128); {result} }}"
+                )
+            };
+            let run = |r: &str| {
+                let (p, _) = rattlec::modules::load("main.rt", &program("", r), &mut |_| None);
+                interp::run(&p.unwrap(), Default::default()).result
+            };
+            let expected = match run("v as u64") {
+                Ok(lo) => {
+                    let hi = run("(v / 18446744073709551616u128) as u64").unwrap();
+                    Some((u128::from(hi) << 64) | u128::from(lo))
+                }
+                Err(Stop::Panic) => None,
+                other => panic!("unexpected interpreter outcome {other:?}"),
+            };
+            let post = expected.map_or_else(|| "true".into(), |n| format!("result == {n}"));
+            let src = program(
+                &format!("requires {{ x == {x} && y == {y} }} ensures {{ {post} }}"),
+                "v as u64",
+            );
+            let actual = rattlec::prove::prove_files("main.rt", &src, &mut |_| None, None);
+            match (actual, expected) {
+                (Ok(_), Some(_)) => {}
+                (Err(err), None)
+                    if err.message.contains("arithmetic safety")
+                        && err
+                            .help
+                            .as_deref()
+                            .is_some_and(|h| h.contains(&format!("x = {x}, y = {y}"))) => {}
+                (other, want) => panic!("{src}: expected {want:?}, proof error {:?}", other.err()),
+            }
+        }
+    }
 }
 
 /// Compare the translated success flag and value against the existing

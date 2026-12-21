@@ -9,6 +9,21 @@ fn warnings(src: &str) -> Vec<rattlec::Error> {
 }
 
 #[test]
+fn compiler_reports_the_crate_version() {
+    for arg in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rattlec"))
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            concat!("rattlec ", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[test]
 fn proof_syntax_is_reported_at_source_and_does_not_change_the_program() {
     let annotated = r#"#![dialect(Rust)]
 ghost { from native.List use get_elem? };
@@ -229,6 +244,118 @@ fn account_checks_require_dispatch_or_an_explicit_load() {
     ] {
         assert!(warnings(&format!("{decl}{body}")).is_empty(), "{body}");
     }
+}
+
+#[test]
+fn manual_dispatch_checks_paths_that_can_succeed() {
+    let declarations = r#"
+        #[accounts] struct A { #[signer] user: Account }
+        fn checked(input: u64) -> bool { let group = A::load(input); true }
+        fn require(input: u64) { let group = A::load(input); }
+        fn conditional(input: u64) -> u64 {
+            if input == 0 { return 1; }
+            require(input);
+            0
+        }
+    "#;
+    for body in [
+        "if input > 1 { require(input); } 0",
+        "if input > 1 { return 0; } require(input); 0",
+        "if false { require(input); } 0",
+        "let b = input == 0 || checked(input); 0",
+        "let b = input != 0 && checked(input); 0",
+        "while input > 0 { require(input); break; } 0",
+        "loop { if input == 1 { break; } require(input); break; } 0",
+        "conditional(input); 0",
+        "if input == 0 { require(input); return 1; } input",
+        "return 0; require(input); 1",
+    ] {
+        let source = format!("{declarations} fn entrypoint(input: u64) -> u64 {{ {body} }}");
+        let diags = warnings(&source);
+        assert!(
+            diags
+                .iter()
+                .any(|w| w.message.contains("return success without loading")),
+            "{body}: {diags:?}"
+        );
+        let err = rattlec::build_files(
+            "main.rt",
+            &source,
+            &mut |_| None,
+            Default::default(),
+            rattlec::WarningPolicy::Deny,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.message.contains("return success without loading"),
+            "{body}: {err}"
+        );
+    }
+    for body in [
+        "if input > 0 { return 7; } require(input); 0",
+        "if input > 0 { sol::abort(); } require(input); 0",
+        "if input > 0 { require(input); } else { require(input); } 0",
+        "if input > 0 { require(input); 0 } else { 1 }",
+        "if checked(input) { return 0; } 1",
+        "let _checked = true && checked(input); 0",
+        "let _checked = false || checked(input); 0",
+        "loop { require(input); break; } 0",
+        "while true { require(input); break; } 0",
+        "conditional(input)",
+        "let code = conditional(input); code",
+        "if conditional(input) != 0 { return 1; } 0",
+    ] {
+        let source = format!("{declarations} fn entrypoint(input: u64) -> u64 {{ {body} }}");
+        assert!(
+            warnings(&source).is_empty(),
+            "{body}: {:?}",
+            warnings(&source)
+        );
+        rattlec::compile(&source).unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+}
+
+#[test]
+fn manual_dispatch_permits_different_groups_and_follows_recursion() {
+    let src = r#"
+        #[accounts] struct A { #[signer] user: Account }
+        #[accounts] struct B { #[writable] vault: Account }
+        fn choose(input: u64, n: u64) -> u64 {
+            if n == 0 { let a = A::load(input); return 0; }
+            if n == 1 { let b = B::load(input); return 0; }
+            choose(input, n - 1)
+        }
+        #[entrypoint] fn start(input: u64) -> u64 { choose(input, input) }
+    "#;
+    assert!(warnings(src).is_empty(), "{:?}", warnings(src));
+    rattlec::compile(src).unwrap();
+    let missed = src.replace(
+        "choose(input, n - 1)",
+        "if n == 2 { 0 } else { choose(input, n - 1) }",
+    );
+    let w = warnings(&missed);
+    assert!(
+        w.iter().any(|e| e.message.contains("without loading")),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn manually_constructed_groups_are_reported_even_after_loading_another_group() {
+    let src = r#"
+        #[accounts] struct A { #[signer] user: Account }
+        #[accounts] struct B { #[signer] user: Account }
+        fn entrypoint(input: u64) -> u64 {
+            if input == 1 { let a = A::load(input); return 0; }
+            let b = B::load(input);
+            let other = A::at(input);
+            0
+        }
+    "#;
+    let diags = warnings(src);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].message.contains("A::at") && diags[0].message.contains("checks"));
 }
 
 #[test]

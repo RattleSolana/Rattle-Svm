@@ -1601,12 +1601,13 @@ pub fn instruction_struct<'a>(program: &'a crate::ast::Program, ins: &Instr) -> 
     program.interface.structs.iter().find(|s| s.name == full)
 }
 
-/// A declaration alone never loads an account. In a program with a custom
-/// entry point, follow resolved calls so an unused helper does not count.
-/// This is a call graph check, not a claim about every branch at runtime.
+mod loading;
+
+/// A custom dispatcher must use the generated loaders itself. Check which
+/// groups are referenced and whether any success path can miss all of them.
 pub(crate) fn check_loading(program: &crate::ast::Program, warnings: &mut Vec<Error>) -> Result<(), Error> {
-    use crate::ast::{ExprKind, Item};
-    use std::collections::{HashMap, HashSet};
+    use crate::ast::Item;
+    use std::collections::HashSet;
 
     let iface = &program.interface;
     let mut loaded = HashSet::new();
@@ -1620,36 +1621,7 @@ pub(crate) fn check_loading(program: &crate::ast::Program, warnings: &mut Vec<Er
         return Ok(());
     }
     if iface.instructions.is_empty() {
-        let mut functions = HashMap::new();
-        let mut entry = "entrypoint";
-        for item in &program.items {
-            if let Item::Fn(f) = item {
-                if f.attrs.iter().any(|attr| attr == "entrypoint") {
-                    entry = &f.name;
-                }
-                functions.insert(f.name.as_str(), f);
-            }
-        }
-        let mut pending = vec![entry];
-        let mut seen = HashSet::new();
-        while let Some(name) = pending.pop() {
-            if !seen.insert(name) {
-                continue;
-            }
-            let Some(f) = functions.get(name) else { continue };
-            if let Some(group) = name.strip_suffix("__load") {
-                loaded.insert(group);
-            }
-            crate::codegen::visit_block(&f.body, &mut |expr| {
-                if let ExprKind::Call(path, _) = &expr.kind {
-                    if let [callee] = path.as_slice() {
-                        if let Some(next) = functions.get(callee.as_str()) {
-                            pending.push(&next.name);
-                        }
-                    }
-                }
-            });
-        }
+        loaded = loading::manual(program, warnings);
     }
     for st in &iface.structs {
         if !loaded.contains(st.name.as_str()) {

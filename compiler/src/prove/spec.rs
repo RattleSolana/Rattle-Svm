@@ -198,20 +198,24 @@ impl Parser<'_> {
                 Ok(Term::Not(Box::new(inner)))
             }
             Tok::Int(n, None) => {
-                // The common bound 2 ^ 64 lies just above the machine range.
+                // The bound 2 ^ 128 is one past the largest source literal.
                 if *n == 2 && self.tokens[0].tok == Tok::Punct("^") {
                     if let Some(Token {
-                        tok: Tok::Int(k @ 0..=64, None),
+                        tok: Tok::Int(k @ 0..=128, None),
                         ..
                     }) = self.tokens.get(1)
                     {
                         self.tokens = &self.tokens[2..];
+                        if *k == 128 {
+                            return Ok(Term::Binary(
+                                "+",
+                                Box::new(Term::Number(u128::MAX)),
+                                Box::new(Term::Number(1)),
+                            ));
+                        }
                         return Ok(Term::Number(1u128 << *k as u32));
                     }
-                    return Err(unsupported(pos, "power (use 2 ^ N for N up to 64)"));
-                }
-                if *n > 1u128 << 64 {
-                    return Err(unsupported(pos, "literal larger than 2 ^ 64"));
+                    return Err(unsupported(pos, "power (use 2 ^ N for N up to 128)"));
                 }
                 Ok(Term::Number(*n))
             }
@@ -219,12 +223,16 @@ impl Parser<'_> {
                 "true" | "false" => Ok(Term::Truth(name == "true")),
                 "result" if self.requires => Err(unsupported(pos, "`result` in a precondition")),
                 "result" => Ok(Term::Result(Sort::of(self.f.ret))),
-                "u64"
+                "u64" | "u128"
                     if self.tokens[0].tok == Tok::Punct("::")
                         && matches!(self.tokens.get(1).map(|t|&t.tok), Some(Tok::Ident(s)) if s == "MAX") =>
                 {
                     self.tokens = &self.tokens[2..];
-                    Ok(Term::Number(u64::MAX.into()))
+                    Ok(Term::Number(if name == "u128" {
+                        u128::MAX
+                    } else {
+                        u64::MAX.into()
+                    }))
                 }
                 _ => {
                     if let Some((i, p)) = self
@@ -240,7 +248,7 @@ impl Parser<'_> {
                         Some((prefix, _)) => format!("{prefix}::{name}"),
                         None => name.clone(),
                     };
-                    if let Some(&(v, Type::U64)) = self.constants.get(&key) {
+                    if let Some(&(v, Type::U64 | Type::U128)) = self.constants.get(&key) {
                         return Ok(Term::Number(v));
                     }
                     Err(unsupported(pos, format!("unknown contract name `{name}`")))

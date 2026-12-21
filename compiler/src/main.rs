@@ -6,9 +6,10 @@
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--strict] [--idl <output.json>]");
+    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--strict|--require-proofs] [--idl <output.json>]");
     eprintln!("                        [--idl-format rattle|anchor] [--address <program id>]");
     eprintln!("                        --strict rejects warnings, including unchecked proof annotations");
+    eprintln!("                        --require-proofs checks all source contracts with Z3 and rejects other warnings");
     eprintln!("       rattlec prove <input.rt> [--function module::name] [--emit-smt2 Proof.smt2]");
     eprintln!("                        check pure source contracts with Z3");
     eprintln!("       rattlec annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
@@ -16,6 +17,7 @@ fn usage() -> ExitCode {
     eprintln!("       rattlec profile <input.rt> <trace.regs> [--cu <units>] [--top <n>] [--asm] [--no-opt]");
     eprintln!("                                              compute units by source line, from a register trace");
     eprintln!("       rattlec lsp                         a language server, on standard input and output");
+    eprintln!("       rattlec --version                   print the compiler version");
     ExitCode::from(2)
 }
 
@@ -33,6 +35,10 @@ pub fn main() -> ExitCode {
 
 fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("rattlec {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.first().map(String::as_str) == Some("prove") {
         return prove(&args[1..]);
     }
@@ -62,14 +68,17 @@ fn run() -> ExitCode {
     let mut options = rattlec::Options::default();
     let mut i = 2;
     while i < args.len() {
+        // A missing value must never consume a build-policy switch.
+        let has_value = args.get(i + 1).is_some_and(|v| !v.is_empty() && !v.starts_with("--"));
         match args[i].as_str() {
-            "-o" if i + 1 < args.len() => {
+            "-o" if has_value => {
                 output = Some(args[i + 1].clone());
                 i += 1;
             }
             "--emit-asm" => emit_asm = true,
-            "--strict" => policy = rattlec::WarningPolicy::Deny,
-            "--idl" if i + 1 < args.len() => {
+            "--strict" if policy == rattlec::WarningPolicy::Warn => policy = rattlec::WarningPolicy::Deny,
+            "--require-proofs" if policy == rattlec::WarningPolicy::Warn => policy = rattlec::WarningPolicy::RequireProofs,
+            "--idl" if has_value => {
                 idl = Some(args[i + 1].clone());
                 i += 1;
             }
@@ -78,7 +87,7 @@ fn run() -> ExitCode {
                 anchor = args[i + 1] == "anchor";
                 i += 1;
             }
-            "--address" if i + 1 < args.len() => {
+            "--address" if has_value => {
                 address = Some(args[i + 1].clone());
                 i += 1;
             }
@@ -111,6 +120,15 @@ fn run() -> ExitCode {
         }
     };
     let out = &build.output;
+    if let Some(proof) = &build.proof {
+        match proof.render(None) {
+            Ok(text) => eprint!("{text}"),
+            Err(err) => {
+                eprintln!("rattlec: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     for w in &mut build.warnings {
         w.file.get_or_insert_with(|| input.to_string());
         eprintln!("warning: {}", w.render());

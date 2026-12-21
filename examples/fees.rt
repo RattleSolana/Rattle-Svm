@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+//! Quote a fee rounded up to the next whole unit. Instruction 0 takes
+//! amount and rate as little-endian u64s. One viewer must sign.
+//! Try: rattlec build examples/fees.rt --require-proofs
+
+const SCALE: u64 = 10_000;
+
+// The smallest whole fee whose scaled value covers the exact product.
+// Contract arithmetic is mathematical, so result - 1 can be negative.
+fn fee(amount: u64, rate: u64) -> u64
+    requires valid_rate { rate <= SCALE }
+    ensures bounded { result <= amount }
+    ensures covers { result * SCALE >= amount * rate }
+    ensures minimal { (result - 1) * SCALE < amount * rate }
+{
+    let product = amount as u128 * rate as u128;
+    let units = product / SCALE as u128;
+    let remainder = product % SCALE as u128;
+    let rounded = if remainder > 0 { units + 1 } else { units };
+    if rounded > u64::MAX as u128 {
+        sol::abort();
+    }
+    rounded as u64
+}
+
+#[accounts]
+struct Quote {
+    #[signer]
+    viewer: Account,
+}
+
+#[error]
+enum QuoteError {
+    /// A fee cannot exceed 100 percent.
+    RateTooHigh,
+}
+
+#[instruction(0)]
+fn quote(a: &Quote, amount: u64, rate: u64) -> u64 {
+    // The caller must enforce the helper's precondition at runtime.
+    if rate > SCALE {
+        return QuoteError::RateTooHigh;
+    }
+    let charged = fee(amount, rate);
+    sol::log_u64(charged, amount - charged, amount, rate, 0);
+    0
+}

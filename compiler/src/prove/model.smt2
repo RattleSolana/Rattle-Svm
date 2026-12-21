@@ -3,7 +3,7 @@
 (set-option :produce-models true)
 (declare-datatypes () ((EvalInt (intResult (valInt Int) (okInt Bool)))
                        (EvalBool (boolResult (valBool Bool) (okBool Bool)))))
-(define-fun fits ((x Int)) Bool (and (<= 0 x) (<= x 18446744073709551615)))
+(define-fun fits ((x Int) (maximum Int)) Bool (and (<= 0 x) (<= x maximum)))
 
 ; Even a discarded binding or argument must have evaluated successfully.
 (define-fun afterInt ((valid Bool) (x EvalInt)) EvalInt
@@ -19,16 +19,25 @@
 (define-fun negate ((x EvalBool)) EvalBool
   (boolResult (not (valBool x)) (okBool x)))
 
-(define-fun checked ((x EvalInt) (y EvalInt) (r Int)) EvalInt
-  (intResult r (and (okInt x) (okInt y) (fits r))))
-(define-fun add64 ((x EvalInt) (y EvalInt)) EvalInt
-  (checked x y (+ (valInt x) (valInt y))))
-(define-fun sub64 ((x EvalInt) (y EvalInt)) EvalInt
-  (checked x y (- (valInt x) (valInt y))))
-(define-fun mul64 ((x EvalInt) (y EvalInt)) EvalInt
-  (checked x y (* (valInt x) (valInt y))))
+; Each operation uses the width of its operands, even when the result is
+; immediately cast or discarded.
+(define-fun checked ((x EvalInt) (y EvalInt) (r Int) (maximum Int)) EvalInt
+  (intResult r (and (okInt x) (okInt y) (fits r maximum))))
+(define-fun addInt ((x EvalInt) (y EvalInt) (maximum Int)) EvalInt
+  (checked x y (+ (valInt x) (valInt y)) maximum))
+(define-fun subInt ((x EvalInt) (y EvalInt) (maximum Int)) EvalInt
+  (checked x y (- (valInt x) (valInt y)) maximum))
+(define-fun mulInt ((x EvalInt) (y EvalInt) (maximum Int)) EvalInt
+  (checked x y (* (valInt x) (valInt y)) maximum))
 ; On the valid path both operands are nonnegative and the divisor is positive.
-(define-fun div64 ((x EvalInt) (y EvalInt)) EvalInt
-  (afterInt (distinct (valInt y) 0) (checked x y (div (valInt x) (valInt y)))))
-(define-fun rem64 ((x EvalInt) (y EvalInt)) EvalInt
-  (afterInt (distinct (valInt y) 0) (checked x y (mod (valInt x) (valInt y)))))
+(define-fun divInt ((x EvalInt) (y EvalInt) (maximum Int)) EvalInt
+  (afterInt (distinct (valInt y) 0) (checked x y (div (valInt x) (valInt y)) maximum)))
+(define-fun remInt ((x EvalInt) (y EvalInt) (maximum Int)) EvalInt
+  (afterInt (distinct (valInt y) 0) (checked x y (mod (valInt x) (valInt y)) maximum)))
+
+; Rattle's unsigned narrowing cast keeps the low word. Any range check
+; must come from executable code or a separately stated precondition.
+(define-fun low64 ((x EvalInt)) EvalInt
+  (intResult (ite (fits (valInt x) 18446744073709551615)
+                  (valInt x) (mod (valInt x) 18446744073709551616))
+             (okInt x)))
