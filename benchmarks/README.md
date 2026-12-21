@@ -23,13 +23,13 @@ The same three programs, written four ways, measured in Solana's VM:
 | counter (increment) | Anchor | 83568 | 1510 | 0.21563 |
 | counter (increment) | Rust (solana-program) | 11000 | 607 | 0.02877 |
 | counter (increment) | Rust (pinocchio, no_std) | 4832 | 256 | 0.01289 |
-| AMM (swap, mean of 100) | Rattle (rattlec) | 7992 | 545 | 0.02102 |
+| AMM (swap, mean of 100) | Rattle (rattlec) | 7480 | 512 | 0.01971 |
 | AMM (swap, mean of 100) | Anchor | 102616 | 2100 | 0.26468 |
 | AMM (swap, mean of 100) | Rust (solana-program) | 19344 | 1111 | 0.05026 |
 | AMM (swap, mean of 100) | Rust (pinocchio, no_std) | 12104 | 743 | 0.03161 |
 
 Compute units are per call: hello's one call, an increment of the counter,
-and the mean of 100 swaps of random size for the AMM (Rattle 537–560;
+and the mean of 100 swaps of random size for the AMM (Rattle 504–527,
 Anchor 2,030–2,118; solana-program 1,040–1,128; pinocchio 672–760).
 Deploy rent is the rent-exempt minimum of the program's ProgramData account:
 the program plus the loader's 45-byte header. The Solana CLI reserves twice
@@ -54,23 +54,23 @@ shows the same 200 units in syscalls for a Rattle swap):
 |---|---:|---:|---:|---:|
 | hello | **5** (105) | 7 (107) | 54 (154) | 88 (288) |
 | counter (increment) | **54** (254) | 56 (256) | 407 (607) | 1,210 (1,510) |
-| AMM swap (mean of 100) | **345** (545) | 543 (743) | 911 (1,111) | 1,800 (2,100) |
+| AMM swap (mean of 100) | **312** (512) | 543 (743) | 911 (1,111) | 1,800 (2,100) |
 
-Without the logs the order is the same and the gaps are proportionally
-larger: the swap is 0.64 of pinocchio's units instead of 0.73.
+Excluding log syscalls, this swap uses 57% of pinocchio's compute units.
+With logging included it uses 69%.
 
 ## What it shows
 
 **Where Rattle wins**
 
 * **Size.** hello is 736 bytes: 4.7× smaller than minimal Rust and 68×
-  smaller than Anchor. The counter (2,256 bytes) and the AMM (7,992) are
+  smaller than Anchor. The counter (2,256 bytes) and the AMM (7,480) are
   smaller than minimal Rust (4,832 and 12,104), and a thirty-seventh and a
-  thirteenth of Anchor. Size sets the rent to deploy, so deploy cost
+  fourteenth of Anchor. Size sets the rent to deploy, so deploy cost
   follows the same ratios.
-* **Compute, on arithmetic.** An AMM swap costs 545 units: less than
-  minimal Rust (743), half of solana-program Rust (1,111) and a quarter of
-  Anchor (2,100). Rattle's dearest swap (560) costs less than minimal Rust's
+* **Compute, on arithmetic.** An AMM swap averages 512 units. The other
+  averages are 743 for minimal Rust, 1,111 for solana-program Rust and
+  2,100 for Anchor. Rattle's most expensive swap (527) costs less than minimal Rust's
   cheapest (672). It needs a 128-bit multiply and divide, which rattlec
   compiles from its `u128` type (32-bit partial products, and Knuth's long
   division on 32-bit digits), and its optimizer keeps the hot values in
@@ -113,6 +113,7 @@ the counter are in [`results.json`](results.json) at each commit.
 | Optimizer: jumps whose outcome is known go straight on | 600 | 8,960 |
 | Optimizer: inverted branches, unreached functions; small functions inlined | 564 | 8,400 |
 | Optimizer: value ranges, address additions folded into offsets | 545 | 7,992 |
+| v0.4.0 and the current run, including widened multiply optimizations | 512 | 7,480 |
 
 The counter went from 3,472 bytes and 327 units to 3,192 and 322 when
 `examples/counter.rt` moved to typed accounts (structs): a field read is one
@@ -134,7 +135,7 @@ Since 0.1.0, with the same source:
 |---|---:|---:|---:|---:|
 | hello | 736 | 736 | 105 | 105 |
 | counter (increment) | 3,192 | 2,256 | 322 | 254 |
-| AMM (swap, mean of 100) | 10,200 | 7,992 | 697 | 545 |
+| AMM (swap, mean of 100) | 10,200 | 7,480 | 697 | 512 |
 
 ## Same behaviour, checked
 
@@ -162,7 +163,9 @@ numbers and state are compared.
   because Rattle checks all arithmetic; Anchor's own templates enable them too.
 * Programs run in [litesvm](https://github.com/LiteSVM/litesvm) 0.18.4
   with mainnet's feature set; compute units come from transaction metadata.
-* Rattle programs are compiled by rattlec at commit `7c78953`.
+* Rattle programs were compiled at [`35110d3`](https://github.com/RattleSolana/rattlec/commit/35110d3c13d1686f3be198c75ee42656a5c41c5f).
+  We also ran the same inputs with v0.4.0. All three Rattle programs
+  matched that release in size and compute units.
 
 To reproduce:
 
@@ -179,9 +182,8 @@ platform tools v1.57, Rust 1.98.1 (rustup installs it from
 
 * These are three small programs. Real programs differ; treat the ratios as
   indicative, not general.
-* rattlec is young and does no optimization; the Rust numbers come from
-  LLVM at full optimization with link-time optimization. The comparison is
-  as of today's compiler.
+* rattlec uses its default optimizer. The Rust programs use LLVM with
+  link-time optimization.
 * The Anchor versions do more than the others: they check account
   discriminators and log each instruction's name. That's what idiomatic
   Anchor costs, and why it's measured idiomatically.

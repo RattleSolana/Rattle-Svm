@@ -114,7 +114,8 @@ measuring size and compute units. These figures come from the
 | Hello, bytes | 736 | 3,456 | 10,552 | 50,088 |
 | Counter, bytes | 2,256 | 4,832 | 11,000 | 83,568 |
 | Counter, compute units | 254 | 256 | 607 | 1,510 |
-| AMM swap, compute units | 545 | 743 | 1,111 | 2,100 |
+| AMM, bytes | 7,480 | 12,104 | 19,344 | 102,616 |
+| AMM swap, compute units | 512 | 743 | 1,111 | 2,100 |
 
 See [method and caveats](benchmarks/#method) for the toolchain versions,
 account layouts and the effect of logging on each result.

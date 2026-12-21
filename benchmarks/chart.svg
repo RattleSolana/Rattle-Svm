@@ -24,8 +24,8 @@
 <rect x="90" y="209.7" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
 <text x="385.0" y="223.3" class="v">83,568</text>
 <text x="20" y="295.6666666666667" class="g">AMM swap</text>
-<rect x="90" y="247.3" width="22.6" height="16.7" rx="2" fill="#2f9e6e"/>
-<text x="117.6" y="261.0" class="v">7,992</text>
+<rect x="90" y="247.3" width="21.1" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="116.1" y="261.0" class="v">7,480</text>
 <rect x="90" y="267.0" width="34.2" height="16.7" rx="2" fill="#5b7fd6"/>
 <text x="129.2" y="280.7" class="v">12,104</text>
 <rect x="90" y="286.7" width="54.7" height="16.7" rx="2" fill="#9a7fd1"/>
@@ -52,8 +52,8 @@
 <rect x="530" y="209.7" width="290.0" height="16.7" rx="2" fill="#d08a3a"/>
 <text x="825.0" y="223.3" class="v">1,510</text>
 <text x="460" y="295.6666666666667" class="g">AMM swap</text>
-<rect x="530" y="247.3" width="75.3" height="16.7" rx="2" fill="#2f9e6e"/>
-<text x="610.3" y="261.0" class="v">545</text>
+<rect x="530" y="247.3" width="70.7" height="16.7" rx="2" fill="#2f9e6e"/>
+<text x="605.7" y="261.0" class="v">512</text>
 <rect x="530" y="267.0" width="102.6" height="16.7" rx="2" fill="#5b7fd6"/>
 <text x="637.6" y="280.7" class="v">743</text>
 <rect x="530" y="286.7" width="153.4" height="16.7" rx="2" fill="#9a7fd1"/>

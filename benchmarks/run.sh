@@ -8,8 +8,13 @@ set -eu
 cd "$(dirname "$0")"
 
 for dir in programs/native/* programs/pinocchio/* programs/anchor/*; do
-    (cd "$dir" && cargo-build-sbf --arch v3 --tools-version v1.57 2>&1 | grep -E '^error|Finished' || true)
+    # Stop on a failed build so a stale .so cannot enter the comparison.
+    (cd "$dir" && cargo-build-sbf --arch v3 --tools-version v1.57 "$@" -- --locked)
 done
-(cd runner && cargo run --release -- ..) | tee table.md
+table=$(mktemp ./table.md.XXXXXX)
+trap 'rm -f "$table"' EXIT
+(cd runner && cargo run --release --locked -- ..) > "$table"
+cat "$table" > table.md
+cat table.md
 python3 -I chart.py results.json chart.svg
 echo "wrote results.json, table.md and chart.svg"
