@@ -44,21 +44,17 @@ of work from here. Each step lands with tests, in small commits.
 
 ## Later
 
-10. **Launchpad.** Token metadata, graduation into an AMM pool through
-    cross-program calls, and an audit-preparation document of every
-    invariant and the test that checks it.
-11. **Proofs.** [`rattlec prove`](docs/PROOFS.md) checks a pure source
+10. **Proofs.** [`rattlec prove`](docs/PROOFS.md) checks a pure source
     subset with Z3 and exports SMT-LIB. Next, extend the supported
     expressions and establish how the model relates to sBPF arithmetic,
     account memory and runtime calls. Keep [specifications](docs/DECLARATIONS.md)
     separate from executable rules.
 
-12. **0.5.0: generics, and structs and tuples by value.** Monomorphized
+11. **0.5.0: generics, and structs and tuples by value.** Monomorphized
     generic functions and structs (`T::SIZE`, const parameters), and
     values in the stack frame, passed in registers up to 4 words; the
     design is in [`docs/DESIGN-0.5.md`](docs/DESIGN-0.5.md).
 
 ## Not planned
 
-- Mainnet deployments of the examples or the launchpad before an
-  independent audit.
+- Deploying examples to mainnet before an independent audit.
