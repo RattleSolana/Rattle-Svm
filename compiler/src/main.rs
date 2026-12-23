@@ -6,10 +6,11 @@
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--strict|--require-proofs] [--idl <output.json>]");
+    eprintln!("usage: rattlec build <input.rt> [-o <output.so>] [--emit-asm] [--no-opt] [--strict|--require-proofs [--deny-assumptions]] [--idl <output.json>]");
     eprintln!("                        [--idl-format rattle|anchor] [--address <program id>]");
     eprintln!("                        --strict rejects warnings, including unchecked proof annotations");
     eprintln!("                        --require-proofs checks all source contracts with Z3 and rejects other warnings");
+    eprintln!("                        --deny-assumptions also rejects calls to `requires` functions from unproved code");
     eprintln!("       rattlec prove <input.rt> [--function module::name] [--emit-smt2 Proof.smt2]");
     eprintln!("                        check pure source contracts with Z3");
     eprintln!("       rattlec annotate <input.rt> [log]   explain a program log (read from stdin without a file)");
@@ -65,6 +66,7 @@ fn run() -> ExitCode {
     let mut idl = None;
     let mut anchor = false;
     let mut address: Option<String> = None;
+    let mut deny_assumptions = false;
     let mut options = rattlec::Options::default();
     let mut i = 2;
     while i < args.len() {
@@ -76,6 +78,7 @@ fn run() -> ExitCode {
                 i += 1;
             }
             "--emit-asm" => emit_asm = true,
+            "--deny-assumptions" if !deny_assumptions => deny_assumptions = true,
             "--strict" if policy == rattlec::WarningPolicy::Warn => policy = rattlec::WarningPolicy::Deny,
             "--require-proofs" if policy == rattlec::WarningPolicy::Warn => policy = rattlec::WarningPolicy::RequireProofs,
             "--idl" if has_value => {
@@ -94,6 +97,10 @@ fn run() -> ExitCode {
             _ => return usage(),
         }
         i += 1;
+    }
+    if deny_assumptions && policy != rattlec::WarningPolicy::RequireProofs {
+        eprintln!("rattlec: --deny-assumptions needs --require-proofs");
+        return ExitCode::from(2);
     }
     let output = output.unwrap_or_else(|| {
         let stem = input.strip_suffix(".rt").unwrap_or(input);
@@ -127,6 +134,13 @@ fn run() -> ExitCode {
                 eprintln!("rattlec: {err}");
                 return ExitCode::FAILURE;
             }
+        }
+        if deny_assumptions && !proof.assumptions.is_empty() {
+            eprintln!(
+                "rattlec: --deny-assumptions rejected {} unproved call site(s); nothing was written",
+                proof.assumptions.len()
+            );
+            return ExitCode::FAILURE;
         }
     }
     for w in &mut build.warnings {

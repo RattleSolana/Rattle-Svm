@@ -5,7 +5,7 @@ mod expr;
 mod solver;
 mod spec;
 
-use crate::ast::{FnDef, Item, Program, Type};
+use crate::ast::{ExprKind, FnDef, Item, Program, Type};
 use crate::error::{Error, Pos};
 use crate::lexer::{self, Tok, Token};
 use crate::modules::{self, Files};
@@ -74,6 +74,10 @@ pub struct Report {
     pub helpers: Vec<String>,
     /// Annotated functions outside the selected call graph.
     pub outside: Vec<String>,
+    /// Calls from code outside the model, such as instruction handlers,
+    /// to functions with `requires` clauses. Nothing checks that these
+    /// callers establish the preconditions; each one is an assumption.
+    pub assumptions: Vec<String>,
     pub elf_sha256: String,
     elf_label: &'static str,
 }
@@ -106,6 +110,15 @@ impl Report {
         }
         for name in &self.outside {
             text.push_str(&format!("outside selected scope: {name}\n"));
+        }
+        for site in &self.assumptions {
+            text.push_str(&format!("assumed precondition: {site}\n"));
+        }
+        if !self.assumptions.is_empty() {
+            text.push_str(&format!(
+                "{} unproved call site(s) must establish their callee's preconditions\n",
+                self.assumptions.len()
+            ));
         }
         text.push_str(&format!(
             "{} source obligations checked with Z3 {}\n",
@@ -410,7 +423,7 @@ fn generate(
     selected: Option<&str>,
     elf_label: &str,
     elf_sha256: &str,
-) -> Checked<(Module, Vec<String>)> {
+) -> Checked<(Module, Vec<String>, Vec<String>)> {
     let start = Pos {
         line: 1,
         col: 1,
@@ -470,6 +483,18 @@ fn generate(
             outside.push(f.name.clone());
         }
     }
+    let mut assumptions = Vec::new();
+    for call in unmodelled_calls(&definitions, &included) {
+        // The script names inputs by index, never by path, and leaves out
+        // the clause: its digest must not depend on the checkout, and
+        // source text spanning lines must not escape the comment.
+        let Pos { line, col, file } = call.pos;
+        module.source.push_str(&format!(
+            "; Assumed precondition: {} (input {file}, {line}:{col}) calls {}\n",
+            call.caller.name, call.callee.name
+        ));
+        assumptions.push(call.describe(files));
+    }
     for (i, body) in order {
         let f = definitions[i];
         let mut clauses = Vec::new();
@@ -492,7 +517,71 @@ fn generate(
             .map_err(|e| in_function(f, e))?;
     }
     module.source.push_str("(exit)\n");
-    Ok((module, outside))
+    Ok((module, outside, assumptions))
+}
+
+/// A call the model does not check, to a function with preconditions.
+struct UnmodelledCall<'a> {
+    caller: &'a FnDef,
+    callee: &'a FnDef,
+    pos: Pos,
+}
+
+fn is_requires(clause: &str) -> bool {
+    clause.trim_start().starts_with("requires")
+}
+
+impl UnmodelledCall<'_> {
+    fn describe(&self, files: &Files) -> String {
+        let file = files
+            .names
+            .get(self.pos.file as usize)
+            .map_or("?", String::as_str);
+        let clauses: Vec<String> = self
+            .callee
+            .contracts
+            .iter()
+            .filter(|c| is_requires(c))
+            .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        format!(
+            "{} ({file}:{}:{}) calls {}, which {}",
+            self.caller.name,
+            self.pos.line,
+            self.pos.col,
+            self.callee.name,
+            clauses.join(" and ")
+        )
+    }
+}
+
+/// Calls to functions with `requires` clauses from functions the proof
+/// does not model. The model checks preconditions only at modelled call
+/// sites, so every call listed here relies on its caller.
+fn unmodelled_calls<'a>(definitions: &[&'a FnDef], included: &[bool]) -> Vec<UnmodelledCall<'a>> {
+    let guarded: HashMap<&str, &'a FnDef> = definitions
+        .iter()
+        .filter(|f| f.contracts.iter().any(|c| is_requires(c)))
+        .map(|&f| (f.name.as_str(), f))
+        .collect();
+    let mut calls = Vec::new();
+    for (&caller, _) in definitions.iter().zip(included).filter(|(_, &done)| !done) {
+        crate::codegen::visit_block(&caller.body, &mut |e| {
+            let ExprKind::Call(path, _) = &e.kind else {
+                return;
+            };
+            // The resolver gives user functions one fully qualified segment.
+            let [name] = path.as_slice() else { return };
+            if let Some(&callee) = guarded.get(name.as_str()) {
+                calls.push(UnmodelledCall {
+                    caller,
+                    callee,
+                    pos: e.pos,
+                });
+            }
+        });
+    }
+    calls
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -538,7 +627,7 @@ pub(crate) fn check_loaded(
         }
         Box::new(err)
     };
-    let (module, outside) =
+    let (module, outside, assumptions) =
         generate(&build.program, files, selected, elf_label, &elf_sha256).map_err(annotate)?;
     let (solver_version, proved) =
         solver::check(&module.source, &module.goals).map_err(annotate)?;
@@ -548,6 +637,7 @@ pub(crate) fn check_loaded(
         solver_version,
         helpers: module.helpers,
         outside,
+        assumptions,
         elf_sha256,
         elf_label,
     })

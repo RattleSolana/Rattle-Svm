@@ -90,7 +90,22 @@ The command follows calls through the resolved program, including
 imported modules. Annotated callees get their own checks. Unannotated
 pure helpers are expanded and checked **at their call sites only**. The
 report also lists annotated functions outside a selected call graph.
-Unmodelled callers must still establish preconditions themselves.
+
+**Unproved callers are assumptions.** An instruction handler reads account
+memory, so the model cannot follow it. When code outside the proof calls a
+function with a `requires` clause, nothing checks that clause at the call.
+The report names each such call.
+
+```text
+assumed precondition: main (fees.rt:40:9) calls fee, which requires { bps <= 10000 }
+```
+
+Check each one by hand, or guard it with executable code. The build still
+succeeds by default. Add `--deny-assumptions` to
+`rattlec build --require-proofs` to fail instead and write no output.
+The option rejects every unproved call, including one that follows a
+correct runtime guard. The exported script lists the same calls by input
+index, without file paths.
 
 An empty scope, unknown selector, unsupported expression, inconsistent
 preconditions or missing solver exits with an error. Timeouts and

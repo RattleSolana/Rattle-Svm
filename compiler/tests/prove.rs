@@ -942,3 +942,93 @@ fn source_model_matches_interpreter_for_boundary_inputs() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs Z3"]
+fn unproved_callers_of_preconditions_are_reported_and_can_be_denied() {
+    let f = Fixture::new("assumptions");
+    let src = "use sol::load_u64;
+fn dec(x: u64) -> u64 requires { x ≥ 1 } { x - 1 }
+#[total] fn guarded(x: u64) -> u64 { if x == 0 { 0 } else { dec(x) } }
+#[entrypoint]
+fn main(input: u64) -> u64 { let n = load_u64(input); dec(n) + guarded(n) }
+";
+    // The modelled caller is proved; the handler's call is listed.
+    let out = f.run(src, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("proved guarded")
+            && stdout.contains("assumed precondition: main (main.rt:5:55) calls dec, which requires { x ≥ 1 }")
+            && stdout.contains("1 unproved call site(s)")
+            && !stdout.contains("assumed precondition: guarded"),
+        "{stdout}"
+    );
+    // The same list in the required-proof build, which still succeeds.
+    let out = f.build(src, &[]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && err.contains("assumed precondition: main"), "{err}");
+    assert!(f.0.join("main.so").exists());
+    fs::remove_file(f.0.join("main.so")).unwrap();
+    fs::remove_file(f.0.join("main.json")).unwrap();
+    // Denied: nothing is written.
+    let out = f.build(src, &["--deny-assumptions"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("rejected 1 unproved call site(s)"),
+        "{err}"
+    );
+    assert!(!f.0.join("main.so").exists() && !f.0.join("main.json").exists());
+    // With the handler's call guarded by a proved function, nothing is assumed.
+    let fixed = src.replace("dec(n) + guarded(n)", "guarded(n)");
+    let out = f.build(&fixed, &["--deny-assumptions"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !err.contains("assumed precondition"), "{err}");
+}
+
+/// The exported script must be the same in every checkout, and clause text
+/// must never reach the solver through a comment.
+#[test]
+#[ignore = "needs Z3"]
+fn assumptions_keep_paths_and_clause_text_out_of_the_script() {
+    let src = "use sol::load_u64;
+fn dec(x: u64) -> u64 requires {
+  x
+  ≥ 1 } { x - 1 }
+#[entrypoint] fn main(input: u64) -> u64 { dec(load_u64(input)) }
+";
+    let mut scripts = Vec::new();
+    for name in ["script-a", "script-b"] {
+        let f = Fixture::new(name);
+        fs::write(f.0.join("main.rt"), src).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_rattlec"))
+            .arg("prove")
+            .arg(f.0.join("main.rt"))
+            .arg("--emit-smt2")
+            .arg(f.0.join("p.smt2"))
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(report.contains("which requires { x ≥ 1 }\n"), "{report}");
+        let script = fs::read_to_string(f.0.join("p.smt2")).unwrap();
+        assert!(script.contains("; Assumed precondition: main (input 0, 5:44) calls dec\n"), "{script}");
+        assert!(!script.contains(name) && !script.contains('≥'), "{script}");
+        scripts.push(script);
+    }
+    assert_eq!(scripts[0], scripts[1]);
+}
+
+#[test]
+fn deny_assumptions_needs_required_proofs() {
+    let f = Fixture::new("deny-alone");
+    fs::write(f.0.join("main.rt"), "#[entrypoint] fn main() -> u64 { 0 }").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rattlec"))
+        .current_dir(&f.0)
+        .args(["build", "main.rt", "--deny-assumptions"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs --require-proofs"));
+    assert!(!f.0.join("main.so").exists());
+}

@@ -15,6 +15,11 @@ Notable changes to rattlec. Versions follow semantic versioning.
   follows calls under their preconditions and checks arithmetic, casts
   and abort guards. Select a helper with `--function` or export replayable
   SMT-LIB with `--emit-smt2`.
+- Proof reports list every call from unproved code, such as an instruction
+  handler, to a function with a `requires` clause. These preconditions
+  were previously assumed without naming the calls. Use
+  `--deny-assumptions` with `--require-proofs` to reject them. Generated
+  programs are unchanged.
 - The [fee example](examples/fees.rt) and [VM tests](harness/tests/accounts.rs)
   reproduce a one-unit rounding error. The [capacity example](examples/capacity.rt)
   demonstrates how a caller can establish a precondition.
